@@ -72,9 +72,9 @@ fn pack_card(card: &crate::pattern_auth::PatternContactCard) -> Option<Vec<u8>> 
     use base64::Engine;
     let b64 = base64::engine::general_purpose::STANDARD;
 
-    // Preserve relay_url and PQ keys exactly by falling back to legacy JSON encoding.
+    // Preserve relay_url, PQ keys, and bundle_sig exactly by falling back to JSON encoding.
     // The compact binary format currently has no field for them.
-    if !card.relay_url.is_empty() || !card.pq_spk.is_empty() {
+    if !card.relay_url.is_empty() || !card.pq_spk.is_empty() || !card.bundle_sig.is_empty() {
         return None;
     }
 
@@ -219,6 +219,7 @@ fn unpack_card(data: &[u8]) -> Option<crate::pattern_auth::PatternContactCard> {
         ik_sig,
         pq_spk: String::new(),
         pq_spk_sig: String::new(),
+        bundle_sig: String::new(),
     })
 }
 

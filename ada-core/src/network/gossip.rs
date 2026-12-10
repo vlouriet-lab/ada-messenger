@@ -15,11 +15,26 @@ use iroh_gossip::net::Gossip;
 use iroh_gossip::proto::TopicId;
 pub use iroh_gossip::ALPN as GOSSIP_ALPN;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::{mpsc, RwLock};
 
 use crate::identity::{Identity, PeerId};
+
+/// Maximum acceptable clock skew / replay window for gossip envelopes (5 minutes).
+const GOSSIP_MAX_AGE_MS: u64 = 5 * 60 * 1000;
+/// Maximum number of recent gossip envelope hashes tracked per topic for replay dedup.
+const GOSSIP_REPLAY_CACHE_MAX: usize = 4096;
+/// Maximum serialized gossip envelope size accepted from the network (256 KiB).
+const GOSSIP_MAX_ENVELOPE_BYTES: usize = 256 * 1024;
+/// Bounded per-group ring buffer of recently sent encrypted envelopes for Gap-Repair.
+const GOSSIP_GAP_REPAIR_HISTORY_MAX: usize = 64;
+/// Maximum missing envelopes returned in a single Gap-Repair response (bounds bandwidth).
+pub const GOSSIP_GAP_REPAIR_MAX_BATCH: usize = 16;
+
+/// Callback invoked to authorize whether `sender_peer_id` is an active member of `group_id`.
+pub type MembershipValidator = Arc<dyn Fn(&[u8; 16], &[u8; 32]) -> bool + Send + Sync>;
 
 /// Maximum allowed participants in a single real-time group call session.
 /// Enforces $< 150$ ms low latency over direct mesh without relay or multi-hop jitter.
@@ -100,6 +115,19 @@ pub enum GossipPayload {
     /// Typing indicator or member presence.
     Presence {
         status: u8, // 0 = offline, 1 = online, 2 = typing
+    },
+    /// Gap-Repair request: ask `target_sender` (or any neighbor holding recent envelopes)
+    /// to re-broadcast missing group sequence numbers `[from_seq..=to_seq]`.
+    GapRepairRequest {
+        target_sender: [u8; 32],
+        from_seq: u64,
+        to_seq: u64,
+    },
+    /// Gap-Repair response carrying up to `GOSSIP_GAP_REPAIR_MAX_BATCH` previously sent
+    /// SenderKey-encrypted `WireEnvelope::Group` blobs with their sequence numbers.
+    GapRepairResponse {
+        origin_sender: [u8; 32],
+        messages: Vec<(u64, Vec<u8>)>,
     },
 }
 
@@ -197,15 +225,25 @@ struct TopicSubscription {
     topic_id: TopicId,
     sender: GossipSender,
     abort_handle: tokio::task::AbortHandle,
+    neighbor_count: Arc<AtomicUsize>,
 }
 
-/// Service managing iroh-gossip subscriptions and message dissemination for ADA groups.
+/// Service managing iroh-gossip subscriptions, Gap-Repair catch-up, and background standby.
 #[derive(Clone)]
 pub struct AdaGossipService {
     gossip: Gossip,
     local_identity: Arc<Identity>,
     topics: Arc<RwLock<HashMap<[u8; 16], TopicSubscription>>>,
     incoming_tx: mpsc::Sender<GossipEnvelope>,
+    membership_validator: Arc<parking_lot::RwLock<Option<MembershipValidator>>>,
+    /// True while mobile/desktop app is in Doze/background standby (throttles non-essential chatter).
+    standby: Arc<AtomicBool>,
+    /// Monotonic outbound sequence counters per group for Gap-Repair detection.
+    outbound_seq: Arc<parking_lot::RwLock<HashMap<[u8; 16], Arc<AtomicU64>>>>,
+    /// Bounded per-group ring buffer of our recent encrypted chat ciphertexts `(seq, wire_bytes)`.
+    sent_history: Arc<parking_lot::RwLock<HashMap<[u8; 16], VecDeque<(u64, Vec<u8>)>>>>,
+    /// Highest sequence number observed per `(group_id, sender_peer_id)` for detecting missing messages.
+    last_seen_seq: Arc<parking_lot::RwLock<HashMap<([u8; 16], [u8; 32]), u64>>>,
 }
 
 impl AdaGossipService {
@@ -220,7 +258,108 @@ impl AdaGossipService {
             local_identity,
             topics: Arc::new(RwLock::new(HashMap::new())),
             incoming_tx,
+            membership_validator: Arc::new(parking_lot::RwLock::new(None)),
+            standby: Arc::new(AtomicBool::new(false)),
+            outbound_seq: Arc::new(parking_lot::RwLock::new(HashMap::new())),
+            sent_history: Arc::new(parking_lot::RwLock::new(HashMap::new())),
+            last_seen_seq: Arc::new(parking_lot::RwLock::new(HashMap::new())),
         }
+    }
+
+    /// Put gossip into Doze/background standby (suppresses non-essential Presence broadcasts).
+    pub fn set_standby(&self, standby: bool) {
+        self.standby.store(standby, Ordering::Release);
+    }
+
+    pub fn is_standby(&self) -> bool {
+        self.standby.load(Ordering::Acquire)
+    }
+
+    /// Allocate the next monotonic per-group outbound sequence number (>= 1).
+    pub fn next_sequence(&self, group_id: &[u8; 16]) -> u64 {
+        let counter = {
+            let mut map = self.outbound_seq.write();
+            map.entry(*group_id)
+                .or_insert_with(|| Arc::new(AtomicU64::new(0)))
+                .clone()
+        };
+        counter.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Record a recently sent encrypted group chat payload in the bounded Gap-Repair ring buffer.
+    pub fn record_sent_chat(&self, group_id: &[u8; 16], seq: u64, wire_bytes: Vec<u8>) {
+        if seq == 0 {
+            return;
+        }
+        let mut hist = self.sent_history.write();
+        let ring = hist.entry(*group_id).or_default();
+        ring.push_back((seq, wire_bytes));
+        while ring.len() > GOSSIP_GAP_REPAIR_HISTORY_MAX {
+            ring.pop_front();
+        }
+    }
+
+    /// Observe an incoming sequence number from `sender` in `group_id`.
+    /// Returns `Some((from_seq, to_seq))` if a gap was detected (bounded to `GOSSIP_GAP_REPAIR_MAX_BATCH`).
+    pub fn observe_incoming_seq(
+        &self,
+        group_id: &[u8; 16],
+        sender: &[u8; 32],
+        seq: u64,
+    ) -> Option<(u64, u64)> {
+        if seq == 0 {
+            return None;
+        }
+        let mut seen = self.last_seen_seq.write();
+        let entry = seen.entry((*group_id, *sender)).or_insert(seq);
+        if seq > *entry + 1 {
+            let from_seq = *entry + 1;
+            let to_seq = (seq - 1).min(from_seq.saturating_add(GOSSIP_GAP_REPAIR_MAX_BATCH as u64 - 1));
+            *entry = seq;
+            Some((from_seq, to_seq))
+        } else {
+            if seq > *entry {
+                *entry = seq;
+            }
+            None
+        }
+    }
+
+    /// Collect cached encrypted group messages matching `[from_seq..=to_seq]` for Gap-Repair.
+    pub fn collect_gap_repair(
+        &self,
+        group_id: &[u8; 16],
+        from_seq: u64,
+        to_seq: u64,
+    ) -> Vec<(u64, Vec<u8>)> {
+        if from_seq == 0 || to_seq < from_seq {
+            return Vec::new();
+        }
+        let hist = self.sent_history.read();
+        let Some(ring) = hist.get(group_id) else {
+            return Vec::new();
+        };
+        ring.iter()
+            .filter(|(s, _)| *s >= from_seq && *s <= to_seq)
+            .take(GOSSIP_GAP_REPAIR_MAX_BATCH)
+            .cloned()
+            .collect()
+    }
+
+    /// Install a membership validator callback so non-member gossip envelopes are
+    /// dropped at the overlay layer before reaching application handlers.
+    pub fn set_membership_validator(&self, validator: MembershipValidator) {
+        *self.membership_validator.write() = Some(validator);
+    }
+
+    /// Returns the number of currently connected overlay neighbors for `group_id`.
+    pub async fn neighbor_count(&self, group_id: &[u8; 16]) -> usize {
+        self.topics
+            .read()
+            .await
+            .get(group_id)
+            .map(|sub| sub.neighbor_count.load(Ordering::Acquire))
+            .unwrap_or(0)
     }
 
     /// Returns a reference to the underlying `Gossip` instance.
@@ -264,11 +403,31 @@ impl AdaGossipService {
         let (sender, mut receiver) = topic.split();
         let incoming_tx = self.incoming_tx.clone();
         let expected_group_id = group_id;
+        let validator_ref = self.membership_validator.clone();
+        let neighbor_count = Arc::new(AtomicUsize::new(0));
+        let neighbor_count_task = neighbor_count.clone();
 
         let task = tokio::spawn(async move {
+            let mut replay_set: HashSet<[u8; 32]> = HashSet::new();
+            let mut replay_order: VecDeque<[u8; 32]> = VecDeque::new();
+
             while let Some(event_res) = receiver.next().await {
                 match event_res {
                     Ok(Event::Received(msg)) => {
+                        if msg.content.len() > GOSSIP_MAX_ENVELOPE_BYTES {
+                            tracing::warn!(
+                                "Gossip envelope exceeds size limit ({} B) on group {}",
+                                msg.content.len(),
+                                hex::encode(expected_group_id)
+                            );
+                            continue;
+                        }
+                        let msg_hash = *blake3::hash(&msg.content).as_bytes();
+                        if replay_set.contains(&msg_hash) {
+                            tracing::debug!("Gossip replay dropped on group {}", hex::encode(expected_group_id));
+                            continue;
+                        }
+
                         match GossipEnvelope::from_bytes(&msg.content) {
                             Ok(envelope) => {
                                 if envelope.group_id != expected_group_id {
@@ -279,12 +438,57 @@ impl AdaGossipService {
                                     );
                                     continue;
                                 }
+                                // Security: never accept plaintext SenderKeyDistribution over gossip.
+                                if matches!(
+                                    envelope.payload,
+                                    GossipPayload::SenderKeyDistribution { .. }
+                                ) {
+                                    tracing::warn!(
+                                        "Gossip: rejecting forbidden cleartext SenderKeyDistribution from {}",
+                                        hex::encode(envelope.sender_peer_id)
+                                    );
+                                    continue;
+                                }
+                                // Enforce freshness window (±5 minutes) to block old replays.
+                                let now_ms = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .unwrap_or_default()
+                                    .as_millis() as u64;
+                                if envelope.timestamp.abs_diff(now_ms) > GOSSIP_MAX_AGE_MS {
+                                    tracing::warn!(
+                                        "Gossip envelope outside freshness window (ts={}, now={}) from {}",
+                                        envelope.timestamp,
+                                        now_ms,
+                                        hex::encode(envelope.sender_peer_id)
+                                    );
+                                    continue;
+                                }
+                                // Enforce group membership before verifying expensive payloads / forwarding.
+                                if let Some(validator) = validator_ref.read().as_ref() {
+                                    if !validator(&envelope.group_id, &envelope.sender_peer_id) {
+                                        tracing::warn!(
+                                            "Gossip envelope from non-member {} rejected for group {}",
+                                            hex::encode(envelope.sender_peer_id),
+                                            hex::encode(expected_group_id)
+                                        );
+                                        continue;
+                                    }
+                                }
                                 if !envelope.verify() {
                                     tracing::warn!(
                                         "Gossip envelope signature verification failed from peer {:?}",
                                         envelope.sender_peer_id
                                     );
                                     continue;
+                                }
+                                // Record in bounded replay cache after passing all checks.
+                                if replay_set.insert(msg_hash) {
+                                    replay_order.push_back(msg_hash);
+                                    while replay_order.len() > GOSSIP_REPLAY_CACHE_MAX {
+                                        if let Some(evicted) = replay_order.pop_front() {
+                                            replay_set.remove(&evicted);
+                                        }
+                                    }
                                 }
                                 if let Err(e) = incoming_tx.send(envelope).await {
                                     tracing::debug!("Gossip incoming channel closed: {}", e);
@@ -297,6 +501,7 @@ impl AdaGossipService {
                         }
                     }
                     Ok(Event::NeighborUp(node_id)) => {
+                        neighbor_count_task.fetch_add(1, Ordering::AcqRel);
                         tracing::debug!(
                             "Gossip neighbor up on group {:?}: {}",
                             hex::encode(expected_group_id),
@@ -304,6 +509,11 @@ impl AdaGossipService {
                         );
                     }
                     Ok(Event::NeighborDown(node_id)) => {
+                        let _ = neighbor_count_task.fetch_update(
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                            |v| Some(v.saturating_sub(1)),
+                        );
                         tracing::debug!(
                             "Gossip neighbor down on group {:?}: {}",
                             hex::encode(expected_group_id),
@@ -334,6 +544,7 @@ impl AdaGossipService {
                 topic_id,
                 sender,
                 abort_handle: task.abort_handle(),
+                neighbor_count,
             },
         );
 
@@ -342,6 +553,15 @@ impl AdaGossipService {
 
     /// Broadcasts a signed message to all members subscribed to the given group.
     pub async fn broadcast(&self, group_id: &[u8; 16], payload: GossipPayload) -> Result<()> {
+        if matches!(payload, GossipPayload::SenderKeyDistribution { .. }) {
+            return Err(anyhow!(
+                "Refusing to broadcast SenderKeyDistribution over cleartext gossip; use pairwise E2EE DMs"
+            ));
+        }
+        if self.is_standby() && matches!(payload, GossipPayload::Presence { .. }) {
+            tracing::trace!("Gossip standby: suppressing non-essential Presence broadcast");
+            return Ok(());
+        }
         let envelope = GossipEnvelope::new_signed(&self.local_identity, *group_id, payload)?;
         let wire_bytes = envelope.to_bytes()?;
 
@@ -456,5 +676,44 @@ mod tests {
 
         service.unsubscribe_group(&group_id).await.unwrap();
         assert!(!service.is_subscribed(&group_id).await);
+    }
+
+    #[tokio::test]
+    async fn test_gossip_gap_repair_and_standby() {
+        let identity = Arc::new(Identity::generate("Carol"));
+        let secret = identity.iroh_secret_key();
+        let endpoint = iroh::Endpoint::builder()
+            .secret_key(secret)
+            .alpns(vec![GOSSIP_ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+        let gossip = Gossip::builder().spawn(endpoint);
+        let (tx, _rx) = mpsc::channel(8);
+        let service = AdaGossipService::new(gossip, identity, tx);
+
+        let gid = [99u8; 16];
+        let s1 = service.next_sequence(&gid);
+        let s2 = service.next_sequence(&gid);
+        let s3 = service.next_sequence(&gid);
+        assert_eq!((s1, s2, s3), (1, 2, 3));
+        service.record_sent_chat(&gid, s1, b"msg1".to_vec());
+        service.record_sent_chat(&gid, s2, b"msg2".to_vec());
+        service.record_sent_chat(&gid, s3, b"msg3".to_vec());
+
+        let peer = [7u8; 32];
+        assert_eq!(service.observe_incoming_seq(&gid, &peer, 1), None);
+        // Missed seq 2 & 3, arrived seq 4
+        assert_eq!(service.observe_incoming_seq(&gid, &peer, 4), Some((2, 3)));
+
+        let repaired = service.collect_gap_repair(&gid, 2, 3);
+        assert_eq!(repaired.len(), 2);
+        assert_eq!(repaired[0], (2, b"msg2".to_vec()));
+        assert_eq!(repaired[1], (3, b"msg3".to_vec()));
+
+        service.set_standby(true);
+        assert!(service.is_standby());
+        // Presence in standby is a quiet no-op even when unsubscribed
+        assert!(service.broadcast(&gid, GossipPayload::Presence { status: 1 }).await.is_ok());
     }
 }

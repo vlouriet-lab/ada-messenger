@@ -155,7 +155,7 @@ mod tests {
         ).unwrap();
 
         let their_pq = bundle.pq_spk_public.as_ref().map(|bytes| crate::crypto::pq::MlKem768PublicKey(bytes.clone()));
-        let mut alice_r = RatchetState::init_sender_pq(x3dh_res.shared_secret, bundle.spk_public, their_pq);
+        let mut alice_r = RatchetState::init_sender_pq(x3dh_res.shared_secret, bundle.spk_public, their_pq).unwrap();
         let mut bob_r = RatchetState::init_receiver_pq(bob_shared, *bob.spk_secret_bytes(), Some(bob.pq_spk_secret()), Some(bob.pq_spk_public()));
 
         // Alice → Bob
@@ -196,7 +196,7 @@ mod tests {
         ).unwrap();
 
         let their_pq = bundle.pq_spk_public.as_ref().map(|bytes| crate::crypto::pq::MlKem768PublicKey(bytes.clone()));
-        let mut ar = RatchetState::init_sender_pq(x3dh.shared_secret, bundle.spk_public, their_pq);
+        let mut ar = RatchetState::init_sender_pq(x3dh.shared_secret, bundle.spk_public, their_pq).unwrap();
         let mut br = RatchetState::init_receiver_pq(bs, *bob.spk_secret_bytes(), Some(bob.pq_spk_secret()), Some(bob.pq_spk_public()));
 
         let e1 = ar.encrypt(b"msg 1").unwrap();
@@ -471,7 +471,7 @@ mod tests {
         let mut group = crate::group::types::Group::new("test-group", alice.peer_id.clone());
         group.id = gid;
         group.topic = format!("/ada/group/{}", hex::encode(gid));
-        let bob_dist = bg.join_group_and_init(group, alice_dist.clone());
+        let bob_dist = bg.join_group_and_init(group, alice_dist.clone()).unwrap();
 
         ag.install_peer_key(gid, bob_dist).unwrap();
         bg.install_peer_key(gid, alice_dist).unwrap();
@@ -492,7 +492,7 @@ mod tests {
         let mut group = crate::group::types::Group::new("chat", alice.peer_id.clone());
         group.id = gid;
         group.topic = format!("/ada/group/{}", hex::encode(gid));
-        let bd = bg.join_group_and_init(group, ad.clone());
+        let bd = bg.join_group_and_init(group, ad.clone()).unwrap();
         ag.install_peer_key(gid, bd).unwrap();
         bg.install_peer_key(gid, ad).unwrap();
 
@@ -519,7 +519,7 @@ mod tests {
         group.id = gid;
         group.topic = format!("/ada/group/{}", hex::encode(gid));
 
-        let bob_dist = bg.join_group_and_init(group, alice_dist);
+        let bob_dist = bg.join_group_and_init(group, alice_dist).unwrap();
 
         let bob_group = bg.get_group(&gid).unwrap();
         assert!(bob_group.members.iter().any(|member| {

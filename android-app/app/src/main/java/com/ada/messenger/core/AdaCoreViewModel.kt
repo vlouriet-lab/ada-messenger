@@ -37,6 +37,7 @@ enum class CallState {
     Connecting,   // Answer received, ICE negotiation in progress
     Active,       // Media flowing
     Reconnecting, // ICE restart in progress
+    Unavailable,  // Realtime route unavailable (e.g., offline / mailbox-only bridge)
     Ended,        // Call terminated
     Failed;       // Unrecoverable error
 
@@ -47,6 +48,7 @@ enum class CallState {
             "Connecting" -> Connecting
             "Active" -> Active
             "Reconnecting" -> Reconnecting
+            "Unavailable" -> Unavailable
             "Ended" -> Ended
             "Failed" -> Failed
             else -> {
@@ -77,6 +79,7 @@ data class ActiveCallInfo(
     val groupIdHex: String? = null,
     val callSessionId: String? = null,
     val participants: List<String> = emptyList(),
+    val failureReason: String? = null,
 )
 data class TransferItem(val id: String, val peer: String, val fileName: String, val fileSize: Long, val mimeType: String, val progress: Float, val isOutbound: Boolean)
 data class TransportOutcomeSummary(
@@ -152,6 +155,9 @@ class AdaCoreViewModel(private val appContext: Context) : ViewModel() {
     val identity = IdentityManager(appContext)
     val appLock  = AppLockManager(appContext)
     private val contactAliasStore = ContactAliasStore(appContext)
+    private val blockedPeersStore = BlockedPeersStore(appContext)
+    private val _blockedPeers = MutableStateFlow(blockedPeersStore.getBlockedPeers())
+    val blockedPeers: StateFlow<Set<String>> = _blockedPeers.asStateFlow()
 
     /** Publicly exposed pattern loading/error from [IdentityManager]. */
     val patternLoading: StateFlow<Boolean> get() = identity.patternLoading
@@ -225,17 +231,36 @@ class AdaCoreViewModel(private val appContext: Context) : ViewModel() {
     val peerTyping: StateFlow<Boolean> = _peerTyping.asStateFlow()
 
     // ── Contact Security & Verification ──────────────────────────────────
-    private val _contactKeyChangeEvents = MutableStateFlow<ContactKeyChangeEvent?>(null)
-    val contactKeyChangeEvents: StateFlow<ContactKeyChangeEvent?> = _contactKeyChangeEvents.asStateFlow()
+    // Stage 3: per-peer persistent map instead of a single nullable slot, populated both from
+    // ContactKeyChanged runtime events and from listContactSecurityJson() on startup/refresh.
+    private val _keyChangedPeers = MutableStateFlow<Map<String, ContactKeyChangeEvent>>(emptyMap())
+    val keyChangedPeers: StateFlow<Map<String, ContactKeyChangeEvent>> = _keyChangedPeers.asStateFlow()
 
     private val _verifiedContacts = MutableStateFlow<Set<String>>(emptySet())
     val verifiedContacts: StateFlow<Set<String>> = _verifiedContacts.asStateFlow()
+
+    private val _relayNodesConfig = MutableStateFlow(RelayNodesConfig())
+    val relayNodesConfig: StateFlow<RelayNodesConfig> = _relayNodesConfig.asStateFlow()
+
+    private val _turnSettings = MutableStateFlow(WebRTCBridge.loadTurnSettings(appContext))
+    val turnSettings: StateFlow<WebRtcTurnSettings> = _turnSettings.asStateFlow()
+
+    private val _trustedManifestPublishers = MutableStateFlow<List<TrustedManifestPublisher>>(emptyList())
+    val trustedManifestPublishers: StateFlow<List<TrustedManifestPublisher>> = _trustedManifestPublishers.asStateFlow()
+
+    private val _pendingManifestConfirmation = MutableStateFlow<PendingManifestConfirmation?>(null)
+    val pendingManifestConfirmation: StateFlow<PendingManifestConfirmation?> = _pendingManifestConfirmation.asStateFlow()
+
+    private val _pendingNodeBundle = MutableStateFlow<NodeOnboardingHelper.NodeRelayBundle?>(null)
+    val pendingNodeBundle: StateFlow<NodeOnboardingHelper.NodeRelayBundle?> = _pendingNodeBundle.asStateFlow()
 
     // ── Delegate accessors (call state) ──────────────────────────────────
 
     val incomingCall: StateFlow<IncomingCallInfo?> get() = callManager.incomingCall
     val activeCall: StateFlow<ActiveCallInfo?> get() = callManager.activeCall
     val isScreenSharing: StateFlow<Boolean> get() = callManager.isScreenSharing
+    val audioOutputRoute: StateFlow<WebRTCBridge.AudioOutputRoute> get() = callManager.audioOutputRoute
+    val availableAudioRoutes: StateFlow<List<WebRTCBridge.AudioOutputRoute>> get() = callManager.availableAudioRoutes
 
     // ── Call history ─────────────────────────────────────────────────────
 
@@ -508,6 +533,7 @@ class AdaCoreViewModel(private val appContext: Context) : ViewModel() {
         viewModelScope.launch {
             try {
                 val result = identity.createFromPattern(cells, displayName, _connectionProfile.value) ?: return@launch
+                appLock.recordPatternVerified()
                 onCoreInitialized(result)
             } catch (e: Exception) {
                 Log.e(TAG, "createFromPattern failed", e)
@@ -519,12 +545,19 @@ class AdaCoreViewModel(private val appContext: Context) : ViewModel() {
         viewModelScope.launch {
             try {
                 val result = identity.loginWithPattern(cells, _connectionProfile.value) ?: return@launch
+                appLock.recordPatternVerified()
                 onCoreInitialized(result)
             } catch (e: Exception) {
                 Log.e(TAG, "loginWithPattern failed", e)
             }
         }
     }
+
+    fun isZeroSecretAtRest(): Boolean = !identity.isBackgroundUnlockAllowed()
+    fun setZeroSecretAtRest(enabled: Boolean) = identity.setZeroSecretAtRest(enabled)
+    fun getBackgroundKeyExpiryHours(): Int = identity.getBackgroundKeyExpiryHours()
+    fun setBackgroundKeyExpiryHours(hours: Int) = identity.setBackgroundKeyExpiryHours(hours)
+    fun cryptoShredPinVault() = appLock.cryptoShredPinVault(identity)
 
     fun loginWithCells(cells: ByteArray) {
         viewModelScope.launch {
@@ -589,6 +622,8 @@ class AdaCoreViewModel(private val appContext: Context) : ViewModel() {
             return
         }
         core = result.core
+        AdaCoreHolder.isInCleanMode = false
+        _isCleanMode.value = false
         result.core.setConnectionProfile(_connectionProfile.value)
         AdaCoreHolder.instance = result.core
         reusedLiveCore = result.reusedLiveCore
@@ -639,6 +674,8 @@ class AdaCoreViewModel(private val appContext: Context) : ViewModel() {
             appContext.stopService(Intent(appContext, com.ada.messenger.service.AdaForegroundService::class.java))
             if (AdaCoreHolder.instance === existingCore) AdaCoreHolder.instance = null
             core = null
+            // Stage 2.3: flush & truncate WAL journals before reading encrypted DB files
+            runCatching { existingCore.checkpointDatabases() }
             existingCore.close()
 
             var result: T? = null
@@ -698,8 +735,12 @@ class AdaCoreViewModel(private val appContext: Context) : ViewModel() {
 
     // ── Contact Safety & Verification (Safety Numbers) ─────────────────────
 
-    fun dismissContactKeyChangeEvent() {
-        _contactKeyChangeEvents.value = null
+    fun dismissContactKeyChangeEvent(peerIdB64: String? = null) {
+        if (peerIdB64 == null) {
+            _keyChangedPeers.value = emptyMap()
+        } else {
+            _keyChangedPeers.value = _keyChangedPeers.value - peerIdB64
+        }
     }
 
     suspend fun getContactSecurity(peerIdB64: String): ContactSecurityInfo? = withContext(Dispatchers.IO) {
@@ -740,13 +781,117 @@ class AdaCoreViewModel(private val appContext: Context) : ViewModel() {
         }
     }
 
+    fun setPeerDirectP2pPolicy(peerIdB64: String, policy: String, onDone: ((Boolean) -> Unit)? = null) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val ok = core?.setPeerDirectP2pPolicy(peerIdB64, policy) ?: false
+            if (ok) {
+                refreshVerifiedContacts()
+                refreshConversations()
+            }
+            withContext(Dispatchers.Main) { onDone?.invoke(ok) }
+        }
+    }
+
+    suspend fun getDirectP2pStatus(peerIdB64: String): DirectP2pStatus? = withContext(Dispatchers.IO) {
+        if (peerIdB64.isBlank()) return@withContext null
+        val json = core?.getDirectP2pStatusJson(peerIdB64) ?: return@withContext null
+        parseDirectP2pStatus(json)
+    }
+
+    fun grantEphemeralDirectP2p(peerIdB64: String, onDone: ((Boolean) -> Unit)? = null) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val ok = core?.grantEphemeralDirectP2p(peerIdB64) ?: false
+            withContext(Dispatchers.Main) { onDone?.invoke(ok) }
+        }
+    }
+
+    fun revokeEphemeralDirectP2p(peerIdB64: String, onDone: ((Boolean) -> Unit)? = null) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val ok = core?.revokeEphemeralDirectP2p(peerIdB64) ?: false
+            withContext(Dispatchers.Main) { onDone?.invoke(ok) }
+        }
+    }
+
+    fun refreshRelayNodes() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val json = core?.listRelayNodesJson() ?: return@launch
+            _relayNodesConfig.value = parseRelayNodesConfig(json)
+        }
+    }
+
+    fun removeRelayNode(relayUrl: String, onDone: ((Boolean) -> Unit)? = null) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val ok = core?.removeRelayNode(relayUrl) ?: false
+            if (ok) refreshRelayNodes()
+            withContext(Dispatchers.Main) { onDone?.invoke(ok) }
+        }
+    }
+
+    fun setUseDefaultRelays(enabled: Boolean, onDone: ((Boolean) -> Unit)? = null) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val ok = core?.setUseDefaultRelays(enabled) ?: false
+            if (ok) refreshRelayNodes()
+            withContext(Dispatchers.Main) { onDone?.invoke(ok) }
+        }
+    }
+
+    fun updateTurnSettings(settings: WebRtcTurnSettings) {
+        WebRTCBridge.saveTurnSettings(appContext, settings)
+        _turnSettings.value = settings
+    }
+
+    fun refreshTrustedManifestPublishers() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val json = core?.listTrustedManifestPublishersJson() ?: return@launch
+            _trustedManifestPublishers.value = parseTrustedManifestPublishers(json)
+        }
+    }
+
+    fun addTrustedManifestPublisher(publicKeyHex: String, onDone: ((Boolean) -> Unit)? = null) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val ok = core?.addTrustedManifestPublisher(publicKeyHex.trim()) ?: false
+            if (ok) refreshTrustedManifestPublishers()
+            withContext(Dispatchers.Main) { onDone?.invoke(ok) }
+        }
+    }
+
+    fun removeTrustedManifestPublisher(publicKeyHex: String, onDone: ((Boolean) -> Unit)? = null) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val ok = core?.removeTrustedManifestPublisher(publicKeyHex.trim()) ?: false
+            if (ok) {
+                refreshTrustedManifestPublishers()
+                loadBridgeStatus()
+            }
+            withContext(Dispatchers.Main) { onDone?.invoke(ok) }
+        }
+    }
+
+    fun confirmPendingBridgeManifestImport() {
+        val pending = _pendingManifestConfirmation.value ?: return
+        _pendingManifestConfirmation.value = null
+        viewModelScope.launch(Dispatchers.IO) {
+            val ok = importBridgeManifestPayload(
+                PendingBridgeManifestImport(
+                    manifestJson = pending.manifestJson,
+                    manifestUrl = pending.manifestUrl,
+                    trustedPublicKeyHex = pending.trustedPublicKeyHex,
+                    source = pending.source,
+                    noticeLabel = pending.noticeLabel,
+                )
+            )
+            if (ok) refreshTrustedManifestPublishers()
+        }
+    }
+
+    fun dismissPendingBridgeManifestImport() {
+        _pendingManifestConfirmation.value = null
+    }
+
     fun acceptContactKeyChange(peerIdB64: String, onDone: (() -> Unit)? = null) {
         viewModelScope.launch(Dispatchers.IO) {
             val ok = core?.acceptContactKeyChange(peerIdB64) ?: false
-            if (_contactKeyChangeEvents.value?.peerIdB64 == peerIdB64) {
-                _contactKeyChangeEvents.value = null
-            }
             if (ok) {
+                _keyChangedPeers.value = _keyChangedPeers.value - peerIdB64
                 refreshVerifiedContacts()
                 refreshConversations()
             }
@@ -757,10 +902,8 @@ class AdaCoreViewModel(private val appContext: Context) : ViewModel() {
     fun rejectContactKeyChange(peerIdB64: String, onDone: (() -> Unit)? = null) {
         viewModelScope.launch(Dispatchers.IO) {
             val ok = core?.rejectContactKeyChange(peerIdB64) ?: false
-            if (_contactKeyChangeEvents.value?.peerIdB64 == peerIdB64) {
-                _contactKeyChangeEvents.value = null
-            }
             if (ok) {
+                _keyChangedPeers.value = _keyChangedPeers.value - peerIdB64
                 refreshVerifiedContacts()
                 refreshConversations()
             }
@@ -773,14 +916,31 @@ class AdaCoreViewModel(private val appContext: Context) : ViewModel() {
             val json = core?.listContactSecurityJson() ?: return@launch
             try {
                 val arr = org.json.JSONArray(json)
-                val set = mutableSetOf<String>()
+                val verifiedSet = mutableSetOf<String>()
+                val changedMap = mutableMapOf<String, ContactKeyChangeEvent>()
                 for (i in 0 until arr.length()) {
                     val obj = arr.getJSONObject(i)
+                    val peerId = obj.optString("peer_id")
+                    if (peerId.isBlank()) continue
                     if (obj.optBoolean("verified", false)) {
-                        set.add(obj.optString("peer_id"))
+                        verifiedSet.add(peerId)
+                    }
+                    if (obj.optBoolean("key_changed", false)) {
+                        val pending = obj.optJSONObject("pending")
+                        val safetyNumber = pending?.optString("safety_number", "")
+                            ?.takeIf { it.isNotBlank() }
+                            ?: obj.optString("safety_number", "")
+                        val ikAuth = pending?.optBoolean("ik_authenticated", false)
+                            ?: obj.optBoolean("ik_authenticated", false)
+                        changedMap[peerId] = ContactKeyChangeEvent(
+                            peerIdB64 = peerId,
+                            safetyNumber = safetyNumber,
+                            ikAuthenticated = ikAuth,
+                        )
                     }
                 }
-                _verifiedContacts.value = set
+                _verifiedContacts.value = verifiedSet
+                _keyChangedPeers.value = changedMap
             } catch (e: Exception) {
                 Log.e(TAG, "refreshVerifiedContacts failed", e)
             }
@@ -951,7 +1111,8 @@ class AdaCoreViewModel(private val appContext: Context) : ViewModel() {
                 ?: uri.getQueryParameter("manifest")?.takeIf { it.isNotBlank() }
             val manifestUrl = uri.getQueryParameter("url")?.trim().orEmpty()
 
-            if (manifestUrl.startsWith("https://") || manifestUrl.startsWith("http://")) {
+            // Step 1.2: Strictly HTTPS only (forbids http:// SSRF and cleartext manifest fetch).
+            if (manifestUrl.startsWith("https://")) {
                 return PendingBridgeManifestImport(
                     manifestUrl = manifestUrl,
                     trustedPublicKeyHex = linkKey,
@@ -984,7 +1145,7 @@ class AdaCoreViewModel(private val appContext: Context) : ViewModel() {
             return null
         }
 
-        if (normalized.startsWith("https://") || normalized.startsWith("http://")) {
+        if (normalized.startsWith("https://")) {
             return PendingBridgeManifestImport(
                 manifestUrl = normalized,
                 trustedPublicKeyHex = fallbackKey,
@@ -1074,6 +1235,40 @@ class AdaCoreViewModel(private val appContext: Context) : ViewModel() {
         return false
     }
 
+    private fun presentManifestConfirmation(payload: PendingBridgeManifestImport) {
+        viewModelScope.launch(Dispatchers.IO) {
+            var previewBridges = emptyList<String>()
+            var threshold = 1
+            var alreadyTrusted = false
+            payload.manifestJson?.let { raw ->
+                core?.previewBridgeManifestJson(raw)?.let { previewJson ->
+                    runCatching {
+                        val obj = JSONObject(previewJson)
+                        threshold = obj.optInt("threshold", 1)
+                        alreadyTrusted = obj.optBoolean("already_trusted", false)
+                        val arr = obj.optJSONArray("bridges")
+                        if (arr != null) {
+                            previewBridges = (0 until arr.length()).mapNotNull { i ->
+                                val b = arr.optJSONObject(i) ?: return@mapNotNull null
+                                "${b.optString("protocol")}://${b.optString("address")}:${b.optInt("port")}"
+                            }
+                        }
+                    }
+                }
+            }
+            _pendingManifestConfirmation.value = PendingManifestConfirmation(
+                manifestJson = payload.manifestJson,
+                manifestUrl = payload.manifestUrl,
+                trustedPublicKeyHex = payload.trustedPublicKeyHex,
+                source = payload.source,
+                noticeLabel = payload.noticeLabel,
+                previewBridges = previewBridges,
+                threshold = threshold,
+                alreadyTrusted = alreadyTrusted,
+            )
+        }
+    }
+
     fun queueBridgeManifestDeepLink(input: String, trustedPublicKeyHex: String? = null) {
         if (_isCleanMode.value) {
             _bridgeImportNotice.value = BridgeImportNotice(
@@ -1095,10 +1290,10 @@ class AdaCoreViewModel(private val appContext: Context) : ViewModel() {
             return
         }
 
+        // Step 1.2: NEVER auto-import or silently pin foreign publisher keys from Intent/QR/chat!
+        // Always route through the explicit user confirmation dialog.
         if (core != null) {
-            viewModelScope.launch(Dispatchers.IO) {
-                importBridgeManifestPayload(payload)
-            }
+            presentManifestConfirmation(payload)
         } else {
             pendingBridgeManifestImport = payload
         }
@@ -1125,8 +1320,18 @@ class AdaCoreViewModel(private val appContext: Context) : ViewModel() {
             return false
         }
 
+        // Require explicit confirmation whenever a link/QR/text introduces a publisher key
+        // or originates from QR/deep-link.
+        val isExternalLinkOrKey = input.trim().startsWith("ada://bridge-manifest") ||
+            !payload.trustedPublicKeyHex.isNullOrBlank()
+        if (isExternalLinkOrKey) {
+            presentManifestConfirmation(payload)
+            return true
+        }
+
         viewModelScope.launch(Dispatchers.IO) {
-            importBridgeManifestPayload(payload)
+            val ok = importBridgeManifestPayload(payload)
+            if (ok) refreshTrustedManifestPublishers()
         }
         return true
     }
@@ -1233,9 +1438,8 @@ class AdaCoreViewModel(private val appContext: Context) : ViewModel() {
 
         pendingBridgeManifestImport?.let { manifestImport ->
             pendingBridgeManifestImport = null
-            viewModelScope.launch(Dispatchers.IO) {
-                importBridgeManifestPayload(manifestImport)
-            }
+            // Step 1.2: Never silently pin keys on cold-start deep link; show confirmation dialog.
+            presentManifestConfirmation(manifestImport)
         }
 
         pendingGroupCallLink?.let { groupCallLink ->
@@ -1275,7 +1479,11 @@ class AdaCoreViewModel(private val appContext: Context) : ViewModel() {
 
     private suspend fun loadConversationsFromCore(): List<ConversationItem> {
         val json = core?.getConversationsJson() ?: return emptyList()
-        return applyConversationAliases(parseConversations(json))
+        val blocked = _blockedPeers.value
+        val visible = parseConversations(json).filterNot { conv ->
+            conv.isDirect && conv.peerIdB64 != null && conv.peerIdB64 in blocked
+        }
+        return applyConversationAliases(visible)
     }
 
     private suspend fun searchConversationsFromCore(query: String): List<ConversationItem> {
@@ -1534,7 +1742,35 @@ class AdaCoreViewModel(private val appContext: Context) : ViewModel() {
         }
     }
 
-    fun addRelayNode(relayUrl: String): Boolean = core?.addRelayNode(relayUrl) ?: false
+    fun isPeerBlocked(peerIdB64: String?): Boolean = blockedPeersStore.isBlocked(peerIdB64)
+
+    fun blockPeer(peerIdB64: String) {
+        val peer = peerIdB64.trim()
+        if (peer.isEmpty()) return
+        _blockedPeers.value = blockedPeersStore.block(peer)
+        val convId = "d:$peer"
+        viewModelScope.launch(Dispatchers.IO) {
+            core?.clearConversationMessages(convId)
+            core?.deleteConversation(convId)
+            if (activeConvId == convId) {
+                _messages.value = emptyList()
+            }
+            refreshConversations()
+        }
+    }
+
+    fun unblockPeer(peerIdB64: String) {
+        val peer = peerIdB64.trim()
+        if (peer.isEmpty()) return
+        _blockedPeers.value = blockedPeersStore.unblock(peer)
+        refreshConversations()
+    }
+
+    fun addRelayNode(relayUrl: String): Boolean {
+        val ok = core?.addRelayNode(relayUrl) ?: false
+        if (ok) refreshRelayNodes()
+        return ok
+    }
 
     // ══════════════════════════════════════════════════════════════════════
     //  CALLS — delegates to CallManager
@@ -1554,6 +1790,15 @@ class AdaCoreViewModel(private val appContext: Context) : ViewModel() {
     }
     fun setMuted(muted: Boolean) = callManager.setMuted(muted)
     fun setSpeaker(speakerOn: Boolean) = callManager.setSpeaker(speakerOn)
+    fun setAudioOutputRoute(route: WebRTCBridge.AudioOutputRoute) = callManager.setAudioOutputRoute(route)
+    fun cycleAudioOutputRoute(): WebRTCBridge.AudioOutputRoute = callManager.cycleAudioOutputRoute()
+    fun onAudioRouteChanged(
+        route: WebRTCBridge.AudioOutputRoute,
+        available: List<WebRTCBridge.AudioOutputRoute>,
+    ) = callManager.onAudioRouteChanged(route, available)
+    fun onCallReconnecting(callIdHex: String) = callManager.onCallReconnecting(callIdHex)
+    fun onCallMediaConnected(callIdHex: String) = callManager.onCallMediaConnected(callIdHex)
+    fun dismissTerminalCall() = callManager.dismissTerminalCall()
     fun switchCamera() = callManager.switchCamera()
     fun setRemoteVideoSink(sink: org.webrtc.VideoSink?) = callManager.setRemoteVideoSink(sink)
     fun selectRemoteVideoPeer(peerIdB64: String?) = callManager.selectRemoteVideoPeer(peerIdB64)
@@ -1783,6 +2028,147 @@ class AdaCoreViewModel(private val appContext: Context) : ViewModel() {
         }
     }
 
+    fun queuePendingNodeBundle(rawInput: String): Boolean {
+        val parsed = NodeOnboardingHelper.parseSmartInput(rawInput)
+        if (parsed !is NodeOnboardingHelper.ParsedNodeInput.Bundle) return false
+        _pendingNodeBundle.value = parsed.bundle
+        return true
+    }
+
+    fun dismissPendingNodeBundle() {
+        _pendingNodeBundle.value = null
+    }
+
+    fun exportCurrentNodeBundleUri(label: String = "", includeTurnCredentials: Boolean = false): String {
+        val bridges = _bridgeStatus.value?.bridges.orEmpty().mapNotNull { obj ->
+            val rawLine = obj.optString("bridge_line", "").trim()
+            if (rawLine.isNotEmpty()) {
+                rawLine
+            } else {
+                val proto = obj.optString("protocol", "").trim()
+                val addr = obj.optString("address", "").trim()
+                val fp = obj.optString("fingerprint", "").trim()
+                val host = obj.optString("hostname", "").trim()
+                if (proto.isNotEmpty() && addr.isNotEmpty()) {
+                    buildString {
+                        append(proto).append(' ').append(addr)
+                        if (fp.isNotEmpty()) append(' ').append(fp)
+                        if (host.isNotEmpty()) append(" hostname=").append(host)
+                    }
+                } else null
+            }
+        }
+        val relayCfg = _relayNodesConfig.value
+        val turnCfg = _turnSettings.value
+        val turnBundle = if (turnCfg.hasCustomTurn) {
+            NodeOnboardingHelper.TurnBundleConfig(
+                url = turnCfg.customTurnUrl.trim(),
+                username = if (includeTurnCredentials) turnCfg.customTurnUsername.trim() else "",
+                credential = if (includeTurnCredentials) turnCfg.customTurnCredential.trim() else "",
+            )
+        } else null
+        val bootstrapPrefs = appContext.getSharedPreferences(AdaConfig.BOOTSTRAP_PREFS, Context.MODE_PRIVATE)
+        val manifestUrl = bootstrapPrefs.getString(AdaConfig.KEY_CUSTOM_MANIFEST_URL, "").orEmpty().trim().takeIf { it.isNotEmpty() }
+        val manifestKey = bootstrapPrefs.getString(AdaConfig.KEY_CUSTOM_MANIFEST_PUBLIC_KEY, "").orEmpty().trim().takeIf { it.isNotEmpty() }
+        return NodeOnboardingHelper.encodeBundleUri(
+            NodeOnboardingHelper.NodeRelayBundle(
+                version = 1,
+                label = label.trim(),
+                bridges = bridges,
+                derpRelays = relayCfg.customRelays,
+                useDefaultN0 = relayCfg.useDefaultN0,
+                turn = turnBundle,
+                manifestUrl = manifestUrl,
+                manifestKeyHex = manifestKey,
+            )
+        )
+    }
+
+    fun applyNodeBundle(
+        bundle: NodeOnboardingHelper.NodeRelayBundle,
+        includeBridges: Boolean = true,
+        includeDerp: Boolean = true,
+        includeTurn: Boolean = true,
+        includeManifest: Boolean = true,
+        onComplete: (String) -> Unit = {},
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            var addedBridges = 0
+            var addedRelays = 0
+            var appliedTurn = false
+            var appliedManifest = false
+
+            if (includeBridges) {
+                for (line in bundle.bridges) {
+                    val trimmed = line.trim()
+                    if (trimmed.isNotEmpty() && trimmed.length <= 512) {
+                        val res = core?.addBridgeDetailed(trimmed)
+                        if (res?.success == true) addedBridges++
+                    }
+                }
+            }
+            if (includeDerp) {
+                for (relayUrl in bundle.derpRelays) {
+                    if (core?.addRelayNode(relayUrl.trim()) == true) {
+                        addedRelays++
+                    }
+                }
+                if (bundle.useDefaultN0 == false && (addedRelays > 0 || _relayNodesConfig.value.customRelays.isNotEmpty())) {
+                    core?.setUseDefaultRelays(false)
+                }
+            }
+            if (includeTurn && bundle.turn != null) {
+                val cur = _turnSettings.value
+                val updated = cur.copy(
+                    customTurnUrl = bundle.turn.url.trim(),
+                    customTurnUsername = bundle.turn.username.trim().ifBlank { cur.customTurnUsername },
+                    customTurnCredential = bundle.turn.credential.trim().ifBlank { cur.customTurnCredential },
+                )
+                WebRTCBridge.saveTurnSettings(appContext, updated)
+                _turnSettings.value = updated
+                appliedTurn = true
+            }
+            if (includeManifest) {
+                val keyHex = bundle.manifestKeyHex?.trim().orEmpty()
+                if (keyHex.length == 64) {
+                    if (core?.addTrustedManifestPublisher(keyHex) == true) {
+                        appliedManifest = true
+                    }
+                }
+                val mUrl = bundle.manifestUrl?.trim().orEmpty()
+                if (mUrl.startsWith("https://")) {
+                    appContext.getSharedPreferences(AdaConfig.BOOTSTRAP_PREFS, Context.MODE_PRIVATE).edit()
+                        .putString(AdaConfig.KEY_CUSTOM_MANIFEST_URL, mUrl)
+                        .putString(AdaConfig.KEY_CUSTOM_MANIFEST_PUBLIC_KEY, keyHex)
+                        .apply()
+                    val res = core?.importBridgeManifestUrlDetailed(mUrl, keyHex)
+                    if (res?.success == true) appliedManifest = true
+                }
+            }
+
+            loadBridgeStatus()
+            refreshRelayNodes()
+            refreshTrustedManifestPublishers()
+
+            val parts = buildList {
+                if (addedBridges > 0) add("мостов: $addedBridges")
+                if (addedRelays > 0) add("DERP-реле: $addedRelays")
+                if (appliedTurn) add("TURN")
+                if (appliedManifest) add("манифест")
+            }
+            val summary = if (parts.isEmpty()) {
+                "Связка обработана (новых изменений не внесено)"
+            } else {
+                "Применено из связки: ${parts.joinToString(", ")}"
+            }
+            withContext(Dispatchers.Main) {
+                _pendingNodeBundle.value = null
+                _bridgeImportNotice.value = BridgeImportNotice(summary, isError = false)
+                onComplete(summary)
+            }
+        }
+    }
+
     fun detectCensorship() {
         viewModelScope.launch(Dispatchers.IO) {
             val json = core?.detectCensorshipJson() ?: "{\"level\":\"None\"}"
@@ -1868,10 +2254,20 @@ class AdaCoreViewModel(private val appContext: Context) : ViewModel() {
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val syncUrl = c.getLinkedDeviceSyncUrl() ?: return@launch
-                // Reject non-http:// URLs to prevent SSRF if the stored sync URL
-                // were ever set to a file://, https:// or other dangerous scheme.
-                if (!syncUrl.startsWith("http://")) {
-                    Log.w(TAG, "pushSyncToDesktop: unexpected syncUrl scheme, skipping")
+                if (!syncUrl.startsWith("http://") || syncUrl.contains('\r') || syncUrl.contains('\n')) {
+                    Log.w(TAG, "pushSyncToDesktop: invalid syncUrl, skipping")
+                    return@launch
+                }
+                val parsedSync = java.net.URL(syncUrl)
+                val syncHost = parsedSync.host
+                val syncPort = if (parsedSync.port > 0) parsedSync.port else 80
+                // Stage 2.4: Enforce RFC1918/LAN/loopback only (blocks SSRF to public hosts)
+                val isPrivateSyncHost = runCatching {
+                    val addr = java.net.InetAddress.getByName(syncHost)
+                    addr.isSiteLocalAddress || addr.isLinkLocalAddress || addr.isLoopbackAddress
+                }.getOrDefault(false)
+                if (syncHost.isBlank() || syncHost.contains('\r') || syncHost.contains('\n') || !isPrivateSyncHost) {
+                    Log.w(TAG, "pushSyncToDesktop: refusing non-private or invalid sync host")
                     return@launch
                 }
                 val linkKeyHex = c.getLinkKeyHex() ?: return@launch
@@ -1896,11 +2292,12 @@ class AdaCoreViewModel(private val appContext: Context) : ViewModel() {
                 val sealedB64 = c.sealSyncPushJson(chatMsgJson) ?: return@launch
 
                 // POST to desktop sync server via direct socket HTTP (bypasses cleartext restriction).
-                val parsedSync = java.net.URL(syncUrl)
-                val syncHost = parsedSync.host
-                val syncPort = if (parsedSync.port > 0) parsedSync.port else 80
                 val bodyBytes = sealedB64.toByteArray(Charsets.UTF_8)
                 val authHeaders = DesktopSyncAuth.computeHeaderMap(linkKeyHex, "POST", "/sync", sealedB64)
+                if (authHeaders.any { (k, v) -> k.contains('\r') || k.contains('\n') || v.contains('\r') || v.contains('\n') }) {
+                    Log.w(TAG, "pushSyncToDesktop: invalid auth header characters")
+                    return@launch
+                }
 
                 java.net.Socket().use { sock ->
                     sock.connect(java.net.InetSocketAddress(syncHost, syncPort), 5_000)
@@ -1977,11 +2374,15 @@ class AdaCoreViewModel(private val appContext: Context) : ViewModel() {
                 val peerId = event.raw.optString("peer_id")
                 val safetyNumber = event.raw.optString("safety_number")
                 val ikAuthenticated = event.raw.optBoolean("ik_authenticated", false)
-                _contactKeyChangeEvents.value = ContactKeyChangeEvent(
-                    peerIdB64 = peerId,
-                    safetyNumber = safetyNumber,
-                    ikAuthenticated = ikAuthenticated,
-                )
+                if (peerId.isNotBlank()) {
+                    _keyChangedPeers.value = _keyChangedPeers.value + (
+                        peerId to ContactKeyChangeEvent(
+                            peerIdB64 = peerId,
+                            safetyNumber = safetyNumber,
+                            ikAuthenticated = ikAuthenticated,
+                        )
+                    )
+                }
                 refreshVerifiedContacts()
                 refreshConversations()
                 if (activeConvId == "d:$peerId") {
@@ -1990,14 +2391,19 @@ class AdaCoreViewModel(private val appContext: Context) : ViewModel() {
             }
             "MessageReceived" -> {
                 val sender = event.raw.optString("sender")
-                val directConvId = "d:$sender"
                 val groupConvId = event.raw.optString("group_id", "")
                     .takeIf { it.isNotBlank() }?.let { "g:$it" }
+                if (groupConvId == null && blockedPeersStore.isBlocked(sender)) {
+                    Log.d(TAG, "MessageReceived dropped from blocked peer")
+                    return
+                }
+                val directConvId = "d:$sender"
                 val relevantConv = groupConvId ?: directConvId
                 if (relevantConv == activeConvId) {
                     activeConvId?.let { refreshMessages(it) }
                 } else {
-                    val senderName = event.raw.optString("sender_name", "").ifBlank { sender.take(8) + "…" }
+                    val senderName = contactAliasStore.getAlias(sender)
+                        ?: event.raw.optString("sender_name", "").ifBlank { sender.take(8) + "…" }
                     val text = event.raw.optString("text", appContext.getString(R.string.notification_default_message)).let {
                         if (it.length > 80) it.take(80) + "…" else it
                     }
@@ -2021,9 +2427,14 @@ class AdaCoreViewModel(private val appContext: Context) : ViewModel() {
             "IncomingCall" -> {
                 val callId = event.raw.optString("call_id")
                 val peer   = event.raw.optString("peer")
+                val groupIdHex = event.raw.optString("group_id").takeIf { it.isNotBlank() }
+                if (groupIdHex == null && blockedPeersStore.isBlocked(peer)) {
+                    Log.d(TAG, "IncomingCall auto-declined for blocked peer")
+                    viewModelScope.launch(Dispatchers.IO) { core?.declineCall(callId, peer) }
+                    return
+                }
                 val video  = event.raw.optBoolean("has_video")
                 val offer  = event.raw.optString("offer_sdp", "")
-                val groupIdHex = event.raw.optString("group_id").takeIf { it.isNotBlank() }
                 val sessionIdHex = event.raw.optString("call_session_id").takeIf { it.isNotBlank() }
                 val participants = buildList {
                     val rawParticipants = event.raw.optJSONArray("participants")
@@ -2066,6 +2477,14 @@ class AdaCoreViewModel(private val appContext: Context) : ViewModel() {
                 callManager.onCallStateChangedEvent(event.raw)
                 val stateStr = event.raw.optString("state", "")
                 if (stateStr == "Ended" || stateStr == "Failed") refreshCallHistory()
+            }
+            "CallFailed" -> {
+                callManager.onCallFailedEvent(event.raw)
+                refreshCallHistory()
+            }
+            "CallUnavailable" -> {
+                callManager.onCallUnavailableEvent(event.raw)
+                refreshCallHistory()
             }
             "TransferEvent" -> {
                 val evType     = event.raw.optString("event", "")
@@ -2221,7 +2640,10 @@ class AdaCoreViewModel(private val appContext: Context) : ViewModel() {
         _localMeshAvailable.value = false
         _lastTransportOutcome.value = null
         _irohUp.value = false
-        transferManager.clearCache()
+        // Stage 2.2: Clean PIN (decoy mode) MUST NEVER delete real attachment cache on disk!
+        if (!cleanMode) {
+            transferManager.clearCache()
+        }
     }
 
     private fun resetConnectivityState() {
@@ -2244,27 +2666,35 @@ class AdaCoreViewModel(private val appContext: Context) : ViewModel() {
     }
 
     fun enterCleanMode() {
+        // Stage 2.2: Isolate decoy mode — silence notifications & background jobs, clear only RAM UI state,
+        // NEVER delete real databases or cached files on disk.
+        AdaCoreHolder.isInCleanMode = true
+        runCatching {
+            val nm = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as? android.app.NotificationManager
+            nm?.cancelAll()
+        }
+        runCatching {
+            androidx.work.WorkManager.getInstance(appContext).cancelAllWork()
+        }
         zeroPatternCells()
         stopVoice()
         resetConnectivityState()
         dropActiveSession(cleanMode = true, initialized = true)
     }
 
-    fun executeKillCode() {
-        Log.w(TAG, "Kill code triggered — wiping all data")
-        zeroPatternCells()
-        stopVoice()
-        resetConnectivityState()
-        dropActiveSession(cleanMode = false, initialized = false)
+    fun executeKillCode(activity: android.app.Activity? = null) {
+        Log.w(TAG, "Kill code triggered — executing full SecureWipe")
         viewModelScope.launch(Dispatchers.IO) {
-            val dataDir = appContext.filesDir
-            dataDir.listFiles()?.forEach { it.deleteRecursively() }
-            val prefsDir = java.io.File(dataDir.parent, "shared_prefs")
-            prefsDir.listFiles()?.forEach { it.delete() }
-            withContext(Dispatchers.Main) {
-                appContext.getSharedPreferences(AdaConfig.IDENTITY_PREFS, Context.MODE_PRIVATE)
-                    .edit().clear().commit()
-            }
+            SecureWipeManager.wipeEverythingAndExit(
+                context = appContext,
+                activity = activity,
+                beforeFilesystemWipe = {
+                    zeroPatternCells()
+                    stopVoice()
+                    resetConnectivityState()
+                    dropActiveSession(cleanMode = false, initialized = false)
+                },
+            )
         }
     }
 

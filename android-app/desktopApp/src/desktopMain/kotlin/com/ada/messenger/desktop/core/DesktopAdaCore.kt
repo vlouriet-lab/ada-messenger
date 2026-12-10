@@ -76,11 +76,107 @@ class DesktopAdaCore private constructor(private val handle: Long) {
         @JvmStatic
         private external fun nativeDpapiUnprotect(data: ByteArray): ByteArray?
 
+        @JvmStatic
+        private external fun nativePinValidateStrength(pin: String, allowLegacy4Digit: Boolean): String?
+
+        @JvmStatic
+        private external fun nativePinVaultSealBundle(
+            realPin: String,
+            cleanPin: String?,
+            killPin: String?,
+            anchor: ByteArray,
+            realCells: ByteArray,
+            isDesktop: Boolean,
+        ): ByteArray?
+
+        @JvmStatic
+        private external fun nativePinVaultUnsealBundle(
+            pin: String,
+            anchor: ByteArray,
+            bundle: ByteArray,
+        ): String?
+
+        @JvmStatic
+        private external fun nativeDesktopAnchorProtect(
+            plaintext: ByteArray,
+            profileSalt: ByteArray,
+        ): String?
+
+        @JvmStatic
+        private external fun nativeDesktopAnchorUnprotect(
+            blob: ByteArray,
+            profileSalt: ByteArray,
+        ): String?
+
+        @JvmStatic
+        private external fun nativeDesktopAnchorDeleteTpm(): Boolean
+
+        @JvmStatic
+        private external fun nativeWindowsHardenProcess(): Boolean
+
+        @JvmStatic
+        private external fun nativeWindowsSetCaptureProtection(enabled: Boolean): Int
+
         fun patternValidateRegistration(cells: ByteArray): Boolean {
             if (cells.size != 32) return false
             DesktopAdaCoreLoader.ensureLoaded()
             return nativePatternValidateRegistration(cells) == 0
         }
+
+        fun pinValidateStrengthJson(pin: String, allowLegacy4Digit: Boolean = false): String? {
+            if (pin.isEmpty()) return null
+            DesktopAdaCoreLoader.ensureLoaded()
+            return nativePinValidateStrength(pin, allowLegacy4Digit)
+        }
+
+        fun pinVaultSealBundle(
+            realPin: String,
+            cleanPin: String?,
+            killPin: String?,
+            protocolAnchor: ByteArray,
+            realCells: ByteArray,
+        ): ByteArray? {
+            if (realPin.isBlank() || protocolAnchor.size != 32 || realCells.size != 32) return null
+            DesktopAdaCoreLoader.ensureLoaded()
+            return nativePinVaultSealBundle(realPin, cleanPin, killPin, protocolAnchor, realCells, true)
+        }
+
+        fun pinVaultUnsealBundleJson(
+            pin: String,
+            protocolAnchor: ByteArray,
+            bundle: ByteArray,
+        ): String? {
+            if (pin.isBlank() || protocolAnchor.size != 32 || bundle.size < 7) return null
+            DesktopAdaCoreLoader.ensureLoaded()
+            return nativePinVaultUnsealBundle(pin, protocolAnchor, bundle)
+        }
+
+        fun desktopAnchorProtectJson(plaintext: ByteArray, profileSalt: ByteArray): String? {
+            if (plaintext.isEmpty()) return null
+            DesktopAdaCoreLoader.ensureLoaded()
+            return nativeDesktopAnchorProtect(plaintext, profileSalt)
+        }
+
+        fun desktopAnchorUnprotectJson(blob: ByteArray, profileSalt: ByteArray): String? {
+            if (blob.isEmpty()) return null
+            DesktopAdaCoreLoader.ensureLoaded()
+            return nativeDesktopAnchorUnprotect(blob, profileSalt)
+        }
+
+        fun desktopAnchorDeleteTpm(): Boolean = runCatching {
+            DesktopAdaCoreLoader.ensureLoaded()
+            nativeDesktopAnchorDeleteTpm()
+        }.getOrDefault(false)
+
+        fun windowsHardenProcess(): Boolean = runCatching {
+            DesktopAdaCoreLoader.ensureLoaded()
+            nativeWindowsHardenProcess()
+        }.getOrDefault(false)
+
+        fun windowsSetCaptureProtection(enabled: Boolean): Int = runCatching {
+            DesktopAdaCoreLoader.ensureLoaded()
+            nativeWindowsSetCaptureProtection(enabled)
+        }.getOrDefault(0)
 
         fun pinVaultSeal(
             pin: String,
@@ -174,8 +270,19 @@ class DesktopAdaCore private constructor(private val handle: Long) {
     private external fun nativeGetLinkKeyHex(handle: Long): String?
     private external fun nativeHandleSyncPush(handle: Long, linkKeyHex: String, dataB64: String): Int
     private external fun nativeSendText(handle: Long, peerIdB64: String, text: String): Int
+    private external fun nativeSendReply(handle: Long, peerIdB64: String, text: String, replyToMsgIdHex: String): Int
+    private external fun nativeEditMessage(handle: Long, peerIdB64: String, targetMsgIdHex: String, newText: String): Int
+    private external fun nativeSendReaction(handle: Long, peerIdB64: String, targetMsgIdHex: String, emoji: String): Int
     private external fun nativeSendGroupText(handle: Long, groupIdHex: String, text: String): Int
+    private external fun nativeSendGroupReply(handle: Long, groupIdHex: String, text: String, replyToMsgIdHex: String): Int
+    private external fun nativeEditGroupMessage(handle: Long, groupIdHex: String, targetMsgIdHex: String, newText: String): Int
+    private external fun nativeSendGroupReaction(handle: Long, groupIdHex: String, targetMsgIdHex: String, emoji: String): Int
     private external fun nativeCreateGroup(handle: Long, groupName: String): String?
+    private external fun nativeInviteToGroup(handle: Long, groupIdHex: String, peerIdB64: String): Int
+    private external fun nativeRemoveGroupMember(handle: Long, groupIdHex: String, peerIdB64: String): Int
+    private external fun nativeLeaveGroup(handle: Long, groupIdHex: String): Int
+    private external fun nativeGetGroupsJson(handle: Long): String?
+    private external fun nativeGetGroupInfoJson(handle: Long, groupIdHex: String): String?
     private external fun nativeGetConversationsJson(handle: Long): String?
     private external fun nativeSearchConversationsJson(handle: Long, query: String): String?
     private external fun nativeGetMessagesJson(handle: Long, convId: String, limit: Int): String?
@@ -255,9 +362,16 @@ class DesktopAdaCore private constructor(private val handle: Long) {
     private external fun nativeClearContactVerified(handle: Long, peerIdB64: String): Int
     private external fun nativeSetPeerDirectP2PAllowed(handle: Long, peerIdB64: String, allowed: Boolean): Int
     private external fun nativeIsPeerDirectP2PAllowed(handle: Long, peerIdB64: String): Boolean
+    private external fun nativeSetPeerDirectP2pPolicy(handle: Long, peerIdB64: String, policy: String): Int
+    private external fun nativeGetDirectP2pStatusJson(handle: Long, peerIdB64: String): String?
+    private external fun nativeGrantEphemeralDirectP2p(handle: Long, peerIdB64: String): Int
+    private external fun nativeRevokeEphemeralDirectP2p(handle: Long, peerIdB64: String): Int
     private external fun nativeAcceptContactKeyChange(handle: Long, peerIdB64: String): Int
     private external fun nativeRejectContactKeyChange(handle: Long, peerIdB64: String): Int
     private external fun nativeAddRelayNode(handle: Long, relayUrl: String): Int
+    private external fun nativeRemoveRelayNode(handle: Long, relayUrl: String): Int
+    private external fun nativeListRelayNodesJson(handle: Long): String?
+    private external fun nativeSetUseDefaultRelays(handle: Long, enabled: Int): Int
     private external fun nativeSetBridgeMode(handle: Long, modeStr: String): Int
     private external fun nativeSetRelayOnly(handle: Long, enabled: Int): Int
     private external fun nativeSetConnectionProfile(handle: Long, connectionProfile: String): Int
@@ -272,6 +386,14 @@ class DesktopAdaCore private constructor(private val handle: Long) {
         manifestUrl: String,
         trustedPublicKeyHex: String,
     ): Int
+    private external fun nativeListTrustedManifestPublishersJson(handle: Long): String?
+    private external fun nativeAddTrustedManifestPublisher(handle: Long, keyHex: String): Int
+    private external fun nativeRemoveTrustedManifestPublisher(handle: Long, keyHex: String): Int
+    private external fun nativePreviewBridgeManifestJson(
+        handle: Long,
+        manifestJson: String,
+        trustedPublicKeyHex: String,
+    ): String?
 
     // ── Off-Grid Radio Mesh Integration ────────────────────────────────────
     private external fun nativeReceiveMeshBytes(handle: Long, peerB64: String, bytes: ByteArray): Int
@@ -281,6 +403,8 @@ class DesktopAdaCore private constructor(private val handle: Long) {
     private external fun nativeMeshRadioRegisterPeer(handle: Long, peerB64: String): Int
     private external fun nativeMeshRadioUpdateMetrics(handle: Long, peerB64: String, transportKind: Int, hwAddr: String, rssiDbm: Int): Int
     private external fun nativeMeshRadioPrepareFrames(handle: Long, peerB64: String, wireBytes: ByteArray, transportKind: Int, requiresAck: Boolean): Array<ByteArray>?
+    private external fun nativeMeshRadioSetDtnRelayEnabled(handle: Long, enabled: Boolean): Int
+    private external fun nativeMeshRadioListRoutes(handle: Long): String
 
     fun receiveMeshBytes(peerB64: String, bytes: ByteArray): Boolean =
         withHandle { nativeReceiveMeshBytes(it, peerB64, bytes) == 0 } ?: false
@@ -303,6 +427,12 @@ class DesktopAdaCore private constructor(private val handle: Long) {
     fun meshRadioPrepareFrames(peerB64: String, wireBytes: ByteArray, transportKind: Int = 4, requiresAck: Boolean = true): List<ByteArray> =
         withHandle { nativeMeshRadioPrepareFrames(it, peerB64, wireBytes, transportKind, requiresAck) }?.toList() ?: emptyList()
 
+    fun meshRadioSetDtnRelayEnabled(enabled: Boolean): Boolean =
+        withHandle { nativeMeshRadioSetDtnRelayEnabled(it, enabled) == 0 } ?: false
+
+    fun meshRadioListRoutesJson(): String =
+        withHandle { nativeMeshRadioListRoutes(it) } ?: "[]"
+
     fun getPeerId(): String? = withHandle { nativeGetPeerId(it) }
 
     fun getDisplayName(): String? = withHandle { nativeGetDisplayName(it) }
@@ -322,11 +452,44 @@ class DesktopAdaCore private constructor(private val handle: Long) {
     fun sendText(peerIdB64: String, text: String): Boolean =
         withHandle { nativeSendText(it, peerIdB64, text) == 0 } ?: false
 
+    fun sendReply(peerIdB64: String, text: String, replyToMsgIdHex: String): Boolean =
+        withHandle { nativeSendReply(it, peerIdB64, text, replyToMsgIdHex) == 0 } ?: false
+
+    fun editMessage(peerIdB64: String, targetMsgIdHex: String, newText: String): Boolean =
+        withHandle { nativeEditMessage(it, peerIdB64, targetMsgIdHex, newText) == 0 } ?: false
+
+    fun sendReaction(peerIdB64: String, targetMsgIdHex: String, emoji: String): Boolean =
+        withHandle { nativeSendReaction(it, peerIdB64, targetMsgIdHex, emoji) == 0 } ?: false
+
     fun sendGroupText(groupIdHex: String, text: String): Boolean =
         withHandle { nativeSendGroupText(it, groupIdHex, text) == 0 } ?: false
 
+    fun sendGroupReply(groupIdHex: String, text: String, replyToMsgIdHex: String): Boolean =
+        withHandle { nativeSendGroupReply(it, groupIdHex, text, replyToMsgIdHex) == 0 } ?: false
+
+    fun editGroupMessage(groupIdHex: String, targetMsgIdHex: String, newText: String): Boolean =
+        withHandle { nativeEditGroupMessage(it, groupIdHex, targetMsgIdHex, newText) == 0 } ?: false
+
+    fun sendGroupReaction(groupIdHex: String, targetMsgIdHex: String, emoji: String): Boolean =
+        withHandle { nativeSendGroupReaction(it, groupIdHex, targetMsgIdHex, emoji) == 0 } ?: false
+
     fun createGroup(groupName: String): String? =
         withHandle { nativeCreateGroup(it, groupName) }
+
+    fun inviteToGroup(groupIdHex: String, peerIdB64: String): Boolean =
+        withHandle { nativeInviteToGroup(it, groupIdHex, peerIdB64) == 0 } ?: false
+
+    fun removeGroupMember(groupIdHex: String, peerIdB64: String): Boolean =
+        withHandle { nativeRemoveGroupMember(it, groupIdHex, peerIdB64) == 0 } ?: false
+
+    fun leaveGroup(groupIdHex: String): Boolean =
+        withHandle { nativeLeaveGroup(it, groupIdHex) == 0 } ?: false
+
+    fun getGroupsJson(): String =
+        withHandle { nativeGetGroupsJson(it) } ?: "[]"
+
+    fun getGroupInfoJson(groupIdHex: String): String? =
+        withHandle { nativeGetGroupInfoJson(it, groupIdHex) }
 
     fun getConversationsJson(): String = withHandle { nativeGetConversationsJson(it) } ?: "[]"
 
@@ -521,6 +684,18 @@ class DesktopAdaCore private constructor(private val handle: Long) {
     fun isPeerDirectP2PAllowed(peerIdB64: String): Boolean =
         withHandle { nativeIsPeerDirectP2PAllowed(it, peerIdB64) } ?: false
 
+    fun setPeerDirectP2pPolicy(peerIdB64: String, policy: String): Boolean =
+        withHandle { nativeSetPeerDirectP2pPolicy(it, peerIdB64, policy) == 0 } ?: false
+
+    fun getDirectP2pStatusJson(peerIdB64: String): String =
+        withHandle { nativeGetDirectP2pStatusJson(it, peerIdB64) } ?: "{}"
+
+    fun grantEphemeralDirectP2p(peerIdB64: String): Boolean =
+        withHandle { nativeGrantEphemeralDirectP2p(it, peerIdB64) == 0 } ?: false
+
+    fun revokeEphemeralDirectP2p(peerIdB64: String): Boolean =
+        withHandle { nativeRevokeEphemeralDirectP2p(it, peerIdB64) == 0 } ?: false
+
     fun acceptContactKeyChange(peerIdB64: String): Boolean =
         withHandle { nativeAcceptContactKeyChange(it, peerIdB64) == 0 } ?: false
 
@@ -529,6 +704,15 @@ class DesktopAdaCore private constructor(private val handle: Long) {
 
     fun addRelayNode(relayUrl: String): Boolean =
         withHandle { nativeAddRelayNode(it, relayUrl) == 0 } ?: false
+
+    fun removeRelayNode(relayUrl: String): Boolean =
+        withHandle { nativeRemoveRelayNode(it, relayUrl) == 0 } ?: false
+
+    fun listRelayNodesJson(): String =
+        withHandle { nativeListRelayNodesJson(it) } ?: "{\"custom\":[],\"use_default_n0\":true}"
+
+    fun setUseDefaultRelays(enabled: Boolean): Boolean =
+        withHandle { nativeSetUseDefaultRelays(it, if (enabled) 1 else 0) == 0 } ?: false
 
     fun setBridgeMode(modeStr: String): Boolean =
         withHandle { nativeSetBridgeMode(it, modeStr) == 0 } ?: false
@@ -561,6 +745,37 @@ class DesktopAdaCore private constructor(private val handle: Long) {
             error = if (ok) null else nativeTakeLastErrorMessage(activeHandle),
         )
     } ?: DesktopBridgeOperationResult(false)
+
+    fun listTrustedManifestPublishersJson(): String =
+        withHandle { nativeListTrustedManifestPublishersJson(it) } ?: "[]"
+
+    fun addTrustedManifestPublisherDetailed(keyHex: String): DesktopBridgeOperationResult =
+        withHandle { activeHandle ->
+            val ok = nativeAddTrustedManifestPublisher(activeHandle, keyHex) == 0
+            DesktopBridgeOperationResult(
+                success = ok,
+                error = if (ok) null else nativeTakeLastErrorMessage(activeHandle),
+            )
+        } ?: DesktopBridgeOperationResult(false)
+
+    fun removeTrustedManifestPublisherDetailed(keyHex: String): DesktopBridgeOperationResult =
+        withHandle { activeHandle ->
+            val ok = nativeRemoveTrustedManifestPublisher(activeHandle, keyHex) == 0
+            DesktopBridgeOperationResult(
+                success = ok,
+                error = if (ok) null else nativeTakeLastErrorMessage(activeHandle),
+            )
+        } ?: DesktopBridgeOperationResult(false)
+
+    fun previewBridgeManifestJson(
+        manifestJson: String,
+        trustedPublicKeyHex: String = "",
+    ): String? = withHandle { nativePreviewBridgeManifestJson(it, manifestJson, trustedPublicKeyHex) }
+
+    private external fun nativeCheckpointDatabases(handle: Long): Int
+
+    fun checkpointDatabases(): Boolean =
+        withHandle { nativeCheckpointDatabases(it) == 0 } ?: false
 
     fun close() {
         if (freed.compareAndSet(false, true)) {

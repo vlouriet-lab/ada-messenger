@@ -2,11 +2,6 @@ package com.ada.messenger.ui.components
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.InfiniteRepeatableSpec
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -15,11 +10,13 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -28,38 +25,21 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.ada.messenger.R
 import com.ada.messenger.core.AdaCoreViewModel.ConnectionLevel
 import com.ada.messenger.core.TransportOutcomeSummary
-
-// Palette — chosen for sufficient contrast on both dark and light themes.
-private val GreenBg = Color(0xFF1B5E20)
-private val GreenDot = Color(0xFF66BB6A)
-private val YellowBg = Color(0xFF4E4100)
-private val YellowDot = Color(0xFFFFD54F)
-private val OrangeBg = Color(0xFF4E2600)
-private val OrangeDot = Color(0xFFFFB74D)
-private val RedBg = Color(0xFF4E0000)
-private val RedDot = Color(0xFFEF5350)
+import com.ada.messenger.ui.theme.adaColors
+import kotlinx.coroutines.delay
 
 /**
- * Thin colour-coded bar showing the current network connection health.
- *
- * - **GREEN** — connected, messages delivered instantly.
- * - **YELLOW** — connected with possible delays.
- * - **ORANGE** — limited connectivity, heavy features (calls) unavailable.
- * - **RED** — no connection at all.
- *
- * The bar animates smoothly between states. When the connection is GREEN the
- * bar is as unobtrusive as possible (single thin line).
+ * Maps internal transport route identifiers to user-facing string resources.
+ * Kept internal for unit testing (`ConnectionStatusBarTest`).
  */
 internal fun connectionRouteLabelRes(route: String?): Int? = when (route) {
     "iroh_live" -> R.string.conn_route_iroh_live
@@ -75,6 +55,10 @@ internal fun connectionRouteLabelRes(route: String?): Int? = when (route) {
     else -> null
 }
 
+/**
+ * Quiet, low-saturation connection health strip that stays completely out of the way
+ * when healthy (`GREEN`) and gently notifies when transport degrades or disconnects.
+ */
 @Composable
 fun ConnectionStatusBar(
     level: ConnectionLevel,
@@ -88,46 +72,48 @@ fun ConnectionStatusBar(
         if (level != ConnectionLevel.GREEN) {
             isVisible = true
         } else if (autoHideWhenGreen) {
-            delay(3500L)
+            delay(2500L)
             isVisible = false
         } else {
             isVisible = true
         }
     }
 
+    val ada = MaterialTheme.adaColors
+
     AnimatedVisibility(
         visible = isVisible,
-        enter = expandVertically(animationSpec = tween(300)) + fadeIn(animationSpec = tween(300)),
-        exit = shrinkVertically(animationSpec = tween(400)) + fadeOut(animationSpec = tween(400)),
+        enter = expandVertically(animationSpec = tween(240)) + fadeIn(animationSpec = tween(240)),
+        exit = shrinkVertically(animationSpec = tween(280)) + fadeOut(animationSpec = tween(240)),
     ) {
         val bg by animateColorAsState(
             targetValue = when (level) {
-                ConnectionLevel.GREEN  -> GreenBg
-                ConnectionLevel.YELLOW -> YellowBg
-                ConnectionLevel.ORANGE -> OrangeBg
-                ConnectionLevel.RED    -> RedBg
+                ConnectionLevel.GREEN  -> ada.statusGoodBg
+                ConnectionLevel.YELLOW -> ada.statusWarnBg
+                ConnectionLevel.ORANGE -> ada.statusWarnBg
+                ConnectionLevel.RED    -> ada.statusErrorBg
             },
-            animationSpec = tween(400),
+            animationSpec = tween(280),
             label = "conn_bg",
         )
         val dot by animateColorAsState(
             targetValue = when (level) {
-                ConnectionLevel.GREEN  -> GreenDot
-                ConnectionLevel.YELLOW -> YellowDot
-                ConnectionLevel.ORANGE -> OrangeDot
-                ConnectionLevel.RED    -> RedDot
+                ConnectionLevel.GREEN  -> ada.onlineDot
+                ConnectionLevel.YELLOW -> ada.statusWarnDot
+                ConnectionLevel.ORANGE -> ada.statusWarnDot
+                ConnectionLevel.RED    -> ada.statusErrorDot
             },
-            animationSpec = tween(400),
+            animationSpec = tween(280),
             label = "conn_dot",
         )
         val textColor by animateColorAsState(
             targetValue = when (level) {
-                ConnectionLevel.GREEN  -> Color(0xFFA5D6A7)
-                ConnectionLevel.YELLOW -> Color(0xFFFFF9C4)
-                ConnectionLevel.ORANGE -> Color(0xFFFFE0B2)
-                ConnectionLevel.RED    -> Color(0xFFFFCDD2)
+                ConnectionLevel.GREEN  -> ada.statusGoodFg
+                ConnectionLevel.YELLOW -> ada.statusWarnFg
+                ConnectionLevel.ORANGE -> ada.statusWarnFg
+                ConnectionLevel.RED    -> ada.statusErrorFg
             },
-            animationSpec = tween(400),
+            animationSpec = tween(280),
             label = "conn_text",
         )
 
@@ -144,38 +130,30 @@ fun ConnectionStatusBar(
             baseLabel
         }
 
-        val infiniteTransition = rememberInfiniteTransition(label = "pulse")
-        val pulseAlpha by infiniteTransition.animateFloat(
-            initialValue = 0.4f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(800),
-                repeatMode = RepeatMode.Reverse
-            ),
-            label = "pulse_alpha"
-        )
-
-        Row(
-            modifier = modifier
-                .fillMaxWidth()
-                .background(bg)
-                .padding(horizontal = 12.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Box(
+        Column(modifier = modifier.fillMaxWidth()) {
+            Row(
                 modifier = Modifier
-                    .size(8.dp)
-                    .clip(CircleShape)
-                    .background(dot.copy(alpha = if (level == ConnectionLevel.GREEN) pulseAlpha else 1f))
-            )
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelSmall,
-                color = textColor,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+                    .fillMaxWidth()
+                    .background(bg)
+                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(dot),
+                )
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = textColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            HorizontalDivider(thickness = 1.dp, color = ada.hairline)
         }
     }
 }

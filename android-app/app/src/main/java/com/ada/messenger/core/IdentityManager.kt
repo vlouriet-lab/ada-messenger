@@ -905,6 +905,8 @@ class IdentityManager(private val appContext: Context) {
                 SecretKeySpec(keyBytes, "AES"),
                 GCMParameterSpec(BG_TAG_LEN, iv),
             )
+            // Stage 2.3: bind RECOVERY_MAGIC + salt via GCM AAD to prevent header/salt tampering
+            cipher.updateAAD(RECOVERY_MAGIC + salt)
             val ciphertext = cipher.doFinal(plaintext)
             ByteArrayOutputStream().apply {
                 write(RECOVERY_MAGIC)
@@ -937,7 +939,19 @@ class IdentityManager(private val appContext: Context) {
                 SecretKeySpec(keyBytes, "AES"),
                 GCMParameterSpec(BG_TAG_LEN, iv),
             )
-            cipher.doFinal(ciphertext)
+            cipher.updateAAD(RECOVERY_MAGIC + salt)
+            try {
+                cipher.doFinal(ciphertext)
+            } catch (_: AEADBadTagException) {
+                // Backward-compatible read of pre-Stage-2 bundles created without AAD.
+                val legacyCipher = Cipher.getInstance(BG_AES_GCM)
+                legacyCipher.init(
+                    Cipher.DECRYPT_MODE,
+                    SecretKeySpec(keyBytes, "AES"),
+                    GCMParameterSpec(BG_TAG_LEN, iv),
+                )
+                legacyCipher.doFinal(ciphertext)
+            }
         } catch (_: AEADBadTagException) {
             throw IllegalStateException("Incorrect recovery password or corrupted bundle.")
         } finally {
@@ -973,10 +987,13 @@ class IdentityManager(private val appContext: Context) {
     private val BG_PREFS_NAME     = "ada_bg_cells_v1"
     private val BG_PREF_CELLS_IV  = "cells_iv"
     private val BG_PREF_CELLS_ENC = "cells_enc"
+    private val BG_PREF_SAVED_AT  = "cells_saved_at_ms"
+    private val BG_PREF_EXPIRY_H  = "bg_key_expiry_hours"
     private val BG_PREF_ZERO_SECRET = "zero_secret_at_rest"
     private val BG_AES_GCM        = "AES/GCM/NoPadding"
     private val BG_KEYSTORE       = "AndroidKeyStore"
     private val BG_TAG_LEN        = 128
+    private val DEFAULT_BG_EXPIRY_HOURS = 72
 
     /**
      * Check if background unlock is allowed.
@@ -996,9 +1013,20 @@ class IdentityManager(private val appContext: Context) {
         }
     }
 
+    /** Hours of inactivity after which stored background cells automatically expire (default 72h; 0 = off). */
+    fun getBackgroundKeyExpiryHours(): Int {
+        val prefs = appContext.getSharedPreferences(BG_PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getInt(BG_PREF_EXPIRY_H, DEFAULT_BG_EXPIRY_HOURS).coerceAtLeast(0)
+    }
+
+    fun setBackgroundKeyExpiryHours(hours: Int) {
+        val prefs = appContext.getSharedPreferences(BG_PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putInt(BG_PREF_EXPIRY_H, hours.coerceAtLeast(0)).commit()
+    }
+
     /**
-     * Encrypt [cells] with a hardware-backed Keystore key (no user auth required)
-     * and persist IV + ciphertext in plain SharedPreferences.
+     * Encrypt [cells] with a hardware-backed Keystore key (StrongBox -> TEE, unlocked-device required)
+     * and persist IV + ciphertext + timestamp.
      * Called after every successful authentication.
      */
     fun saveBackgroundCells(cells: ByteArray) {
@@ -1017,6 +1045,7 @@ class IdentityManager(private val appContext: Context) {
             appContext.getSharedPreferences(BG_PREFS_NAME, Context.MODE_PRIVATE).edit()
                 .putString(BG_PREF_CELLS_IV,  Base64.encodeToString(iv,  Base64.NO_WRAP))
                 .putString(BG_PREF_CELLS_ENC, Base64.encodeToString(enc, Base64.NO_WRAP))
+                .putLong(BG_PREF_SAVED_AT, System.currentTimeMillis())
                 .commit()
             Log.d(TAG, "Background cells saved (${cells.size} bytes)")
         } catch (e: Exception) {
@@ -1025,8 +1054,8 @@ class IdentityManager(private val appContext: Context) {
     }
 
     /**
-     * Load and decrypt background cells.  Returns `null` if never saved, key was
-     * wiped (factory reset / app reinstall), or on any decryption error.
+     * Load and decrypt background cells. Returns `null` if never saved, expired (>72h inactivity),
+     * device locked (`setUnlockedDeviceRequired`), key wiped, or on any decryption error.
      */
     fun loadBackgroundCells(): ByteArray? {
         if (!isBackgroundUnlockAllowed()) {
@@ -1035,6 +1064,17 @@ class IdentityManager(private val appContext: Context) {
         }
         return try {
             val prefs = appContext.getSharedPreferences(BG_PREFS_NAME, Context.MODE_PRIVATE)
+            val expiryHours = prefs.getInt(BG_PREF_EXPIRY_H, DEFAULT_BG_EXPIRY_HOURS)
+            if (expiryHours > 0) {
+                val savedAt = prefs.getLong(BG_PREF_SAVED_AT, 0L)
+                val now = System.currentTimeMillis()
+                val maxAgeMs = expiryHours * 3_600_000L
+                if (savedAt <= 0L || now < savedAt || (now - savedAt) > maxAgeMs) {
+                    Log.w(TAG, "Background cells expired (inactivity > ${expiryHours}h or clock rollback) — clearing")
+                    clearBackgroundCells()
+                    return null
+                }
+            }
             val ivB64  = prefs.getString(BG_PREF_CELLS_IV,  null) ?: return null
             val encB64 = prefs.getString(BG_PREF_CELLS_ENC, null) ?: return null
             val iv  = Base64.decode(ivB64,  Base64.NO_WRAP)
@@ -1047,16 +1087,20 @@ class IdentityManager(private val appContext: Context) {
             Log.d(TAG, "Background cells loaded (${cells.size} bytes)")
             cells
         } catch (e: Exception) {
-            Log.w(TAG, "loadBackgroundCells failed (expected on first run or after reinstall): ${e.message}")
+            Log.w(TAG, "loadBackgroundCells failed (expected on first run, locked device, or after reinstall): ${e.message}")
             null
         }
     }
 
-    /** Clear background cells on logout / account wipe. */
+    /** Clear background cells on logout / account wipe / PIN crypto-shred. */
     fun clearBackgroundCells() {
         val prefs = appContext.getSharedPreferences(BG_PREFS_NAME, Context.MODE_PRIVATE)
         val zeroSecret = prefs.getBoolean(BG_PREF_ZERO_SECRET, false)
-        prefs.edit().clear().putBoolean(BG_PREF_ZERO_SECRET, zeroSecret).commit()
+        val expiryH = prefs.getInt(BG_PREF_EXPIRY_H, DEFAULT_BG_EXPIRY_HOURS)
+        prefs.edit().clear()
+            .putBoolean(BG_PREF_ZERO_SECRET, zeroSecret)
+            .putInt(BG_PREF_EXPIRY_H, expiryH)
+            .commit()
         try {
             val ks = KeyStore.getInstance(BG_KEYSTORE).also { it.load(null) }
             if (ks.containsAlias(BG_KEYSTORE_ALIAS)) ks.deleteEntry(BG_KEYSTORE_ALIAS)
@@ -1064,32 +1108,50 @@ class IdentityManager(private val appContext: Context) {
         Log.d(TAG, "Background cells cleared")
     }
 
-    /** Get-or-create the hardware-backed AES key for background cell encryption. */
+    /**
+     * Get-or-create the hardware-backed AES key for background cell encryption.
+     * Stage 2.1: Requests StrongBox (fallback TEE) AND enforces `setUnlockedDeviceRequired(true)`
+     * on API 28+ so key material is inaccessible while the device is locked (BFU/AFU lock).
+     */
     private fun getBgKeystoreKey(): java.security.Key {
         val ks = KeyStore.getInstance(BG_KEYSTORE).also { it.load(null) }
         if (ks.containsAlias(BG_KEYSTORE_ALIAS)) {
             return ks.getKey(BG_KEYSTORE_ALIAS, null)
         }
-        val spec = KeyGenParameterSpec.Builder(
-            BG_KEYSTORE_ALIAS,
-            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
-        )
-            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-            .setKeySize(256)
-            // No user authentication required — this key is used by the background
-            // service to re-open the core after process death without user interaction.
-            .setUserAuthenticationRequired(false)
-            // Require device unlock (screen-off wipe) to stay accessible.
-            .apply {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    setUserPresenceRequired(false)
+        fun buildSpec(useStrongBox: Boolean): KeyGenParameterSpec =
+            KeyGenParameterSpec.Builder(
+                BG_KEYSTORE_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .setUserAuthenticationRequired(false)
+                .apply {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        setUnlockedDeviceRequired(true)
+                        if (useStrongBox) {
+                            setIsStrongBoxBacked(true)
+                        }
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        setUserPresenceRequired(false)
+                    }
                 }
+                .build()
+
+        val keyGen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, BG_KEYSTORE)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            try {
+                keyGen.init(buildSpec(useStrongBox = true))
+                keyGen.generateKey()
+                return ks.getKey(BG_KEYSTORE_ALIAS, null)
+            } catch (e: Exception) {
+                Log.i(TAG, "StrongBox unavailable for bg key, falling back to TEE: ${e.message}")
             }
-            .build()
-        KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, BG_KEYSTORE)
-            .also { it.init(spec) }
-            .generateKey()
+        }
+        keyGen.init(buildSpec(useStrongBox = false))
+        keyGen.generateKey()
         return ks.getKey(BG_KEYSTORE_ALIAS, null)
     }
 

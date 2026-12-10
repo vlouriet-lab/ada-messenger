@@ -41,12 +41,36 @@ internal object WifiLinkCrypto {
         )
     }
 
-    fun decryptSnapshotPayload(
+    class DecryptedPairingSession(
+        val snapshotJson: String,
+        private val responseKey: ByteArray,
+        private val responseAad: ByteArray,
+    ) : AutoCloseable {
+        /** Encrypt and authenticate the pairing v2 JSON response (authenticating `sync_port`). */
+        fun encryptResponse(responseJson: String): String {
+            val iv = ByteArray(12).also(secureRandom::nextBytes)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(responseKey, "AES"), GCMParameterSpec(GCM_TAG_BITS, iv))
+            cipher.updateAAD(responseAad)
+            val ct = cipher.doFinal(responseJson.toByteArray(Charsets.UTF_8))
+            return JSONObject()
+                .put("v", VERSION)
+                .put("iv", base64UrlEncode(iv))
+                .put("ct", base64UrlEncode(ct))
+                .toString()
+        }
+
+        override fun close() {
+            responseKey.fill(0)
+        }
+    }
+
+    fun decryptSnapshotWithSession(
         payloadJson: String,
         privateKey: PrivateKey,
         expectedToken: String,
         serverPublicKeyB64: String,
-    ): String {
+    ): DecryptedPairingSession {
         val payload = JSONObject(payloadJson)
         require(payload.optInt("v", 0) == VERSION) { "unsupported pairing payload version" }
         require(payload.optString("alg") == ALGORITHM) { "unsupported pairing payload algorithm" }
@@ -59,10 +83,17 @@ internal object WifiLinkCrypto {
 
         val peerPublicKey = decodePublicKey(ephemeralPublicKeyB64)
         val sharedSecret = deriveSharedSecret(privateKey, peerPublicKey)
+        val salt = pairingSalt(expectedToken, serverPublicKeyB64)
         val aesKey = hkdfSha256(
             ikm = sharedSecret,
-            salt = pairingSalt(expectedToken, serverPublicKeyB64),
+            salt = salt,
             info = "ADA-WIFI-LINK snapshot v2".toByteArray(Charsets.UTF_8),
+            outputLength = AES_KEY_BYTES,
+        )
+        val responseKey = hkdfSha256(
+            ikm = sharedSecret,
+            salt = salt,
+            info = "ADA-WIFI-LINK response v2".toByteArray(Charsets.UTF_8),
             outputLength = AES_KEY_BYTES,
         )
 
@@ -70,12 +101,29 @@ internal object WifiLinkCrypto {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(aesKey, "AES"), GCMParameterSpec(GCM_TAG_BITS, iv))
             cipher.updateAAD(pairingAad(expectedToken, serverPublicKeyB64, ephemeralPublicKeyB64))
-            String(cipher.doFinal(ciphertext), Charsets.UTF_8)
+            val plaintext = String(cipher.doFinal(ciphertext), Charsets.UTF_8)
+            DecryptedPairingSession(
+                snapshotJson = plaintext,
+                responseKey = responseKey,
+                responseAad = "ADA-WIFI-LINK resp-aad v2\n$expectedToken\n$serverPublicKeyB64\n$ephemeralPublicKeyB64"
+                    .toByteArray(Charsets.UTF_8),
+            )
+        } catch (t: Throwable) {
+            responseKey.fill(0)
+            throw t
         } finally {
             sharedSecret.fill(0)
             aesKey.fill(0)
         }
     }
+
+    fun decryptSnapshotPayload(
+        payloadJson: String,
+        privateKey: PrivateKey,
+        expectedToken: String,
+        serverPublicKeyB64: String,
+    ): String = decryptSnapshotWithSession(payloadJson, privateKey, expectedToken, serverPublicKeyB64)
+        .use { it.snapshotJson }
 
     private fun decodePublicKey(publicKeyB64: String): PublicKey =
         KeyFactory.getInstance("EC").generatePublic(X509EncodedKeySpec(base64UrlDecode(publicKeyB64)))

@@ -1,89 +1,91 @@
-﻿
 package com.ada.messenger.ui.components
 
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.runtime.Composable
 import androidx.compose.ui.unit.dp
+import com.ada.messenger.ui.theme.adaColors
 
 enum class ChatPattern {
     SOLID, ROMANCE, GEOMETRY, LIFESTYLE
 }
 
+/**
+ * Calm, tonal chat canvas. `SOLID` is a pure uncluttered canvas; optional patterns add
+ * ultra-delicate architectural micro-texture without competing with message legibility.
+ */
 @Composable
 fun Modifier.chatBackgroundPattern(
     pattern: ChatPattern,
-    isDark: Boolean = isSystemInDarkTheme()
+    @Suppress("UNUSED_PARAMETER") isDark: Boolean = MaterialTheme.adaColors.isDark,
 ): Modifier {
-    if (pattern == ChatPattern.SOLID) return this
-    
-    // Colors for the pattern lines based on theme
-    val lineColor = if (isDark) Color.White.copy(alpha = 0.05f) else Color.Black.copy(alpha = 0.05f)
-    val bgColor = if (isDark) Color(0xFF1E1E1E) else Color(0xFFF5F5F5)
+    val ada = MaterialTheme.adaColors
+    val baseColor = ada.chatCanvas
+    val darkMode = ada.isDark
+    val ink = if (darkMode) Color(0xFFBBD0F0) else Color(0xFF284266)
+    val accentWash = if (darkMode) Color(0xFF215ED4).copy(alpha = 0.045f) else Color(0xFF215ED4).copy(alpha = 0.03f)
 
     return this.drawBehind {
-        // Draw base color
-        drawRect(bgColor)
-        
+        drawRect(baseColor)
+        if (pattern == ChatPattern.SOLID) return@drawBehind
+
         val w = size.width
         val h = size.height
-        val step = 40.dp.toPx()
-        
+
         when (pattern) {
-            ChatPattern.ROMANCE -> {
-                // Romance: wavy or diagonal crossing lines resembling hearts/diamonds
-                for (x in 0..(w / step).toInt() * 2) {
-                    drawLine(
-                        color = lineColor,
-                        start = Offset(x * step, 0f),
-                        end = Offset(x * step - h, h),
-                        strokeWidth = 2.dp.toPx()
-                    )
-                    drawLine(
-                        color = lineColor,
-                        start = Offset(x * step - w, 0f),
-                        end = Offset(x * step - w + h, h),
-                        strokeWidth = 2.dp.toPx()
-                    )
+            ChatPattern.LIFESTYLE -> {
+                // Architectural micro-dot matrix
+                val step = 26.dp.toPx()
+                val dotRadius = 1.15.dp.toPx()
+                val dotColor = ink.copy(alpha = if (darkMode) 0.055f else 0.065f)
+                var y = step * 0.5f
+                while (y < h) {
+                    var x = step * 0.5f
+                    while (x < w) {
+                        drawCircle(color = dotColor, radius = dotRadius, center = Offset(x, y))
+                        x += step
+                    }
+                    y += step
                 }
             }
             ChatPattern.GEOMETRY -> {
-                // Geometry: triangles / grid
-                for (y in 0..(h / step).toInt()) {
-                    drawLine(
-                        color = lineColor,
-                        start = Offset(0f, y * step),
-                        end = Offset(w, y * step),
-                        strokeWidth = 1.dp.toPx()
-                    )
+                // Fine architectural blueprint hairline grid
+                val step = 44.dp.toPx()
+                val stroke = 0.75.dp.toPx()
+                val lineColor = ink.copy(alpha = if (darkMode) 0.038f else 0.045f)
+                var y = step
+                while (y < h) {
+                    drawLine(lineColor, Offset(0f, y), Offset(w, y), strokeWidth = stroke)
+                    y += step
                 }
-                for (x in 0..(w / step).toInt()) {
-                    drawLine(
-                        color = lineColor,
-                        start = Offset(x * step, 0f),
-                        end = Offset(x * step, h),
-                        strokeWidth = 1.dp.toPx()
-                    )
+                var x = step
+                while (x < w) {
+                    drawLine(lineColor, Offset(x, 0f), Offset(x, h), strokeWidth = stroke)
+                    x += step
                 }
             }
-            ChatPattern.LIFESTYLE -> {
-                // Lifestyle: concentric circles or dots
-                val dotRadius = 4.dp.toPx()
-                for (x in 0..(w / step).toInt()) {
-                    for (y in 0..(h / step).toInt()) {
-                        drawCircle(
-                            color = lineColor,
-                            radius = dotRadius,
-                            center = Offset(x * step + step/2, y * step + step/2)
-                        )
-                    }
+            ChatPattern.ROMANCE -> {
+                // Soft vertical tonal wash + whisper-thin diamond weave
+                drawRect(
+                    brush = Brush.verticalGradient(
+                        colors = listOf(accentWash, Color.Transparent, accentWash.copy(alpha = 0.02f)),
+                    ),
+                )
+                val step = 56.dp.toPx()
+                val stroke = 0.75.dp.toPx()
+                val lineColor = ink.copy(alpha = if (darkMode) 0.032f else 0.038f)
+                val count = ((w + h) / step).toInt() + 2
+                for (i in -count..count) {
+                    val startX = i * step
+                    drawLine(lineColor, Offset(startX, 0f), Offset(startX - h, h), strokeWidth = stroke)
+                    drawLine(lineColor, Offset(startX, 0f), Offset(startX + h, h), strokeWidth = stroke)
                 }
             }
-            else -> {}
+            ChatPattern.SOLID -> Unit
         }
     }
 }
-

@@ -1,18 +1,16 @@
-# CI-пайплайн: сборка Android APK и тестирование Rust-ядра.
+# CI-пайплайн: сборка Android APK, тестирование Rust-ядра (mobile-dev + SQLCipher),
+# Android/Desktop unit-тесты, Android instrumentation-тесты, cf-workers и cargo audit.
 #
-# Срабатывает при пуше в main/develop, при теге v* и вручную (workflow_dispatch).
-# Результат каждой сборки main — подписанный APK в артефактах (30 дней хранения).
-# Для полного релиза с GitHub Release используйте release.yml.
+# Все GitHub Actions закреплены по полному 40-символьному commit SHA.
+# Для публикации релиза с SHA256SUMS.txt используйте release.yml (тег v* или workflow_dispatch).
 
-name: Build & Release ADA Android APK
+name: CI — Android, Core & Workers
 
 on:
   push:
     branches:
       - main
       - develop
-    tags:
-      - 'v*'
   pull_request:
     branches:
       - main
@@ -26,10 +24,10 @@ env:
 permissions:
   contents: read
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Job 1: Сборка нативных библиотек Rust (параллельно для каждого ABI)
-# ─────────────────────────────────────────────────────────────────────────────
 jobs:
+  # ───────────────────────────────────────────────────────────────────────────
+  # Job 1: Сборка нативных библиотек Rust для Android (параллельно по ABI)
+  # ───────────────────────────────────────────────────────────────────────────
   build-core:
     name: Rust core / ${{ matrix.target }}
     runs-on: ubuntu-latest
@@ -41,23 +39,26 @@ jobs:
           - x86_64-linux-android
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Установка детерминированных флагов сборки
+        run: |
+          echo "SOURCE_DATE_EPOCH=$(git log -1 --pretty=%ct)" >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=--remap-path-prefix=${GITHUB_WORKSPACE}=/ada-src" >> "$GITHUB_ENV"
 
       - name: Установка Rust + target
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: ${{ matrix.target }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: ada-core
 
-      # android-actions/setup-android устанавливает Android SDK + NDK корректно.
-      # Заменяет несуществующий ndk-build/ndk-build action.
-      - uses: android-actions/setup-android@v4
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
 
-      - name: Установка cargo-ndk
-        run: cargo install cargo-ndk --locked
+      - name: Установка cargo-ndk (зафиксированная версия)
+        run: cargo install cargo-ndk --version 4.1.2 --locked
 
       - name: Сборка libada_core.so (${{ matrix.target }})
         working-directory: ada-core
@@ -66,33 +67,36 @@ jobs:
           ls -lh target/${{ matrix.target }}/release/libada_core.so
 
       - name: Загрузка .so как артефакт
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: libada_core-${{ matrix.target }}
           path: ada-core/target/${{ matrix.target }}/release/libada_core.so
           retention-days: 1
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Job 2: Сборка Android-приложения + подписанный APK
-# ─────────────────────────────────────────────────────────────────────────────
+  # ───────────────────────────────────────────────────────────────────────────
+  # Job 2: Сборка Android-приложения (debug + опционально quasiRelease)
+  # ───────────────────────────────────────────────────────────────────────────
   build-android-app:
     name: Сборка Android APK
     runs-on: ubuntu-latest
     needs: build-core
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Установка SOURCE_DATE_EPOCH
+        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --pretty=%ct)" >> "$GITHUB_ENV"
 
       - name: Установка JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
-          java-version: 17
+          java-version: '17'
           distribution: temurin
 
-      - uses: android-actions/setup-android@v4
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
 
       - name: Загрузка Rust-артефактов
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: artifacts
 
@@ -105,179 +109,251 @@ jobs:
              android-app/app/src/main/jniLibs/armeabi-v7a/
           cp artifacts/libada_core-x86_64-linux-android/libada_core.so \
              android-app/app/src/main/jniLibs/x86_64/
-          ls -lh android-app/app/src/main/jniLibs/**/*.so
+          ls -lh android-app/app/src/main/jniLibs/*/*.so
 
-      # Декодируем keystore из секрета (если настроен в GitHub Secrets)
-      - name: Декодирование keystore
+      # Безопасная запись local.properties через printf из env (без sed и утечки в argv).
+      - name: Настройка keystore и local.properties
         id: keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          if [ -n "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" ]; then
-            echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 -d > android-app/ada-release-key.jks
-            cat > android-app/local.properties << 'EOF'
-          sdk.dir=$ANDROID_SDK_ROOT
-          signing.storeFile=ada-release-key.jks
-          signing.storePassword=$STORE_PASS
-          signing.keyAlias=ada-key
-          signing.keyPassword=$KEY_PASS
-          EOF
-            sed -i "s|\$ANDROID_SDK_ROOT|$ANDROID_SDK_ROOT|g" android-app/local.properties
-            sed -i "s|\$STORE_PASS|${{ secrets.ANDROID_KEYSTORE_PASSWORD }}|g" android-app/local.properties
-            sed -i "s|\$KEY_PASS|${{ secrets.ANDROID_KEY_PASSWORD }}|g" android-app/local.properties
-            echo "has_keystore=true" >> $GITHUB_OUTPUT
+          set -euo pipefail
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$STORE_PASS" ] && [ -n "$KEY_PASS" ]; then
+            printf '%s' "$KEYSTORE_B64" | base64 -d > android-app/ada-release-key.jks
+            chmod 600 android-app/ada-release-key.jks
+            ESCAPED_STORE_PASS="${STORE_PASS//\\/\\\\}"
+            ESCAPED_KEY_PASS="${KEY_PASS//\\/\\\\}"
+            {
+              printf 'sdk.dir=%s\n' "$ANDROID_SDK_ROOT"
+              printf 'signing.storeFile=%s\n' "ada-release-key.jks"
+              printf 'signing.storePassword=%s\n' "$ESCAPED_STORE_PASS"
+              printf 'signing.keyAlias=%s\n' "ada-key"
+              printf 'signing.keyPassword=%s\n' "$ESCAPED_KEY_PASS"
+            } > android-app/local.properties
+            chmod 600 android-app/local.properties
+            echo "has_keystore=true" >> "$GITHUB_OUTPUT"
           else
-            echo "Keystore secret not set; skipping quasiRelease signing in CI (local signing model)"
-            echo "has_keystore=false" >> $GITHUB_OUTPUT
+            printf 'sdk.dir=%s\n' "$ANDROID_SDK_ROOT" > android-app/local.properties
+            echo "Keystore secrets not configured; building debug APK only"
+            echo "has_keystore=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
 
       - name: Разрешение на выполнение gradlew
         run: chmod +x android-app/gradlew
 
       - name: Сборка debug APK
         working-directory: android-app
-        run: ./gradlew assembleDebug --console=plain --no-daemon
+        run: ./gradlew :app:assembleDebug --console=plain --no-daemon
 
-      # quasiRelease = release-оптимизация + подпись keystore-ом (только если есть ключ).
-      # Флаг -Pada.skipNativeBuild=true — .so уже скопированы выше.
-      - name: Сборка и подпись quasiRelease APK
+      - name: Сборка quasiRelease APK
         if: steps.keystore.outputs.has_keystore == 'true'
         working-directory: android-app
         run: |
-          ./gradlew assembleQuasiRelease \
+          ./gradlew :app:assembleQuasiRelease \
             -Pada.skipNativeBuild=true \
             --console=plain --no-daemon
 
       - name: Загрузка debug APK
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ada-messenger-debug
           path: android-app/app/build/outputs/apk/debug/app-debug.apk
-          retention-days: 30
+          retention-days: 14
 
-      # Подписанный APK доступен в артефактах каждой успешной сборки main (если подписан).
-      - name: Загрузка подписанного APK
+      - name: Загрузка quasiRelease APK
         if: steps.keystore.outputs.has_keystore == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: ada-messenger-signed
+          name: ada-messenger-quasirelease
           path: android-app/app/build/outputs/apk/quasiRelease/*.apk
-          retention-days: 30
+          retention-days: 14
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Job 3: Тестирование Rust-ядра
-# ─────────────────────────────────────────────────────────────────────────────
+  # ───────────────────────────────────────────────────────────────────────────
+  # Job 3: Тестирование Rust-ядра (mobile-dev + production SQLCipher mobile)
+  # ───────────────────────────────────────────────────────────────────────────
   test-core:
-    name: Тесты Rust-ядра
+    name: Тесты Rust-ядра (SQLite + SQLCipher)
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Установка Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: ada-core
 
-      - name: Unit-тесты и интеграционные тесты
-        working-directory: ada-core
-        run: cargo test --no-default-features --features mobile-dev --lib --tests -- --nocapture
-
-      - name: Интеграционные тесты (без hostile-network)
+      - name: Unit, integration и fuzz-smoke тесты (mobile-dev)
         working-directory: ada-core
         run: |
-          cargo test --no-default-features --features mobile-dev \
-            --test integration -- --nocapture --skip hostile_network_
+          cargo test --no-default-features --features mobile-dev --lib --tests -- --nocapture
+          cargo check --no-default-features --features mobile-dev --bins
 
-      - name: Тесты hostile-network harness
+      - name: Production тесты со SQLCipher (mobile)
         working-directory: ada-core
-        run: |
-          cargo test --no-default-features --features mobile-dev \
-            --test integration hostile_network_ -- --nocapture
+        run: cargo test --no-default-features --features mobile --lib --tests -- --nocapture
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Job 4: Аудит безопасности зависимостей
-# ─────────────────────────────────────────────────────────────────────────────
+  # ───────────────────────────────────────────────────────────────────────────
+  # Job 4: Android & Desktop JVM unit-тесты
+  # ───────────────────────────────────────────────────────────────────────────
+  test-android-desktop:
+    name: Android & Desktop JVM тесты
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Установка JDK 17
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          java-version: '17'
+          distribution: temurin
+
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
+
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
+
+      - name: Разрешение на выполнение gradlew
+        run: chmod +x android-app/gradlew
+
+      - name: Unit-тесты :app и :desktopApp
+        working-directory: android-app
+        run: |
+          ./gradlew :app:testDebugUnitTest :desktopApp:desktopTest \
+            -x :desktopApp:buildDesktopAdaCore \
+            --console=plain --no-daemon
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # Job 5: Android Instrumentation-тесты (матрица Android 12 / 14 на KVM)
+  # ───────────────────────────────────────────────────────────────────────────
+  test-android-instrumentation:
+    name: Android Instrumentation (API ${{ matrix.api-level }})
+    runs-on: ubuntu-latest
+    needs: build-core
+    strategy:
+      fail-fast: false
+      matrix:
+        api-level: [31, 34]
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Установка JDK 17
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          java-version: '17'
+          distribution: temurin
+
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
+
+      - name: Загрузка x86_64 libada_core.so
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: libada_core-x86_64-linux-android
+          path: android-app/app/src/main/jniLibs/x86_64
+
+      - name: Включение KVM для эмулятора
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
+
+      - name: Разрешение на выполнение gradlew
+        run: chmod +x android-app/gradlew
+
+      - name: Запуск connectedDebugAndroidTest на Android API ${{ matrix.api-level }}
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
+        with:
+          api-level: ${{ matrix.api-level }}
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          working-directory: android-app
+          script: ./gradlew :app:connectedDebugAndroidTest -Pada.skipNativeBuild=true --console=plain --no-daemon
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # Job 6: Тестирование Cloudflare Workers (bridge & manifest)
+  # ───────────────────────────────────────────────────────────────────────────
+  test-cf-workers:
+    name: Тесты cf-workers
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Установка Node.js 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+
+      - name: Проверка и тесты serverless-bridge-worker
+        working-directory: cf-workers/serverless-bridge-worker
+        run: |
+          if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
+          npm run check
+          npm test
+
+      - name: Проверка синтаксиса manifest-worker и ws-bridge-worker
+        run: |
+          node --check cf-workers/manifest-worker/index.js
+          node --check cf-workers/ws-bridge-worker/index.js
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # Job 7: Аудит безопасности зависимостей (блокирующий!)
+  # ───────────────────────────────────────────────────────────────────────────
   security-audit:
-    name: Аудит безопасности
+    name: Аудит безопасности (cargo audit)
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Установка Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: ada-core
 
-      - name: Установка cargo-audit
-        run: cargo install cargo-audit --locked
+      - name: Установка cargo-audit (зафиксированная версия)
+        run: cargo install cargo-audit --version 0.23.0 --locked
 
-      # Информационный режим — не блокирует CI при наличии advisory.
-      # Уязвимости выводятся в лог для ручного анализа.
       - name: Проверка уязвимостей зависимостей
         working-directory: ada-core
-        continue-on-error: true
         run: cargo audit
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Job 5: Android Lint
-# ─────────────────────────────────────────────────────────────────────────────
+  # ───────────────────────────────────────────────────────────────────────────
+  # Job 8: Android Lint
+  # ───────────────────────────────────────────────────────────────────────────
   lint-android:
     name: Android Lint
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Установка JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
-          java-version: 17
+          java-version: '17'
           distribution: temurin
 
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
+
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
 
       - name: Разрешение на выполнение gradlew
         run: chmod +x android-app/gradlew
 
       - name: Запуск Android Lint
         working-directory: android-app
-        continue-on-error: true
         run: ./gradlew :app:lintDebug --console=plain --no-daemon
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Job 6: Draft-релиз при теге (только debug APK, полный релиз — через release.yml)
-# ─────────────────────────────────────────────────────────────────────────────
-  release:
-    name: Draft Release (тег)
-    runs-on: ubuntu-latest
-    needs: [build-android-app, test-core, security-audit, lint-android]
-    if: startsWith(github.ref, 'refs/tags/v')
-    permissions:
-      contents: write
-
-    steps:
-      - uses: actions/checkout@v5
-
-      - name: Скачивание артефактов
-        uses: actions/download-artifact@v4
-
-      - name: GitHub Release (черновик)
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            ada-messenger-debug/app-debug.apk
-          body: |
-            > **Примечание**: Это автоматически собранный **debug APK** из CI.
-            > Для подписанного production APK + Windows-инсталлятора запустите
-            > [Release workflow](../../actions/workflows/release.yml) вручную из вкладки Actions.
-          draft: true
-          prerelease: true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-

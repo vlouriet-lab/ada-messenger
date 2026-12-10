@@ -15,9 +15,9 @@
 use crate::crypto::symmetric::{decrypt, encrypt, EncryptedData};
 use crate::error::{ADAError, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use x25519_dalek::{PublicKey, StaticSecret};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Maximum number of skipped message keys to store per ratchet state.
 /// Prevents unbounded memory growth from very out-of-order or maliciously
@@ -104,6 +104,11 @@ pub struct RatchetState {
     // Values are sensitive key material; zeroized in our Drop impl.
     pub skipped_keys: HashMap<(String, u32), [u8; 32]>,
 
+    /// Insertion-order FIFO queue for deterministic oldest-first eviction of `skipped_keys`.
+    /// Marked `serde(skip)` to preserve existing bincode serialization layout.
+    #[serde(skip)]
+    skipped_key_order: VecDeque<(String, u32)>,
+
     // --- Whether we have performed the initial DH step ---
     pub initialised: bool,
 
@@ -156,6 +161,7 @@ impl Clone for RatchetState {
             recv_count:            self.recv_count,
             prev_send_count:       self.prev_send_count,
             skipped_keys:          self.skipped_keys.clone(),
+            skipped_key_order:     self.skipped_key_order.clone(),
             initialised:           self.initialised,
             pq_enabled:            self.pq_enabled,
             pq_self_secret:        self.pq_self_secret.clone(),
@@ -171,6 +177,7 @@ impl RatchetState {
     /// Initialise ratchet as the session *initiator* (Alice) in classical mode.
     pub fn init_sender(shared_secret: [u8; 32], their_ratchet_public: [u8; 32]) -> Self {
         Self::init_sender_pq(shared_secret, their_ratchet_public, None)
+            .expect("classical init_sender without PQ cannot fail")
     }
 
     /// Initialise ratchet as the session *initiator* (Alice) with optional hybrid PQ ratchet (SPQR).
@@ -178,7 +185,7 @@ impl RatchetState {
         shared_secret: [u8; 32],
         their_ratchet_public: [u8; 32],
         their_pq_ratchet_public: Option<crate::crypto::pq::MlKem768PublicKey>,
-    ) -> Self {
+    ) -> Result<Self> {
         // Generate our first DH ratchet key pair
         let dh_self_secret = StaticSecret::random_from_rng(rand::rngs::OsRng);
         let dh_self_public = PublicKey::from(&dh_self_secret).to_bytes();
@@ -189,27 +196,28 @@ impl RatchetState {
         // If remote peer supports PQ, encapsulate and prepare sender's PQ keys
         let (pq_enabled, pq_self_sec, pq_self_pub, pending_pq_pub, pending_pq_ct, pq_ss) =
             if let Some(ref remote_pq) = their_pq_ratchet_public {
-                let (alice_pq_pub, alice_pq_sec) =
-                    crate::crypto::pq::MlKem768::keygen().expect("ML-KEM keygen");
-                let (ct, ss) =
-                    crate::crypto::pq::MlKem768::encapsulate(remote_pq).expect("ML-KEM encapsulate");
+                let (alice_pq_pub, alice_pq_sec) = crate::crypto::pq::MlKem768::keygen()?;
+                let (ct, ss) = crate::crypto::pq::MlKem768::encapsulate(remote_pq)?;
                 (
                     true,
                     Some(alice_pq_sec),
                     Some(alice_pq_pub.clone()),
                     Some(alice_pq_pub.0),
                     Some(ct.0),
-                    Some(ss.0),
+                    Some(Zeroizing::new(ss.0)),
                 )
             } else {
                 (false, None, None, None, None, None)
             };
 
         // Derive root key and sending chain key from the shared secret + DH output (+ optional PQ secret)
-        let (root_key, sending_ck) =
-            kdf_rk_hybrid(&shared_secret, dh_out.as_bytes(), pq_ss.as_ref().map(|s| s.as_slice()));
+        let (root_key, sending_ck) = kdf_rk_hybrid(
+            &shared_secret,
+            dh_out.as_bytes(),
+            pq_ss.as_ref().map(|s| s.as_slice()),
+        );
 
-        RatchetState {
+        Ok(RatchetState {
             dh_self_secret: dh_self_secret.to_bytes(),
             dh_self_public,
             dh_remote_public: their_ratchet_public,
@@ -220,6 +228,7 @@ impl RatchetState {
             recv_count: 0,
             prev_send_count: 0,
             skipped_keys: HashMap::new(),
+            skipped_key_order: VecDeque::new(),
             initialised: true,
             pq_enabled,
             pq_self_secret: pq_self_sec,
@@ -227,7 +236,7 @@ impl RatchetState {
             pq_remote_public: their_pq_ratchet_public,
             current_pq_ciphertext: pending_pq_ct,
             current_pq_public: pending_pq_pub,
-        }
+        })
     }
 
     /// Initialise ratchet as the session *responder* (Bob) in classical mode.
@@ -255,6 +264,7 @@ impl RatchetState {
             recv_count: 0,
             prev_send_count: 0,
             skipped_keys: HashMap::new(),
+            skipped_key_order: VecDeque::new(),
             initialised: false,
             pq_enabled,
             pq_self_secret: our_pq_secret,
@@ -267,10 +277,18 @@ impl RatchetState {
 
     /// Encrypt `plaintext` and advance the sending chain.
     pub fn encrypt(&mut self, plaintext: &[u8]) -> Result<RatchetMessage> {
+        self.encrypt_with_ad(plaintext, &[])
+    }
+
+    /// Encrypt `plaintext` binding optional external associated data `ad` (e.g. X3DH `IK_A || IK_B`).
+    pub fn encrypt_with_ad(&mut self, plaintext: &[u8], ad: &[u8]) -> Result<RatchetMessage> {
+        let next_send_count = self
+            .send_count
+            .checked_add(1)
+            .ok_or_else(|| ADAError::Crypto("Double Ratchet send_count overflow".into()))?;
+
         // Advance sending chain → get message key
         let (new_ck, mut mk) = kdf_ck(&self.sending_chain_key);
-        self.sending_chain_key = new_ck;
-
         let header = MessageHeader {
             dh_public: self.dh_self_public,
             prev_chain_len: self.prev_send_count,
@@ -278,30 +296,40 @@ impl RatchetState {
             pq_ratchet_public: self.current_pq_public.clone(),
             pq_ratchet_ciphertext: self.current_pq_ciphertext.clone(),
         };
-        self.send_count += 1;
 
-        // Use the header bytes as AAD for authenticated encryption.
-        let aad = header_aad(&header);
+        // Use the header bytes + optional external AD as AAD for authenticated encryption.
+        let aad = header_aad_with_ad(&header, ad);
         let result = encrypt(&mk, plaintext, Some(&aad));
         mk.zeroize(); // zero regardless of success/failure
         let ciphertext = result?;
+
+        // Commit state mutations only after encryption succeeds.
+        self.sending_chain_key.zeroize();
+        self.sending_chain_key = new_ck;
+        self.send_count = next_send_count;
 
         Ok(RatchetMessage { header, ciphertext })
     }
 
     /// Decrypt a received `RatchetMessage` and advance the receiving ratchet.
     pub fn decrypt(&mut self, msg: &RatchetMessage) -> Result<Vec<u8>> {
+        self.decrypt_with_ad(msg, &[])
+    }
+
+    /// Decrypt a received `RatchetMessage` binding optional external associated data `ad`.
+    pub fn decrypt_with_ad(&mut self, msg: &RatchetMessage, ad: &[u8]) -> Result<Vec<u8>> {
         let header = &msg.header;
 
         // --- Check skipped keys first ---
         let key_id = (hex::encode(header.dh_public), header.message_number);
         if let Some(mk) = self.skipped_keys.get(&key_id) {
-            let aad = header_aad(header);
+            let aad = header_aad_with_ad(header, ad);
             let result = decrypt(mk, &msg.ciphertext, Some(&aad));
             if result.is_ok() {
                 if let Some(mut removed) = self.skipped_keys.remove(&key_id) {
                     removed.zeroize();
                 }
+                self.skipped_key_order.retain(|k| k != &key_id);
             }
             return result;
         }
@@ -327,11 +355,16 @@ impl RatchetState {
         working_state.skip_message_keys(header.message_number)?;
 
         // Advance the receiving chain to get the message key
+        let next_recv_count = working_state
+            .recv_count
+            .checked_add(1)
+            .ok_or_else(|| ADAError::Crypto("Double Ratchet recv_count overflow".into()))?;
         let (new_ck, mut mk) = kdf_ck(&working_state.receiving_chain_key);
+        working_state.receiving_chain_key.zeroize();
         working_state.receiving_chain_key = new_ck;
-        working_state.recv_count += 1;
+        working_state.recv_count = next_recv_count;
 
-        let aad = header_aad(header);
+        let aad = header_aad_with_ad(header, ad);
         let result = decrypt(&mk, &msg.ciphertext, Some(&aad));
         mk.zeroize();
 
@@ -349,7 +382,7 @@ impl RatchetState {
 
     /// Advance the receiving chain, storing skipped message keys until we reach `until`.
     fn skip_message_keys(&mut self, until: u32) -> Result<()> {
-        if self.recv_count + MAX_SKIP < until {
+        if self.recv_count.saturating_add(MAX_SKIP) < until {
             return Err(ADAError::Crypto("Too many skipped messages".into()));
         }
         if self.receiving_chain_key == [0u8; 32] {
@@ -357,23 +390,38 @@ impl RatchetState {
         }
         while self.recv_count < until {
             let (new_ck, mk) = kdf_ck(&self.receiving_chain_key);
+            self.receiving_chain_key.zeroize();
             self.receiving_chain_key = new_ck;
             let k = (hex::encode(self.dh_remote_public), self.recv_count);
-            self.skipped_keys.insert(k, mk);
-            self.recv_count += 1;
+            if self.skipped_keys.insert(k.clone(), mk).is_none() {
+                self.skipped_key_order.push_back(k);
+            }
+            self.recv_count = self.recv_count.saturating_add(1);
         }
-        // Evict oldest entries if we've exceeded the global cap.
+        // Evict oldest entries deterministically (FIFO) if we've exceeded the global cap.
         if self.skipped_keys.len() > MAX_SKIPPED_KEYS_TOTAL {
-            let evict_count = MAX_SKIPPED_KEYS_TOTAL / 4;
-            let keys_to_evict: Vec<_> = self
-                .skipped_keys
-                .keys()
-                .take(evict_count)
-                .cloned()
-                .collect();
-            for k in keys_to_evict {
-                if let Some(mut v) = self.skipped_keys.remove(&k) {
-                    v.zeroize();
+            let evict_count = (self.skipped_keys.len() - MAX_SKIPPED_KEYS_TOTAL)
+                .max(MAX_SKIPPED_KEYS_TOTAL / 4);
+            let mut evicted = 0usize;
+            while evicted < evict_count {
+                if let Some(oldest_key) = self.skipped_key_order.pop_front() {
+                    if let Some(mut v) = self.skipped_keys.remove(&oldest_key) {
+                        v.zeroize();
+                        evicted += 1;
+                    }
+                } else {
+                    break;
+                }
+            }
+            // Fallback for states deserialized from disk where `skipped_key_order` started empty:
+            // sort deterministically by (message_number, dh_public_hex) so lower counters evict first.
+            if evicted < evict_count && !self.skipped_keys.is_empty() {
+                let mut remaining: Vec<(String, u32)> = self.skipped_keys.keys().cloned().collect();
+                remaining.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+                for k in remaining.into_iter().take(evict_count - evicted) {
+                    if let Some(mut v) = self.skipped_keys.remove(&k) {
+                        v.zeroize();
+                    }
                 }
             }
         }
@@ -392,24 +440,42 @@ impl RatchetState {
         self.recv_count = 0;
         self.dh_remote_public = their_new_public;
 
-        // Decapsulate PQ ciphertext if present and we have our PQ secret
+        // Enforce PQ ratchet continuity: once a session is PQ-enabled, reject any attempt
+        // to silently strip `pq_ratchet_ciphertext` or `pq_ratchet_public` (downgrade attack).
         let pq_recv_ss = match (pq_ciphertext, &self.pq_self_secret) {
             (Some(ct_bytes), Some(dk)) => {
                 let ct = crate::crypto::pq::MlKem768Ciphertext(ct_bytes.to_vec());
                 let ss = crate::crypto::pq::MlKem768::decapsulate(dk, &ct)?;
-                Some(ss.0)
+                Some(Zeroizing::new(ss.0))
+            }
+            (None, Some(_)) if self.pq_enabled => {
+                return Err(ADAError::Crypto(
+                    "PQ ratchet downgrade rejected: missing pq_ratchet_ciphertext".into(),
+                ));
+            }
+            (Some(_), None) => {
+                return Err(ADAError::Crypto(
+                    "Unexpected pq_ratchet_ciphertext in non-PQ session".into(),
+                ));
             }
             _ => None,
         };
 
+        if self.pq_enabled && their_new_pq_public.is_none() {
+            return Err(ADAError::Crypto(
+                "PQ ratchet downgrade rejected: missing pq_ratchet_public".into(),
+            ));
+        }
+
         // Receiving chain: DH(our current secret, their new public) [+ PQ decaps secret]
         let dh_recv = StaticSecret::from(self.dh_self_secret)
             .diffie_hellman(&PublicKey::from(their_new_public));
-        let (rk2, recv_ck) = kdf_rk_hybrid(
+        let (rk2_raw, recv_ck) = kdf_rk_hybrid(
             &self.root_key,
             dh_recv.as_bytes(),
             pq_recv_ss.as_ref().map(|s| s.as_slice()),
         );
+        let rk2 = Zeroizing::new(rk2_raw);
 
         // Update remote PQ public key if they advertised one
         if let Some(pq_bytes) = their_new_pq_public {
@@ -428,7 +494,7 @@ impl RatchetState {
                 let (new_pq_pub, new_pq_sec) = crate::crypto::pq::MlKem768::keygen()?;
                 self.pq_self_secret = Some(new_pq_sec);
                 self.pq_self_public = Some(new_pq_pub.clone());
-                (Some(ct.0), Some(new_pq_pub.0), Some(ss.0))
+                (Some(ct.0), Some(new_pq_pub.0), Some(Zeroizing::new(ss.0)))
             } else {
                 (None, None, None)
             }
@@ -447,10 +513,14 @@ impl RatchetState {
             pq_send_ss.as_ref().map(|s| s.as_slice()),
         );
 
+        self.root_key.zeroize();
         self.root_key = rk3;
+        self.receiving_chain_key.zeroize();
         self.receiving_chain_key = recv_ck;
+        self.sending_chain_key.zeroize();
         self.sending_chain_key = send_ck;
-        self.dh_self_secret = StaticSecret::from(new_secret.to_bytes()).to_bytes();
+        self.dh_self_secret.zeroize();
+        self.dh_self_secret = new_secret.to_bytes();
         self.dh_self_public = new_public;
 
         Ok(())
@@ -473,10 +543,10 @@ fn kdf_rk_hybrid(
     pq_shared_secret: Option<&[u8]>,
 ) -> ([u8; 32], [u8; 32]) {
     if let Some(pq_ss) = pq_shared_secret {
-        let mut ikm = Vec::with_capacity(dh_output.len() + pq_ss.len());
+        let mut ikm = Zeroizing::new(Vec::with_capacity(dh_output.len() + pq_ss.len()));
         ikm.extend_from_slice(dh_output);
         ikm.extend_from_slice(pq_ss);
-        let mut out = [0u8; 64];
+        let mut out = Zeroizing::new([0u8; 64]);
         hkdf_derive_64(root_key, Some(&ikm), PQ_ROOT_KDF_INFO, &mut out);
         let mut rk = [0u8; 32];
         let mut ck = [0u8; 32];
@@ -490,7 +560,7 @@ fn kdf_rk_hybrid(
 
 /// Root KDF (classical): given root key and DH output, produce (new_root_key, chain_key).
 fn kdf_rk(root_key: &[u8; 32], dh_output: &[u8]) -> ([u8; 32], [u8; 32]) {
-    let mut out = [0u8; 64];
+    let mut out = Zeroizing::new([0u8; 64]);
     hkdf_derive_64(root_key, Some(dh_output), ROOT_KDF_INFO, &mut out);
     let mut rk = [0u8; 32];
     let mut ck = [0u8; 32];
@@ -514,19 +584,26 @@ fn hkdf_derive_64(salt: &[u8], ikm: Option<&[u8]>, info: &[u8], out: &mut [u8; 6
     let _ = h.expand(info, out.as_mut_slice());
 }
 
-/// Serialise a `MessageHeader` into bytes for use as AEAD additional data.
-fn header_aad(h: &MessageHeader) -> Vec<u8> {
-    let mut b = Vec::with_capacity(32 + 8 + 64);
+/// Serialise a `MessageHeader` + optional external AD into length-prefixed bytes for AEAD AAD.
+fn header_aad_with_ad(h: &MessageHeader, ad: &[u8]) -> Vec<u8> {
+    let mut b = Vec::with_capacity(32 + 8 + 64 + ad.len());
     b.extend_from_slice(&h.dh_public);
     b.extend_from_slice(&h.prev_chain_len.to_le_bytes());
     b.extend_from_slice(&h.message_number.to_le_bytes());
     if let Some(pq_pub) = &h.pq_ratchet_public {
         b.extend_from_slice(b"PQ-PUB:");
+        b.extend_from_slice(&(pq_pub.len() as u32).to_le_bytes());
         b.extend_from_slice(pq_pub);
     }
     if let Some(pq_ct) = &h.pq_ratchet_ciphertext {
         b.extend_from_slice(b"PQ-CT:");
+        b.extend_from_slice(&(pq_ct.len() as u32).to_le_bytes());
         b.extend_from_slice(pq_ct);
+    }
+    if !ad.is_empty() {
+        b.extend_from_slice(b"AD:");
+        b.extend_from_slice(&(ad.len() as u32).to_le_bytes());
+        b.extend_from_slice(ad);
     }
     b
 }
@@ -606,7 +683,7 @@ mod tests {
 
         let (bob_pq_pub, bob_pq_sec) = MlKem768::keygen().unwrap();
 
-        let mut alice = RatchetState::init_sender_pq(ss, bob_public, Some(bob_pq_pub.clone()));
+        let mut alice = RatchetState::init_sender_pq(ss, bob_public, Some(bob_pq_pub.clone())).unwrap();
         let mut bob = RatchetState::init_receiver_pq(ss, bob_secret.to_bytes(), Some(bob_pq_sec), Some(bob_pq_pub));
 
         // Alice -> Bob: first message contains PQ public and PQ ciphertext
@@ -633,5 +710,47 @@ mod tests {
         assert!(enc3.header.pq_ratchet_public.is_some());
         assert!(enc3.header.pq_ratchet_ciphertext.is_some());
         assert_eq!(bob.decrypt(&enc3).unwrap(), b"Post-quantum forward secrecy confirmed!");
+    }
+
+    #[test]
+    fn pq_ratchet_rejects_downgrade_to_classical() {
+        use crate::crypto::pq::MlKem768;
+
+        let ss = make_shared_secret();
+        let bob_secret = StaticSecret::random_from_rng(rand::rngs::OsRng);
+        let bob_public = PublicKey::from(&bob_secret).to_bytes();
+        let (bob_pq_pub, bob_pq_sec) = MlKem768::keygen().unwrap();
+
+        let mut alice = RatchetState::init_sender_pq(ss, bob_public, Some(bob_pq_pub.clone())).unwrap();
+        let mut bob = RatchetState::init_receiver_pq(ss, bob_secret.to_bytes(), Some(bob_pq_sec), Some(bob_pq_pub));
+
+        // Establish PQ turn
+        let enc1 = alice.encrypt(b"turn 1").unwrap();
+        assert_eq!(bob.decrypt(&enc1).unwrap(), b"turn 1");
+
+        // Attacker strips PQ ciphertext from Bob's next ratchet turn
+        let mut downgraded = bob.encrypt(b"turn 2").unwrap();
+        downgraded.header.pq_ratchet_ciphertext = None;
+        assert!(
+            alice.decrypt(&downgraded).is_err(),
+            "stripping pq_ratchet_ciphertext in a PQ session must be rejected"
+        );
+
+        // Attacker strips PQ public key from Bob's next ratchet turn
+        let mut downgraded_pub = bob.encrypt(b"turn 3").unwrap();
+        downgraded_pub.header.pq_ratchet_public = None;
+        assert!(
+            alice.decrypt(&downgraded_pub).is_err(),
+            "stripping pq_ratchet_public in a PQ session must be rejected"
+        );
+    }
+
+    #[test]
+    fn init_sender_pq_rejects_malformed_ek_without_panic() {
+        let ss = make_shared_secret();
+        let bob_secret = StaticSecret::random_from_rng(rand::rngs::OsRng);
+        let bob_public = PublicKey::from(&bob_secret).to_bytes();
+        let bogus_pq = crate::crypto::pq::MlKem768PublicKey(vec![0u8; 16]);
+        assert!(RatchetState::init_sender_pq(ss, bob_public, Some(bogus_pq)).is_err());
     }
 }

@@ -136,14 +136,36 @@ class TransferManager(
      * the file contains Tink-framed ciphertext and cannot be opened as plaintext.
      */
     private fun writeEncrypted(destFile: File, bytes: ByteArray): Boolean {
-        // Delete any previous ciphertext so EncryptedFile can write a fresh keyset.
-        if (destFile.exists()) destFile.delete()
+        if (destFile.exists()) SecureWipeManager.secureDelete(destFile)
         return try {
             encryptedFileFor(destFile).openFileOutput().use { it.write(bytes) }
             true
         } catch (e: Exception) {
-            Log.e(TAG, "writeEncrypted failed for ${destFile.name}: ${e.message}")
-            destFile.delete()
+            Log.e(TAG, "writeEncrypted failed: ${e.message}")
+            SecureWipeManager.secureDelete(destFile)
+            false
+        }
+    }
+
+    /** Stream-encrypt [srcFile] to [destFile] in 64 KiB chunks (prevents OOM on large files). */
+    private fun writeEncryptedFromFile(destFile: File, srcFile: File): Boolean {
+        if (destFile.exists()) SecureWipeManager.secureDelete(destFile)
+        return try {
+            srcFile.inputStream().use { input ->
+                encryptedFileFor(destFile).openFileOutput().use { output ->
+                    val buf = ByteArray(65_536)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        output.write(buf, 0, n)
+                    }
+                    output.flush()
+                }
+            }
+            true
+        } catch (e: Exception) {
+            Log.e(TAG, "writeEncryptedFromFile failed: ${e.message}")
+            SecureWipeManager.secureDelete(destFile)
             false
         }
     }
@@ -167,42 +189,55 @@ class TransferManager(
                 file.readBytes()
             }
         } catch (e: Exception) {
-            Log.e(TAG, "readAttachment failed for ${file.name}: ${e.message}")
+            Log.e(TAG, "readAttachment failed: ${e.message}")
             null
         }
     }
 
     /**
-     * Decrypt an encrypted attachment to a temporary plaintext file so that
-     * standard Android media APIs (Coil, ExoPlayer, ContentResolver) can access it.
-     *
-     * The decrypted copy lives in [appContext.cacheDir]/tmp_attachments/ and is
-     * named after the original file (without `.enc`).  Callers must not retain
-     * the returned [File] reference beyond the current display lifecycle — the
-     * directory is purged at every app start via [purgeTempAttachments].
-     *
-     * @return the decrypted [File], or `null` if decryption failed.
+     * Stream-decrypt an encrypted attachment to a temporary file prefixed by its parent transfer/file ID
+     * to prevent filename collisions in `tmp_attachments/`.
      */
     fun decryptToTempFile(encPath: String): File? {
-        val bytes = readAttachment(encPath) ?: return null
+        val srcFile = File(encPath)
+        if (!srcFile.isFile) return null
         val tmpDir = File(appContext.cacheDir, "tmp_attachments")
         tmpDir.mkdirs()
-        val plainName = File(encPath).name.removeSuffix(".enc")
-        val tmp = File(tmpDir, plainName)
+        val idPrefix = srcFile.parentFile?.name?.filter { it.isLetterOrDigit() || it == '_' || it == '-' }?.take(24)
+            ?.ifBlank { "att" } ?: "att"
+        val plainName = srcFile.name.removeSuffix(".enc")
+        val tmp = File(tmpDir, "${idPrefix}_$plainName")
         return try {
-            tmp.writeBytes(bytes)
+            if (!tmp.canonicalPath.startsWith(tmpDir.canonicalPath)) return null
+            val inputStream = if (encPath.endsWith(".enc")) {
+                encryptedFileFor(srcFile).openFileInput()
+            } else {
+                srcFile.inputStream()
+            }
+            inputStream.use { input ->
+                tmp.outputStream().use { output ->
+                    val buf = ByteArray(65_536)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        output.write(buf, 0, n)
+                    }
+                    output.flush()
+                }
+            }
             tmp
         } catch (e: Exception) {
-            Log.e(TAG, "decryptToTempFile failed for $plainName: ${e.message}")
+            Log.e(TAG, "decryptToTempFile failed: ${e.message}")
+            SecureWipeManager.secureDelete(tmp)
             null
         }
     }
 
-    /** Delete all temporary decrypted copies created by [decryptToTempFile]. */
+    /** Securely wipe and delete all temporary decrypted copies created by [decryptToTempFile]. */
     fun purgeTempAttachments() {
         val tmpDir = File(appContext.cacheDir, "tmp_attachments")
         if (tmpDir.isDirectory) {
-            tmpDir.deleteRecursively()
+            SecureWipeManager.secureDeleteRecursively(tmpDir, keepRootDir = false)
             Log.d(TAG, "Purged tmp_attachments/")
         }
     }
@@ -211,6 +246,8 @@ class TransferManager(
 
     /**
      * Send a file attachment to a direct conversation.
+     * Stage 2.3: Encrypts the outgoing copy into the attachment cache and securely deletes
+     * plaintext staging/temp files (`voice_*.ogg`, `vidnote_*.mp4`, staged files) inside `cacheDir`.
      *
      * @return error message if validation fails, `null` on success.
      */
@@ -234,13 +271,27 @@ class TransferManager(
         val safeName = File(fileName).name.ifBlank { outboundFile.name.ifBlank { "attachment" } }
         val peerIdB64 = convId.removePrefix("d:")
         scope.launch(Dispatchers.IO) {
+            val isTempInCache = runCatching {
+                outboundFile.canonicalPath.startsWith(appContext.cacheDir.canonicalPath)
+            }.getOrDefault(false)
+
             val transferId = coreProvider()?.sendFileFromPath(peerIdB64, safeName, mimeType, outboundFile.absolutePath)
             if (transferId == null) {
-                Log.w(TAG, "sendFileFromPath returned null for $safeName")
+                Log.w(TAG, "sendFileFromPath returned null")
+                if (isTempInCache) SecureWipeManager.secureDelete(outboundFile)
             } else {
+                // Stage 2.3: Store outgoing attachment encrypted at rest and securely wipe plaintext staging file
+                val dir = File(appContext.cacheDir, "attachments/$transferId")
+                val encFile = File(dir, "$safeName.enc")
+                val cachedPath = if ((dir.exists() || dir.mkdirs()) && writeEncryptedFromFile(encFile, outboundFile)) {
+                    if (isTempInCache) SecureWipeManager.secureDelete(outboundFile)
+                    encFile.absolutePath
+                } else {
+                    outboundFile.absolutePath
+                }
                 updateSavedFiles(mapOf(
-                    transferId to outboundFile.absolutePath,
-                    safeName to outboundFile.absolutePath,
+                    transferId to cachedPath,
+                    safeName to cachedPath,
                 ))
                 refresh()
                 onRefresh()
@@ -289,22 +340,14 @@ class TransferManager(
                     return@launch
                 }
 
-                // Encrypt the staged plain file → {safeName}.enc, then delete staging file.
+                // Stream-encrypt the staged plain file → {safeName}.enc, then securely wipe staging file.
                 val encFile = java.io.File(dir, "$safeName.enc")
-                val encOk = runCatching {
-                    val plainBytes = stagingFile.readBytes()
-                    val encrypted = writeEncrypted(encFile, plainBytes)
-                    if (encrypted) stagingFile.delete()
-                    encrypted
-                }.getOrElse { e ->
-                    Log.e(TAG, "Encryption failed for $safeName: ${e.message}")
-                    false
-                }
+                val encOk = writeEncryptedFromFile(encFile, stagingFile)
+                SecureWipeManager.secureDelete(stagingFile)
 
                 if (!encOk) {
-                    stagingFile.delete()
-                    encFile.delete()
-                    Log.e(TAG, "Transfer encryption failed; plaintext copy discarded for $safeName")
+                    SecureWipeManager.secureDelete(encFile)
+                    Log.e(TAG, "Transfer encryption failed; plaintext copy discarded")
                     return@launch
                 }
 
@@ -446,28 +489,16 @@ class TransferManager(
         }
         if (!ok) return false
 
-        // Encrypt in-place → {fileName}.enc; fail closed if Keystore encryption is unavailable.
+        // Stream-encrypt in-place → {fileName}.enc; fail closed if Keystore encryption is unavailable.
         val encFile = java.io.File(dir, "$fileName.enc")
-        val savedPath = runCatching {
-            val plainBytes = stagingFile.readBytes()
-            try {
-                if (!writeEncrypted(encFile, plainBytes)) {
-                    stagingFile.delete()
-                    encFile.delete()
-                    Log.e(TAG, "Blob encryption failed; plaintext copy discarded for $fileName")
-                    return false
-                }
-                stagingFile.delete()
-                encFile.absolutePath
-            } finally {
-                plainBytes.fill(0)
-            }
-        }.getOrElse { e ->
-            Log.e(TAG, "Post-fetch encryption failed for $fileName: ${e.message}")
-            stagingFile.delete()
-            encFile.delete()
+        val encOk = writeEncryptedFromFile(encFile, stagingFile)
+        SecureWipeManager.secureDelete(stagingFile)
+        if (!encOk) {
+            SecureWipeManager.secureDelete(encFile)
+            Log.e(TAG, "Blob encryption failed; plaintext copy discarded")
             return false
         }
+        val savedPath = encFile.absolutePath
 
         updateSavedFiles(mapOf(
             fileIdHex to savedPath,
@@ -501,30 +532,31 @@ class TransferManager(
         }
     }
 
-    /** Clear all cached files — called on kill code. */
+    /** Clear all cached files — securely overwrites encrypted & temp cache files. */
     fun clearCache() {
         _savedFiles.value = emptyMap()
         _transfers.value = emptyList()
-        mapFile.delete()
+        SecureWipeManager.secureDelete(mapFile)
         val attachDir = File(appContext.cacheDir, "attachments")
-        if (attachDir.isDirectory) attachDir.deleteRecursively()
+        if (attachDir.isDirectory) SecureWipeManager.secureDeleteRecursively(attachDir, keepRootDir = false)
         purgeTempAttachments()
         cachePrefs().edit().putLong(PREF_LAST_CLEARED_MS, System.currentTimeMillis()).apply()
     }
 
     /**
-     * Automatically wipe the attachment cache when it is older than 30 days
-     * **or** larger than 500 MB.  Called at startup after restoring the saved-files
-     * map so the UI starts with a clean slate when the threshold is exceeded.
+     * Automatically evict or wipe cached attachments according to user-configured
+     * [AppLockManager.attachmentAgeDays] and [AppLockManager.cacheSizeMb].
      */
     private fun maybeAutoClearCache() {
+        val appLock = runCatching { AppLockManager(appContext) }.getOrNull()
+        val maxAgeMs = (appLock?.attachmentAgeDays?.toLong()?.coerceAtLeast(1L) ?: 30L) * 86_400_000L
+        val maxBytes = (appLock?.cacheSizeMb?.toLong()?.coerceAtLeast(50L) ?: 500L) * 1024L * 1024L
         val now = System.currentTimeMillis()
         val lastCleared = cachePrefs().getLong(PREF_LAST_CLEARED_MS, 0L)
-        val ageExceeded = (now - lastCleared) > CACHE_MAX_AGE_MS
-        val sizeExceeded = cacheSize() > CACHE_MAX_BYTES
+        val ageExceeded = lastCleared > 0L && (now - lastCleared) > maxAgeMs
+        val sizeExceeded = cacheSize() > maxBytes
         if (ageExceeded || sizeExceeded) {
-            val reason = if (sizeExceeded) "size=${cacheSize() / (1024 * 1024)} MB" else "age=${(now - lastCleared) / 86_400_000} days"
-            Log.i(TAG, "Auto-clearing attachment cache ($reason)")
+            Log.i(TAG, "Auto-clearing attachment cache (ageExceeded=$ageExceeded, sizeExceeded=$sizeExceeded)")
             clearCache()
         }
     }

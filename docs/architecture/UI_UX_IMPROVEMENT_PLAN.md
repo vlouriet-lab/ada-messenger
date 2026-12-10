@@ -1,8 +1,8 @@
 # План реализации улучшений в дизайне и пользовательском опыте (UI/UX) ADA Messenger
 
-> **Статус документа:** Реализован и валидирован (Завершено) [100%]  
+> **Статус документа:** Реализован и расширен в Этапах 4–5 (Завершено) [100%]  
 > **Целевые платформы:** Android (Kotlin / Jetpack Compose) и Windows Desktop (Compose Multiplatform), ядро Rust (`ada-core`)  
-> **Дата составления:** 15 октября 2026 г. (Валидация: 20 октября 2026 г.)
+> **Актуализировано:** Декабрь 2026 г. (исторический baseline 201 тест обновлён — актуальные цифры в [docs/audits/TEST_RESULTS.md](../audits/TEST_RESULTS.md))
 
 ---
 
@@ -195,7 +195,7 @@
 ### 6.2. Пояснение ограничений P2P в диалоге добавления участников
 * **Файл:** [`android-app/app/src/main/java/com/ada/messenger/ui/screens/ChatScreen.kt`](../../android-app/app/src/main/java/com/ada/messenger/ui/screens/ChatScreen.kt#L2420-L2435)
 * **Действие:**
-  - В `AddMemberDialog` добавить поясняющий тултип: *«Группы работают полностью децентрализованно без серверов (P2P Mesh). Лимит 16 участников гарантирует стабильность связи и экономит заряд батареи»*.
+  - В `AddMemberDialog` пояснено различие: текстовые группы на `iroh-gossip` (HyParView + PlumTree) масштабируются на 100+ участников, тогда как групповые P2P-звонки Full-Mesh WebRTC имеют жёсткий лимит `MAX_GROUP_CALL_PARTICIPANTS = 6`.
 
 ---
 
@@ -230,10 +230,22 @@
   - Тестирование [`ConnectionStatusBarTest.kt`](../../android-app/app/src/test/java/com/ada/messenger/ui/components/ConnectionStatusBarTest.kt) и [`AdaModelsTest.kt`](../../android-app/app/src/test/java/com/ada/messenger/core/AdaModelsTest.kt): все тесты проходят (`BUILD SUCCESSFUL in 40s`).
 - [x] **8.2. Инструментальные UI-тесты Compose:**
   - Шаг возврата при подтверждении паттерна (`RegStep.CONFIRM` -> `RegStep.DRAW`) в [`PatternRegistrationScreen.kt`](../../android-app/app/src/main/java/com/ada/messenger/ui/screens/PatternRegistrationScreen.kt) проверен и доступен через `secondaryActionLabel`.
-- [x] **8.3. Кросс-платформенная проверка сборки:**
-  - Полный прогон `cargo test` с фичей `mobile-dev`: 201 тест пройден без ошибок (181 lib + 20 integration).
-  - Сборка Android Debug APK (`:app:assembleDebug`): `BUILD SUCCESSFUL in 23s`.
-  - Компиляция десктопного модуля (`:desktopApp:compileKotlinDesktop`): `BUILD SUCCESSFUL in 1m`.
+- [x] **8.3. Кросс-платформенная проверка сборки (исторический срез октября 2026; актуальная сводка: 251 Rust + 33 cf-workers + Android/Desktop JVM в [TEST_RESULTS.md](../audits/TEST_RESULTS.md)):**
+  - Полный прогон `cargo test` с фичей `mobile-dev` (на момент Этапа 6 — 251 тест пройден: 225 unit + 6 `fuzz_smoke` + 20 integration).
+  - Сборка Android Debug APK (`:app:assembleDebug`): `BUILD SUCCESSFUL`.
+  - Компиляция и тесты десктопного модуля (`:desktopApp:compileKotlinDesktop`, `:desktopApp:desktopTest`): `BUILD SUCCESSFUL`.
+
+---
+
+## Фаза 9 (Этапы 4–5). Author-Independence UI и зрелость Desktop
+
+- [x] **9.1. Мастер настройки собственных узлов (Node Onboarding Wizard) — Android & Desktop:**
+  - Подключение пользовательских мостов (Tor-style bridge line / QR / JSON), собственных Iroh DERP URL и TURN-серверов, импорт комьюнити-манифестов с M-of-N якорями доверия и пошаговые подсказки по внешним туннелям (VPN / Tor / WARP).
+  - Покрыто unit-тестами `NodeOnboardingHelperTest` (Android) и `DesktopStage5Test` (Desktop).
+- [x] **9.2. Двухступенчатый opt-in Direct P2P и Safety Numbers v2:**
+  - Глобальная настройка разрешения прямых P2P-соединений (выключена по умолчанию) + индивидуальный тумблер в карточке верифицированного контакта с явным предупреждением о видимости IP.
+- [x] **9.3. Windows Desktop Production UX:**
+  - Системный трей (`SystemTray`) со сворачиванием в фон, нативные WinRT Toast-уведомления (с приватным режимом), Drag-and-Drop файлов, видеозвонки WebRTC в Skia + селектор WASAPI-устройств, защита якоря PIN через Windows DPAPI.
 
 ---
 

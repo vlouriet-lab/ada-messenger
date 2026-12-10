@@ -12,5 +12,3 @@ pub use mailbox::*;
 pub use manifest::*;
 pub use obfs4::ObfsStream;
 pub use ws_tunnel::WsTunnel;
-pub mod steg;
-pub use steg::*;

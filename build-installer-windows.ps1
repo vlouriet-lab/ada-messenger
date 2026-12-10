@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Builds the ADA Messenger Windows installer and signs it with a code-signing certificate.
 
@@ -124,6 +124,22 @@ Then re-run this script (or pass -NsisPath 'C:\path\to\makensis.exe').
 }
 Write-Host "NSIS : $NsisPath"
 Write-Host ""
+
+# - Reproducible build environment -
+if (-not $env:SOURCE_DATE_EPOCH) {
+    $gitEpoch = (& git -C $root log -1 --pretty=%ct 2>$null)
+    if ($LASTEXITCODE -eq 0 -and $gitEpoch) {
+        $env:SOURCE_DATE_EPOCH = $gitEpoch.Trim()
+    }
+}
+$remapFlag = "--remap-path-prefix=$root=/ada-src"
+if ($env:RUSTFLAGS) {
+    if ($env:RUSTFLAGS -notlike "*$remapFlag*") {
+        $env:RUSTFLAGS = "$($env:RUSTFLAGS) $remapFlag"
+    }
+} else {
+    $env:RUSTFLAGS = $remapFlag
+}
 
 # - Step 1: Build ada_core.dll -
 Write-Host "[1/4] Building ada_core.dll (Rust, release with sqlcipher)..." -ForegroundColor Green
@@ -278,11 +294,19 @@ To enable signing, install Windows SDK:
     }
 }
 
+# - Checksums (reproducible verification) -
+$sha256Hex = (Get-FileHash -Path $outExe -Algorithm SHA256).Hash.ToLowerInvariant()
+$exeName   = Split-Path -Leaf $outExe
+$sumsPath  = Join-Path $releasesDir "SHA256SUMS.txt"
+"$sha256Hex  $exeName" | Set-Content -Path $sumsPath -Encoding ascii
+
 # - Summary -
 Write-Host ""
 Write-Host "=" -ForegroundColor Cyan
-Write-Host "  Done: $outExe" -ForegroundColor Cyan
-Write-Host "  Size: $sizeMb MB" -ForegroundColor Cyan
+Write-Host "  Done:   $outExe" -ForegroundColor Cyan
+Write-Host "  Size:   $sizeMb MB" -ForegroundColor Cyan
+Write-Host "  SHA256: $sha256Hex" -ForegroundColor Cyan
+Write-Host "  Sums:   $sumsPath" -ForegroundColor Cyan
 Write-Host "=" -ForegroundColor Cyan
 Write-Host ""
 Write-Host "Note: A self-signed certificate will trigger Windows SmartScreen once." -ForegroundColor Yellow

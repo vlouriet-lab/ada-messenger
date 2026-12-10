@@ -113,6 +113,7 @@ impl MessageStore {
         let db_file = dir.join("messages.db");
         let conn = Connection::open(&db_file)
             .map_err(|e| ADAError::Storage(format!("open messages.db: {}", e)))?;
+        let _ = conn.execute_batch("PRAGMA secure_delete = ON;");
         conn.execute_batch(DB_SCHEMA)
             .map_err(|e| ADAError::Storage(format!("messages migration: {}", e)))?;
         let store = MessageStore {
@@ -137,6 +138,16 @@ impl MessageStore {
     /// Previously `messages.db` was opened without encryption while `keys.db`
     /// was protected.  This method closes the gap.
     pub fn open_encrypted(path: impl AsRef<Path>, db_key: &[u8; 32]) -> Result<Self> {
+        // Stage 2.3: Fail-closed in release builds if compiled without SQLCipher.
+        #[cfg(all(not(debug_assertions), not(feature = "sqlcipher")))]
+        {
+            let _ = (path, db_key);
+            return Err(ADAError::Storage(
+                "Refusing to open messages.db unencrypted in release build without 'sqlcipher' feature"
+                    .into(),
+            ));
+        }
+
         let dir = path.as_ref().to_path_buf();
         std::fs::create_dir_all(&dir).map_err(|e| ADAError::Storage(e.to_string()))?;
         let db_file = dir.join("messages.db");
@@ -144,17 +155,21 @@ impl MessageStore {
             .map_err(|e| ADAError::Storage(format!("open messages.db: {}", e)))?;
 
         // R1: Apply SQLCipher key as the very first statement — before any schema access.
-        // Compiled out when the `sqlcipher` feature is not enabled so dev builds work.
         #[cfg(feature = "sqlcipher")]
         {
-            let key_hex = hex::encode(db_key);
-            conn.execute_batch(&format!("PRAGMA key = \"x'{}'\";\n", key_hex))
+            let key_hex = zeroize::Zeroizing::new(hex::encode(db_key));
+            let pragma = zeroize::Zeroizing::new(format!(
+                "PRAGMA key = \"x'{}'\";\nPRAGMA cipher_memory_security = ON;\n",
+                key_hex.as_str()
+            ));
+            conn.execute_batch(pragma.as_str())
                 .map_err(|e| ADAError::Storage(format!("messages.db PRAGMA key: {}", e)))?;
         }
-        // In non-sqlcipher builds the key is unused; suppress the unused-variable warning.
         #[cfg(not(feature = "sqlcipher"))]
         let _ = db_key;
 
+        conn.execute_batch("PRAGMA secure_delete = ON;")
+            .map_err(|e| ADAError::Storage(format!("messages.db PRAGMA secure_delete: {}", e)))?;
         conn.execute_batch(DB_SCHEMA)
             .map_err(|e| ADAError::Storage(format!("messages migration: {}", e)))?;
         let store = MessageStore {
@@ -167,6 +182,18 @@ impl MessageStore {
         store.load_from_db()?;
         store.initialize_fts_index();
         Ok(store)
+    }
+
+    /// Flush WAL frames back into `messages.db` and truncate WAL before backup/recovery export.
+    pub fn checkpoint_truncate(&self) -> Result<()> {
+        let Some(db) = &self.db else {
+            return Ok(());
+        };
+        blocking_op(|| {
+            let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .map_err(|e| ADAError::Storage(format!("messages.db wal_checkpoint: {}", e)))
+        })
     }
 
     fn initialize_fts_index(&self) {
@@ -1034,14 +1061,19 @@ impl MessageStore {
             }
         }
 
-        // 2. Delete from SQLite
+        // 2. Delete from SQLite AND purge from FTS5 index so expired ephemeral text
+        //    can NEVER remain searchable after hard deletion!
         if !to_remove_ids.is_empty() {
+            let fts_on = self.is_fts_enabled();
             if let Some(db) = &self.db {
                 let ids: Vec<String> = to_remove_ids.iter().map(hex::encode).collect();
                 let _ = blocking_op(|| -> rusqlite::Result<()> {
                     let conn = db.lock().unwrap_or_else(|e| e.into_inner());
                     for id_hex in &ids {
                         conn.execute("DELETE FROM messages WHERE id = ?1", [id_hex])?;
+                        if fts_on {
+                            let _ = conn.execute("DELETE FROM messages_fts WHERE id = ?1", [id_hex]);
+                        }
                     }
                     Ok(())
                 });
@@ -1213,6 +1245,161 @@ impl MessageStore {
         }
         expired
     }
+
+    /// Export recent direct messages for a peer from authoritative `MessageStore`
+    /// into portable `ChatMessage` format (for encrypted snapshots & device sync).
+    pub fn export_direct_chat_messages(
+        &self,
+        peer_id: &PeerId,
+        self_id: &PeerId,
+        limit: usize,
+    ) -> Vec<crate::storage::ChatMessage> {
+        let conv = ConversationId::Direct(peer_id.clone());
+        let msgs = self.get_messages(&conv, None, limit);
+        let peer_b64 = peer_id.to_base64();
+        msgs.into_iter()
+            .filter_map(|m| {
+                let is_outgoing = m.sender == *self_id;
+                let (kind, body_text, media_name, media_mime, media_size) = match m.kind {
+                    crate::messaging::types::MessageKind::Text(t) => {
+                        ("text".to_string(), Some(t), None, None, None)
+                    }
+                    crate::messaging::types::MessageKind::File {
+                        name,
+                        mime_type,
+                        size,
+                        ..
+                    } => (
+                        "file".to_string(),
+                        None,
+                        Some(name),
+                        Some(mime_type),
+                        Some(size as i64),
+                    ),
+                    crate::messaging::types::MessageKind::BlobRef {
+                        name,
+                        mime_type,
+                        size,
+                        ..
+                    } => (
+                        "file".to_string(),
+                        None,
+                        Some(name),
+                        Some(mime_type),
+                        Some(size as i64),
+                    ),
+                    _ => return None,
+                };
+                let status = crate::storage::ChatStatus::from_str(status_str(&m.status));
+                let ts = m.timestamp as i64;
+                Some(crate::storage::ChatMessage {
+                    message_id: hex::encode(m.id),
+                    peer_id: peer_b64.clone(),
+                    is_outgoing,
+                    kind,
+                    body_text,
+                    media_name,
+                    media_mime,
+                    media_size,
+                    media_blob: None,
+                    status,
+                    created_at: ts,
+                    sent_at: if is_outgoing { Some(ts) } else { None },
+                    delivered_at: if matches!(
+                        m.status,
+                        MessageStatus::Delivered | MessageStatus::Read
+                    ) {
+                        Some(ts)
+                    } else {
+                        None
+                    },
+                    read_at: if matches!(m.status, MessageStatus::Read) {
+                        Some(ts)
+                    } else {
+                        None
+                    },
+                })
+            })
+            .collect()
+    }
+
+    /// Deterministic LWW merge of a synced `ChatMessage` into authoritative `MessageStore`
+    /// by `(message_id, updated_at)` + monotonic delivery status progression.
+    /// Returns `Ok(true)` if inserted or updated, `Ok(false)` if superseded by existing state.
+    pub fn upsert_synced_chat_message(
+        &self,
+        msg: &crate::storage::ChatMessage,
+        self_id: &PeerId,
+        display_name: &str,
+    ) -> Result<bool> {
+        let peer_id = PeerId::from_base64(&msg.peer_id)
+            .map_err(|e| ADAError::Unknown(format!("sync merge: invalid peer_id: {e}")))?;
+        let id_bytes: [u8; 16] = hex::decode(&msg.message_id)
+            .ok()
+            .and_then(|b| b.try_into().ok())
+            .ok_or_else(|| ADAError::Unknown("sync merge: invalid message_id hex".into()))?;
+        let conv = ConversationId::Direct(peer_id.clone());
+        self.upsert_conversation(&conv, display_name);
+
+        let incoming_status = status_from_str(msg.status.as_str());
+        let status_rank = |s: &MessageStatus| -> u8 {
+            match s {
+                MessageStatus::Sending => 0,
+                MessageStatus::Failed(_) => 0,
+                MessageStatus::Sent => 1,
+                MessageStatus::Delivered => 2,
+                MessageStatus::Read => 3,
+            }
+        };
+
+        if let Some(existing) = self.get_message_by_id(&id_bytes) {
+            // Deterministic LWW conflict resolution: advance status monotonically or apply newer timestamp.
+            let incoming_ts = [msg.read_at, msg.delivered_at, msg.sent_at, Some(msg.created_at)]
+                .into_iter()
+                .flatten()
+                .max()
+                .unwrap_or(msg.created_at)
+                .max(0) as u64;
+            if status_rank(&incoming_status) > status_rank(&existing.status) {
+                let _ = self.update_status(&id_bytes, incoming_status);
+                return Ok(true);
+            }
+            if incoming_ts <= existing.timestamp {
+                return Ok(false);
+            }
+            return Ok(false);
+        }
+
+        let kind = match msg.kind.as_str() {
+            "text" => crate::messaging::types::MessageKind::Text(
+                msg.body_text.clone().unwrap_or_default(),
+            ),
+            _ => crate::messaging::types::MessageKind::Text(
+                msg.body_text
+                    .clone()
+                    .or_else(|| msg.media_name.as_ref().map(|n| format!("Файл: {n}")))
+                    .unwrap_or_default(),
+            ),
+        };
+        let mut message = Message::new(
+            if msg.is_outgoing {
+                self_id.clone()
+            } else {
+                peer_id.clone()
+            },
+            Some(if msg.is_outgoing {
+                peer_id
+            } else {
+                self_id.clone()
+            }),
+            kind,
+        );
+        message.id = id_bytes;
+        message.timestamp = msg.created_at.max(0) as u64;
+        message.status = incoming_status;
+        self.save_message_with_unread(&conv, message, !msg.is_outgoing)?;
+        Ok(true)
+    }
 }
 
 #[cfg(test)]
@@ -1220,6 +1407,31 @@ mod tests {
     use super::{ConversationId, MessageStore};
     use crate::identity::PeerId;
     use crate::messaging::types::{Message, MessageKind};
+
+    #[test]
+    fn prune_ephemeral_messages_purges_fts5_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MessageStore::open(dir.path()).unwrap();
+        let peer = PeerId([9u8; 32]);
+        let conv = ConversationId::Direct(peer.clone());
+
+        let mut eph = Message::new(
+            PeerId([1u8; 32]),
+            Some(peer.clone()),
+            MessageKind::Text("secretburnword ephemeral message".into()),
+        );
+        eph.timestamp = 1; // far in the past
+        eph.expires_in = Some(1);
+        store.save_message_with_unread(&conv, eph, false).unwrap();
+
+        assert!(!store.search_conversation_keys("secretburnword").is_empty());
+        let affected = store.prune_ephemeral_messages();
+        assert_eq!(affected.len(), 1);
+        assert!(
+            store.search_conversation_keys("secretburnword").is_empty(),
+            "pruned ephemeral text must be removed from FTS5 index!"
+        );
+    }
 
     #[test]
     fn hidden_messages_do_not_replace_last_visible_conversation_message() {

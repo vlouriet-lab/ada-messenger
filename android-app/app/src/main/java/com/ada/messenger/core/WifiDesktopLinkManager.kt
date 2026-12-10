@@ -65,26 +65,37 @@ class WifiDesktopLinkManager {
             val host = parsedUrl.host
             val port = if (parsedUrl.port > 0) parsedUrl.port else 80
             val path = parsedUrl.file.ifEmpty { "/link" }
+            if (containsCrLf(host) || containsCrLf(path)) {
+                return@withContext WifiLinkResult.Failure("Обнаружены недопустимые управляющие символы в URL.")
+            }
 
-            val encryptedBody = WifiLinkCrypto.encryptSnapshotForServer(serverUrl, identityJson)
-            val bodyBytes = encryptedBody.toByteArray(Charsets.UTF_8)
+            WifiLinkCrypto.openPairingSession(serverUrl, identityJson).use { session ->
+                val bodyBytes = session.encryptedRequestJson.toByteArray(Charsets.UTF_8)
 
-            val (httpCode, responseBody) = postHttpOverSocket(
-                host = host,
-                port = port,
-                path = path,
-                contentType = "application/json; charset=utf-8",
-                bodyBytes = bodyBytes,
-                connectTimeoutMs = CONNECT_TIMEOUT_MS,
-                readTimeoutMs = READ_TIMEOUT_MS,
-            )
-            Log.i(TAG, "Server responded: HTTP $httpCode")
+                val (httpCode, responseBody) = postHttpOverSocket(
+                    host = host,
+                    port = port,
+                    path = path,
+                    contentType = "application/json; charset=utf-8",
+                    bodyBytes = bodyBytes,
+                    connectTimeoutMs = CONNECT_TIMEOUT_MS,
+                    readTimeoutMs = READ_TIMEOUT_MS,
+                )
+                Log.i(TAG, "Server responded: HTTP $httpCode")
 
-            if (httpCode in 200..299) {
-                val syncPort = parseSyncPort(responseBody)
-                WifiLinkResult.Success(syncPort)
-            } else {
-                WifiLinkResult.Failure("Сервер вернул код $httpCode. ${responseBody.take(256)}".trim())
+                if (httpCode in 200..299) {
+                    // Stage 2.4: Accept sync_port ONLY from AEAD-authenticated pairing v2 response
+                    val authenticatedJson = runCatching { session.decryptResponse(responseBody) }.getOrNull()
+                    val syncPort = if (authenticatedJson != null) {
+                        parseSyncPort(authenticatedJson)
+                    } else {
+                        Log.w(TAG, "Desktop pairing response was not AEAD-authenticated — refusing unauthenticated sync_port")
+                        0
+                    }
+                    WifiLinkResult.Success(syncPort)
+                } else {
+                    WifiLinkResult.Failure("Сервер вернул код $httpCode. ${responseBody.take(256)}".trim())
+                }
             }
         } catch (e: Exception) {
             Log.e(TAG, "sendIdentityToPC failed", e)
@@ -108,6 +119,9 @@ class WifiDesktopLinkManager {
         connectTimeoutMs: Int,
         readTimeoutMs: Int,
     ): Pair<Int, String> {
+        require(!containsCrLf(host) && !containsCrLf(path) && !containsCrLf(contentType)) {
+            "HTTP header injection blocked (CR/LF)"
+        }
         Socket().use { sock ->
             sock.connect(InetSocketAddress(host, port), connectTimeoutMs)
             sock.soTimeout = readTimeoutMs
@@ -177,11 +191,13 @@ class WifiDesktopLinkManager {
      * Rejects non-http schemes, public hosts, excessively long URLs, and fragments.
      */
     private fun isValidServerUrl(url: String): Boolean {
-        if (url.length > MAX_URL_LEN) return false
+        if (url.length > MAX_URL_LEN || containsCrLf(url)) return false
         return try {
             val parsed = URL(url)
             parsed.protocol == "http" &&
                 parsed.host.isNotEmpty() &&
+                !containsCrLf(parsed.host) &&
+                !containsCrLf(parsed.file) &&
                 parsed.ref == null &&
                 parsed.path == "/link" &&
                 isPrivateHost(parsed.host) &&
@@ -190,6 +206,9 @@ class WifiDesktopLinkManager {
             false
         }
     }
+
+    private fun containsCrLf(value: String): Boolean =
+        value.indexOf('\r') >= 0 || value.indexOf('\n') >= 0 || value.indexOf('\u0000') >= 0
 
     private fun isPrivateHost(host: String): Boolean = runCatching {
         val address = InetAddress.getByName(host)

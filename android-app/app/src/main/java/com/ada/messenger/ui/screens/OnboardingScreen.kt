@@ -3,11 +3,15 @@ package com.ada.messenger.ui.screens
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.graphics.Color
+import com.ada.messenger.ui.theme.adaColors
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Hub
@@ -73,7 +77,8 @@ fun OnboardingScreen(
         }
     }
 
-    Scaffold { padding ->
+    val ada = MaterialTheme.adaColors
+    Scaffold(containerColor = Color.Transparent) { padding ->
         Column(
             modifier = Modifier
                 .padding(padding)
@@ -95,19 +100,20 @@ fun OnboardingScreen(
                         verticalArrangement = Arrangement.Center,
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .size(128.dp)
-                                .clip(CircleShape)
-                                .background(MaterialTheme.colorScheme.primaryContainer),
+                        Surface(
+                            shape = RoundedCornerShape(24.dp),
+                            color = ada.cardSurface,
+                            border = BorderStroke(1.dp, ada.hairline),
+                            modifier = Modifier.size(96.dp),
                         ) {
-                            Icon(
-                                imageVector = slide.icon,
-                                contentDescription = null,
-                                modifier = Modifier.size(60.dp),
-                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                            )
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = slide.icon,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(42.dp),
+                                    tint = MaterialTheme.colorScheme.primary,
+                                )
+                            }
                         }
                         Spacer(Modifier.height(24.dp))
                         Text(
@@ -133,19 +139,20 @@ fun OnboardingScreen(
                         verticalArrangement = Arrangement.Center,
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .size(100.dp)
-                                .clip(CircleShape)
-                                .background(MaterialTheme.colorScheme.secondaryContainer),
+                        Surface(
+                            shape = RoundedCornerShape(24.dp),
+                            color = ada.cardSurface,
+                            border = BorderStroke(1.dp, ada.hairline),
+                            modifier = Modifier.size(88.dp),
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.Person,
-                                contentDescription = null,
-                                modifier = Modifier.size(52.dp),
-                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                            )
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Default.Person,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(40.dp),
+                                    tint = MaterialTheme.colorScheme.primary,
+                                )
+                            }
                         }
                         Spacer(Modifier.height(16.dp))
                         Text(

@@ -117,7 +117,11 @@ class WifiLinkServer(
                 }
                 val path = requestLine.split(" ").getOrNull(1) ?: ""
                 val queryToken = extractQueryParam(path, "token")
-                if (queryToken != token) {
+                if (queryToken == null || !java.security.MessageDigest.isEqual(
+                        queryToken.toByteArray(Charsets.UTF_8),
+                        token.toByteArray(Charsets.UTF_8),
+                    )
+                ) {
                     writeResponse(sock, 403, "Forbidden")
                     return false
                 }
@@ -159,8 +163,8 @@ class WifiLinkServer(
                     return false
                 }
 
-                val snapshotJson = try {
-                    WifiLinkCrypto.decryptSnapshotPayload(
+                val pairingSession = try {
+                    WifiLinkCrypto.decryptSnapshotWithSession(
                         payloadJson = body,
                         privateKey = encryptionKeyPair.keyPair.private,
                         expectedToken = token,
@@ -172,7 +176,13 @@ class WifiLinkServer(
                     return false
                 }
 
-                writeResponse(sock, 200, "OK", syncPortProvider())
+                // Stage 2.4: Authenticate & encrypt `sync_port` inside the pairing v2 AEAD channel
+                val (snapshotJson, encryptedResponse) = pairingSession.use { session ->
+                    val plainResp = """{"ok":true,"sync_port":${syncPortProvider()}}"""
+                    session.snapshotJson to session.encryptResponse(plainResp)
+                }
+
+                writeResponse(sock, 200, "OK", jsonBody = encryptedResponse)
                 onSnapshotReceived(snapshotJson)
                 return true
             } catch (e: Exception) {
@@ -182,18 +192,15 @@ class WifiLinkServer(
         return false
     }
 
-    private fun writeResponse(sock: Socket, code: Int, status: String, syncPort: Int = 0) {
+    private fun writeResponse(sock: Socket, code: Int, status: String, jsonBody: String? = null) {
         try {
-            val bodyStr = if (code == 200) {
-                """{"ok":true,"sync_port":$syncPort}"""
-            } else {
-                status
-            }
+            val bodyStr = if (code == 200 && jsonBody != null) jsonBody else status
             val bodyBytes = bodyStr.toByteArray(Charsets.UTF_8)
-            val contentType = if (code == 200) "application/json" else "text/plain"
+            val contentType = if (code == 200 && jsonBody != null) "application/json" else "text/plain"
             val response = buildString {
                 append("HTTP/1.1 $code $status\r\n")
                 append("Content-Type: $contentType; charset=utf-8\r\n")
+                append("Cache-Control: no-store\r\n")
                 append("Content-Length: ${bodyBytes.size}\r\n")
                 append("Connection: close\r\n")
                 append("\r\n")

@@ -15,6 +15,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use x25519_dalek::{PublicKey, StaticSecret};
+use zeroize::Zeroizing;
 
 /// KDF info string — domain separation label for HKDF-Expand (classical X3DH)
 const X3DH_INFO: &[u8] = b"ADA-X3DH-v1";
@@ -131,14 +132,14 @@ pub fn x3dh_send(
 
     // DH4 = DH(EK_A, OPK_B) if OPK present
     let opk_id_used = bundle.opk_id;
-    let dh4_bytes: Option<[u8; 32]> = bundle
+    let dh4_bytes: Option<Zeroizing<[u8; 32]>> = bundle
         .opk_public
-        .map(|opk_pub| *ek.diffie_hellman(&PublicKey::from(opk_pub)).as_bytes());
+        .map(|opk_pub| Zeroizing::new(*ek.diffie_hellman(&PublicKey::from(opk_pub)).as_bytes()));
 
     // PQXDH encapsulation if Bob provided PQ-SPK
     let (pq_ciphertext, pq_ss) = if let Some(pq_spk_bytes) = &bundle.pq_spk_public {
         let (ct, ss) = MlKem768::encapsulate(&MlKem768PublicKey(pq_spk_bytes.clone()))?;
-        (Some(ct.0), Some(ss.0))
+        (Some(ct.0), Some(Zeroizing::new(ss.0)))
     } else {
         (None, None)
     };
@@ -182,16 +183,16 @@ pub fn pqxdh_receive(
     let dh3 = StaticSecret::from(bob_spk_secret.to_bytes()).diffie_hellman(&alice_ek);
 
     // DH4 = DH(OPK_B, EK_A) if present
-    let dh4_bytes: Option<[u8; 32]> = bob_opk_secret.map(|opk| {
+    let dh4_bytes: Option<Zeroizing<[u8; 32]>> = bob_opk_secret.map(|opk| {
         let dh4 = StaticSecret::from(opk.to_bytes()).diffie_hellman(&alice_ek);
-        *dh4.as_bytes()
+        Zeroizing::new(*dh4.as_bytes())
     });
 
     // PQXDH decapsulation if ciphertext was provided
     let pq_ss = match (pq_ciphertext, bob_pq_spk_secret) {
         (Some(ct_bytes), Some(dk)) => {
             let ss = MlKem768::decapsulate(dk, &MlKem768Ciphertext(ct_bytes.to_vec()))?;
-            Some(ss.0)
+            Some(Zeroizing::new(ss.0))
         }
         (Some(_), None) => {
             return Err(ADAError::Crypto(
@@ -244,7 +245,7 @@ fn kdf_pqxdh(
 
     if let Some(ss) = pq_ss {
         // PQXDH: IKM = F || DH1 || DH2 || DH3 [|| DH4] || PQ_SS
-        let mut ikm = Vec::with_capacity(32 * 6);
+        let mut ikm = Zeroizing::new(Vec::with_capacity(32 * 6));
         ikm.extend_from_slice(&F);
         ikm.extend_from_slice(dh1);
         ikm.extend_from_slice(dh2);
@@ -269,7 +270,7 @@ fn kdf_x3dh(dh1: &[u8], dh2: &[u8], dh3: &[u8], dh4: Option<&[u8]>) -> [u8; 32] 
     use sha2::Sha256;
 
     // IKM = F || DH1 || DH2 || DH3 [|| DH4]
-    let mut ikm = Vec::with_capacity(32 * 5);
+    let mut ikm = Zeroizing::new(Vec::with_capacity(32 * 5));
     ikm.extend_from_slice(&F);
     ikm.extend_from_slice(dh1);
     ikm.extend_from_slice(dh2);
@@ -306,6 +307,96 @@ pub fn sign_pq_spk(signing_key: &SigningKey, pq_spk_public: &[u8]) -> Vec<u8> {
     msg.extend_from_slice(PQ_SPK_SIGN_PREFIX);
     msg.extend_from_slice(pq_spk_public);
     signing_key.sign(&msg).to_bytes().to_vec()
+}
+
+/// Domain tag prepended to canonical contact bundle fields before signing.
+const CARD_BUNDLE_SIGN_PREFIX: &[u8] = b"ADA-CARD-BUNDLE-v4:";
+
+fn build_card_bundle_sign_payload(
+    version: u8,
+    peer_id: &[u8; 32],
+    active_ik: &[u8; 32],
+    spk_public: &[u8; 32],
+    pq_spk_public: Option<&[u8]>,
+    opk_public: Option<&[u8; 32]>,
+    opk_id: Option<u32>,
+) -> Vec<u8> {
+    let pq_len = pq_spk_public.map_or(0, |b| b.len());
+    let mut msg = Vec::with_capacity(CARD_BUNDLE_SIGN_PREFIX.len() + 1 + 32 * 3 + 4 + pq_len + 1 + 36);
+    msg.extend_from_slice(CARD_BUNDLE_SIGN_PREFIX);
+    msg.push(version);
+    msg.extend_from_slice(peer_id);
+    msg.extend_from_slice(active_ik);
+    msg.extend_from_slice(spk_public);
+    msg.extend_from_slice(&(pq_len as u32).to_le_bytes());
+    if let Some(pq) = pq_spk_public {
+        msg.extend_from_slice(pq);
+    }
+    match (opk_public, opk_id) {
+        (Some(opk), Some(id)) => {
+            msg.push(1);
+            msg.extend_from_slice(opk);
+            msg.extend_from_slice(&id.to_le_bytes());
+        }
+        _ => {
+            msg.push(0);
+        }
+    }
+    msg
+}
+
+/// Sign the complete canonical contact card bundle (version, peer_id, active IK,
+/// SPK, PQ-SPK, and optional OPK) to prevent field-stripping and version-downgrade attacks.
+pub fn sign_contact_bundle(
+    signing_key: &SigningKey,
+    version: u8,
+    active_ik: &[u8; 32],
+    spk_public: &[u8; 32],
+    pq_spk_public: Option<&[u8]>,
+    opk_public: Option<&[u8; 32]>,
+    opk_id: Option<u32>,
+) -> Vec<u8> {
+    let peer_id = signing_key.verifying_key().to_bytes();
+    let msg = build_card_bundle_sign_payload(
+        version,
+        &peer_id,
+        active_ik,
+        spk_public,
+        pq_spk_public,
+        opk_public,
+        opk_id,
+    );
+    signing_key.sign(&msg).to_bytes().to_vec()
+}
+
+/// Verify the canonical contact card bundle signature against `signing_public`.
+pub fn verify_contact_bundle_signature(
+    signing_public: &[u8; 32],
+    version: u8,
+    active_ik: &[u8; 32],
+    spk_public: &[u8; 32],
+    pq_spk_public: Option<&[u8]>,
+    opk_public: Option<&[u8; 32]>,
+    opk_id: Option<u32>,
+    signature: &[u8],
+) -> Result<()> {
+    let vk =
+        VerifyingKey::from_bytes(signing_public).map_err(|_| ADAError::InvalidSignature)?;
+    let sig_bytes: [u8; 64] = signature
+        .try_into()
+        .map_err(|_| ADAError::InvalidSignature)?;
+    let sig = Signature::from_bytes(&sig_bytes);
+    let msg = build_card_bundle_sign_payload(
+        version,
+        signing_public,
+        active_ik,
+        spk_public,
+        pq_spk_public,
+        opk_public,
+        opk_id,
+    );
+    vk.verify(&msg, &sig)
+        .map_err(|_| ADAError::InvalidSignature)
 }
 
 /// Verify that `pq_spk_public` was signed by `signing_public`.

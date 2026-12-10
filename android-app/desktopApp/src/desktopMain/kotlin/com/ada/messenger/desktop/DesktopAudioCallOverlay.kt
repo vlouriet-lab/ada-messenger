@@ -18,6 +18,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CallEnd
 import androidx.compose.material.icons.filled.CloseFullscreen
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.OpenInFull
@@ -52,6 +53,7 @@ fun DesktopAudioCallOverlay(
     audioState: DesktopVideoCallUiState,
     onSetLocalAudioEnabled: (Boolean) -> Unit,
     onCycleAudioOutput: () -> Unit,
+    onCycleAudioInput: () -> Unit = {},
     onHangup: () -> Unit,
 ) {
     if (activeCall == null) {
@@ -59,8 +61,9 @@ fun DesktopAudioCallOverlay(
     }
 
     var collapsed by remember(activeCall.callId) { mutableStateOf(false) }
-    val subtitle = formatAudioCallSubtitle(activeCall)
+    val subtitle = if (audioState.isReconnecting) "Переподключение…" else formatAudioCallSubtitle(activeCall)
     val outputSummary = audioState.activeAudioOutputLabel?.let { "Выход: ${compactAudioLabel(it)}" } ?: "Выход: системный"
+    val inputSummary = audioState.activeAudioInputLabel?.let { "Микрофон: ${compactAudioLabel(it)}" }
 
     if (collapsed) {
         Box(modifier = Modifier.fillMaxSize()) {
@@ -107,8 +110,17 @@ fun DesktopAudioCallOverlay(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             AudioStatusChip(
-                text = if (audioState.localAudioEnabled) "Голосовой звонок" else "Микрофон выключен",
-                accent = if (audioState.localAudioEnabled) Color(0xFF6DDC8B) else Color(0xFFFFC857),
+                text = when {
+                    audioState.isReconnecting -> "Переподключение…"
+                    activeCall.groupId != null -> "Групповой звонок (${(activeCall.participants.size + 1).coerceAtMost(6)}/6)"
+                    audioState.localAudioEnabled -> "Голосовой звонок"
+                    else -> "Микрофон выключен"
+                },
+                accent = when {
+                    audioState.isReconnecting -> Color(0xFFFFC857)
+                    audioState.localAudioEnabled -> Color(0xFF6DDC8B)
+                    else -> Color(0xFFFFC857)
+                },
             )
             Text(
                 text = activeCall.displayName,
@@ -124,7 +136,13 @@ fun DesktopAudioCallOverlay(
                 fontWeight = FontWeight.Medium,
                 style = TextStyle(fontSize = 16.sp),
             )
-            AudioInfoChip(text = outputSummary)
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                AudioInfoChip(text = outputSummary)
+                inputSummary?.let { AudioInfoChip(text = it) }
+            }
         }
 
         Column(
@@ -195,6 +213,13 @@ fun DesktopAudioCallOverlay(
                     enabled = audioState.audioOutputCount > 1,
                     onClick = onCycleAudioOutput,
                 )
+                if (audioState.audioInputCount > 1) {
+                    AudioRoundButton(
+                        icon = Icons.Default.GraphicEq,
+                        label = "Вход",
+                        onClick = onCycleAudioInput,
+                    )
+                }
                 AudioRoundButton(
                     icon = Icons.Default.CloseFullscreen,
                     label = "Свернуть",

@@ -1,6 +1,7 @@
 package com.ada.messenger.ui.screens
 
 import android.graphics.Bitmap
+import android.net.Uri
 import android.net.http.SslError
 import android.webkit.CookieManager
 import android.webkit.JsPromptResult
@@ -8,9 +9,12 @@ import android.webkit.JsResult
 import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import java.io.ByteArrayInputStream
+import java.net.InetAddress
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -192,11 +196,33 @@ fun SecureWebViewScreen(
                             view: WebView,
                             request: WebResourceRequest,
                         ): Boolean {
-                            val scheme = request.url.scheme ?: ""
-                            // Block everything that is not plain HTTPS.
-                            if (scheme != "https") return true
+                            val scheme = request.url.scheme?.lowercase() ?: ""
+                            // Stage 2.4: Block non-HTTPS schemes AND private/loopback/local hosts (SSRF)
+                            if (scheme != "https" || isBlockedPrivateHost(request.url.host, resolveDns = false)) {
+                                isSafe = false
+                                return true
+                            }
                             currentUrl = request.url.toString()
                             return false
+                        }
+
+                        // Stage 2.4: Block subresource / DNS-rebinding SSRF to loopback, RFC1918, link-local, CGNAT
+                        override fun shouldInterceptRequest(
+                            view: WebView,
+                            request: WebResourceRequest,
+                        ): WebResourceResponse? {
+                            val scheme = request.url.scheme?.lowercase() ?: ""
+                            if (scheme != "https" || isBlockedPrivateHost(request.url.host, resolveDns = true)) {
+                                return WebResourceResponse(
+                                    "text/plain",
+                                    "UTF-8",
+                                    403,
+                                    "Blocked",
+                                    emptyMap(),
+                                    ByteArrayInputStream(ByteArray(0)),
+                                )
+                            }
+                            return super.shouldInterceptRequest(view, request)
                         }
 
                         override fun onPageStarted(
@@ -276,7 +302,19 @@ fun SecureWebViewScreen(
                     // Block all file downloads — there is no safe way to handle them here.
                     setDownloadListener { _, _, _, _, _ -> /* intentionally empty */ }
 
-                    loadUrl(url)
+                    val parsedInitial = runCatching { Uri.parse(url) }.getOrNull()
+                    if (parsedInitial?.scheme?.lowercase() == "https" &&
+                        !isBlockedPrivateHost(parsedInitial.host, resolveDns = false)
+                    ) {
+                        loadUrl(url)
+                    } else {
+                        isSafe = false
+                        loadData(
+                            "<html><body><p>URL заблокирован политикой безопасности (только публичный HTTPS).</p></body></html>",
+                            "text/html; charset=utf-8",
+                            "UTF-8",
+                        )
+                    }
                     webViewRef = this
                 }
             },
@@ -329,12 +367,60 @@ private fun applySecureSettings(webView: WebView) {
         displayZoomControls = false
     }
 
-    // Isolate cookies per-WebView — use per-view API instead of global singleton
-    CookieManager.getInstance().setAcceptThirdPartyCookies(webView, false)
-    CookieManager.getInstance().removeAllCookies(null)
+    // Stage 2.4: Strictly disable ALL cookies (1st-party and 3rd-party) in SecureWebView
+    CookieManager.getInstance().apply {
+        setAcceptCookie(false)
+        setAcceptThirdPartyCookies(webView, false)
+        removeAllCookies(null)
+        flush()
+    }
 
     // Enable Safe Browsing (Google's phishing/malware URL DB) when available.
     if (WebViewFeature.isFeatureSupported(WebViewFeature.SAFE_BROWSING_ENABLE)) {
         WebSettingsCompat.setSafeBrowsingEnabled(webView.settings, true)
     }
+}
+
+/**
+ * Stage 2.4 SSRF guard: rejects loopback, RFC1918 private, link-local (cloud metadata 169.254.169.254),
+ * CGNAT (100.64.0.0/10), IPv6 ULA/link-local/loopback, and local hostnames (`localhost`, `*.local`, `*.internal`).
+ */
+private fun isBlockedPrivateHost(rawHost: String?, resolveDns: Boolean): Boolean {
+    val host = rawHost?.trim()?.lowercase()?.removePrefix("[")?.removeSuffix("]")
+    if (host.isNullOrEmpty()) return true
+    if (host == "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) {
+        return true
+    }
+    // Literal IP check without network I/O
+    val isIpLiteral = host.all { it.isDigit() || it == '.' } || host.contains(':')
+    if (isIpLiteral) {
+        val addr = runCatching { InetAddress.getByName(host) }.getOrNull() ?: return true
+        return isPrivateOrNonPublicAddress(addr)
+    }
+    if (!resolveDns) return false
+    val addrs = runCatching { InetAddress.getAllByName(host) }.getOrNull() ?: return true
+    return addrs.any { isPrivateOrNonPublicAddress(it) }
+}
+
+private fun isPrivateOrNonPublicAddress(addr: InetAddress): Boolean {
+    if (addr.isAnyLocalAddress ||
+        addr.isLoopbackAddress ||
+        addr.isLinkLocalAddress ||
+        addr.isSiteLocalAddress ||
+        addr.isMulticastAddress
+    ) {
+        return true
+    }
+    val bytes = addr.address
+    if (bytes.size == 4) {
+        val b0 = bytes[0].toInt() and 0xFF
+        val b1 = bytes[1].toInt() and 0xFF
+        // 0.0.0.0/8, 100.64.0.0/10 (CGNAT), 192.0.0.0/24, 198.18.0.0/15, 224.0.0.0/4+
+        if (b0 == 0 || (b0 == 100 && b1 in 64..127) || b0 >= 224) return true
+    } else if (bytes.size == 16) {
+        val b0 = bytes[0].toInt() and 0xFF
+        // IPv6 Unique Local fc00::/7
+        if ((b0 and 0xFE) == 0xFC) return true
+    }
+    return false
 }

@@ -7,8 +7,12 @@ import com.ada.messenger.desktop.model.DesktopCallAvailability
 import com.ada.messenger.desktop.model.DesktopActiveCall
 import com.ada.messenger.desktop.model.DesktopChatMessage
 import com.ada.messenger.desktop.model.DesktopCallLogEntry
+import com.ada.messenger.desktop.model.DesktopContactSecurityInfo
 import com.ada.messenger.desktop.model.DesktopConversationItem
+import com.ada.messenger.desktop.model.DesktopGroupInfo
+import com.ada.messenger.desktop.model.DesktopGroupMember
 import com.ada.messenger.desktop.model.DesktopIncomingCall
+import com.ada.messenger.desktop.model.DesktopPendingKeyChange
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -51,6 +55,25 @@ internal fun parseMessages(json: String): List<DesktopChatMessage> =
                 else -> item.optString("text", "")
             }
 
+            val reactionsMap = buildMap<String, Int> {
+                val rObj = item.optJSONObject("reactions")
+                if (rObj != null) {
+                    val keys = rObj.keys()
+                    while (keys.hasNext()) {
+                        val emoji = keys.next()
+                        val count = rObj.optInt(emoji, 0)
+                        if (count > 0) put(emoji, count)
+                    }
+                }
+            }
+            val myReactionsSet = buildSet<String> {
+                val arrMine = item.optJSONArray("my_reactions")
+                if (arrMine != null) {
+                    for (i in 0 until arrMine.length()) {
+                        arrMine.optString(i).takeIf { it.isNotBlank() }?.let(::add)
+                    }
+                }
+            }
             DesktopChatMessage(
                 id = item.getString("id"),
                 sender = item.optString("sender", ""),
@@ -63,9 +86,45 @@ internal fun parseMessages(json: String): List<DesktopChatMessage> =
                 mimeType = item.optString("mime_type", ""),
                 fileId = item.optString("file_id", ""),
                 fileSize = item.optLong("file_size", 0L),
+                replyToId = if (item.isNull("reply_to_id")) null else item.optString("reply_to_id", "").ifBlank { null },
+                replyToText = if (item.isNull("reply_to_text")) null else item.optString("reply_to_text", "").ifBlank { null },
+                reactions = reactionsMap,
+                myReactions = myReactionsSet,
+                isEdited = item.optBoolean("is_edited", false),
             )
         }
     }.getOrDefault(emptyList())
+
+internal fun parseGroupInfo(
+    json: String,
+    aliases: Map<String, String> = emptyMap(),
+): DesktopGroupInfo? = runCatching {
+    val obj = JSONObject(json)
+    val id = obj.optString("id", "").trim()
+    if (id.isEmpty()) return@runCatching null
+    val membersArr = obj.optJSONArray("members") ?: JSONArray()
+    val members = (0 until membersArr.length()).mapNotNull { i ->
+        val m = membersArr.optJSONObject(i) ?: return@mapNotNull null
+        val peerId = m.optString("peer_id", "").trim()
+        if (peerId.isEmpty()) return@mapNotNull null
+        val fallbackName = m.optString("display_name", "").ifBlank { peerId.take(10) + "…" }
+        DesktopGroupMember(
+            peerId = peerId,
+            displayName = aliases[peerId]?.takeIf { it.isNotBlank() } ?: fallbackName,
+            role = m.optString("role", "Member"),
+        )
+    }
+    DesktopGroupInfo(
+        id = id,
+        name = obj.optString("name", "Группа"),
+        description = obj.optString("description", ""),
+        memberCount = obj.optInt("member_count", members.size),
+        topic = obj.optString("topic", ""),
+        createdAt = obj.optLong("created_at", 0L),
+        createdBy = obj.optString("created_by", ""),
+        members = members,
+    )
+}.getOrNull()
 
 internal fun parseCallHistory(
     json: String,
@@ -146,6 +205,7 @@ internal fun parseActiveCalls(
                 groupId = groupId,
                 callSessionId = item.optString("call_session_id", "").ifBlank { null },
                 participants = parseParticipants(item.optJSONArray("participants")),
+                mediaRoute = item.optString("media_route", "relay").ifBlank { "relay" },
             )
         }
     }.getOrDefault(emptyList())
@@ -254,4 +314,76 @@ internal fun normalizeConnectionProfile(value: String?): String = when (value?.t
     "allowlist_only", "allowlist", "whitelist", "whitelist_only", "https_only" -> "allowlist_only"
     "incident_safe", "incident" -> "incident_safe"
     else -> DEFAULT_DESKTOP_CONNECTION_PROFILE
+}
+
+internal fun parseContactSecurity(json: String): DesktopContactSecurityInfo? = runCatching {
+    val obj = JSONObject(json)
+    val peerId = obj.optString("peer_id", "")
+    if (peerId.isBlank()) return@runCatching null
+    val groupsArr = obj.optJSONArray("safety_number_groups")
+    val groups = buildList {
+        if (groupsArr != null) {
+            for (i in 0 until groupsArr.length()) {
+                val g = groupsArr.optString(i, "")
+                if (g.isNotBlank()) add(g)
+            }
+        }
+    }
+    val pendingObj = obj.optJSONObject("pending")
+    val pending = pendingObj?.let { p ->
+        DesktopPendingKeyChange(
+            identityKeyHex = p.optString("identity_key", ""),
+            ikAuthenticated = p.optBoolean("ik_authenticated", false),
+            displayName = p.optString("display_name", ""),
+            safetyNumber = p.optString("safety_number", ""),
+            safetyNumberFormatted = p.optString("safety_number_formatted", ""),
+        )
+    }
+    DesktopContactSecurityInfo(
+        peerId = peerId,
+        displayName = obj.optString("display_name", ""),
+        safetyNumber = obj.optString("safety_number", ""),
+        safetyNumberGroups = groups,
+        safetyNumberFormatted = obj.optString("safety_number_formatted", ""),
+        identityKeyHex = obj.optString("identity_key", ""),
+        ikAuthenticated = obj.optBoolean("ik_authenticated", false),
+        isPostQuantum = obj.optBoolean("is_post_quantum", false),
+        pinned = obj.optBoolean("pinned", false),
+        verified = obj.optBoolean("verified", false),
+        verifiedAtMs = if (obj.isNull("verified_at_ms")) null else obj.optLong("verified_at_ms"),
+        verifiedSafetyNumber = if (obj.isNull("verified_safety_number")) null else obj.optString("verified_safety_number", "").ifBlank { null },
+        keyChanged = obj.optBoolean("key_changed", false),
+        pending = pending,
+        directP2pPolicy = obj.optString("direct_p2p_policy", "never").ifBlank { "never" },
+    )
+}.getOrNull()
+
+internal fun parseContactSecuritySummary(json: String): Pair<Set<String>, Set<String>> = runCatching {
+    val arr = JSONArray(json)
+    val verified = mutableSetOf<String>()
+    val keyChanged = mutableSetOf<String>()
+    for (i in 0 until arr.length()) {
+        val obj = arr.optJSONObject(i) ?: continue
+        val peerId = obj.optString("peer_id", "")
+        if (peerId.isBlank()) continue
+        if (obj.optBoolean("verified", false)) {
+            verified.add(peerId)
+        }
+        if (obj.optBoolean("key_changed", false)) {
+            keyChanged.add(peerId)
+        }
+    }
+    verified.toSet() to keyChanged.toSet()
+}.getOrDefault(emptySet<String>() to emptySet())
+
+internal fun extractSafetyNumberDigits(raw: String): String {
+    val trimmed = raw.trim()
+    val payload = when {
+        trimmed.startsWith("ada://safety/v2/", ignoreCase = true) ->
+            trimmed.substring("ada://safety/v2/".length)
+        trimmed.startsWith("ada://safety/", ignoreCase = true) ->
+            trimmed.substring("ada://safety/".length)
+        else -> trimmed
+    }
+    return payload.filter { it.isDigit() }
 }

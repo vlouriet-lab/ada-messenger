@@ -19,6 +19,12 @@ pub fn generate_key() -> [u8; 32] {
 }
 
 pub fn encrypt(key_bytes: &[u8], plaintext: &[u8], aad: Option<&[u8]>) -> Result<EncryptedData> {
+    if key_bytes.len() != 32 {
+        return Err(ADAError::Crypto(format!(
+            "AES-256-GCM key must be 32 bytes, got {}",
+            key_bytes.len()
+        )));
+    }
     let key = Key::<Aes256Gcm>::from_slice(key_bytes);
     let cipher = Aes256Gcm::new(key);
     let nonce_bytes: [u8; 12] = rand::rngs::OsRng.gen();
@@ -47,6 +53,12 @@ pub fn encrypt(key_bytes: &[u8], plaintext: &[u8], aad: Option<&[u8]>) -> Result
 }
 
 pub fn decrypt(key_bytes: &[u8], data: &EncryptedData, aad: Option<&[u8]>) -> Result<Vec<u8>> {
+    if key_bytes.len() != 32 {
+        return Err(ADAError::Crypto(format!(
+            "AES-256-GCM key must be 32 bytes, got {}",
+            key_bytes.len()
+        )));
+    }
     let key = Key::<Aes256Gcm>::from_slice(key_bytes);
     let cipher = Aes256Gcm::new(key);
     let nonce = Nonce::from_slice(&data.nonce);
@@ -81,7 +93,7 @@ pub fn hkdf_derive(salt: &[u8], ikm: Option<&[u8]>, info: &[u8], output: &mut [u
 }
 
 pub fn hkdf_derive_32(salt: &[u8], ikm: Option<&[u8]>, info: &[u8]) -> [u8; 32] {
-    let mut output: [u8; 32] = rand::rngs::OsRng.gen();
+    let mut output = [0u8; 32];
     hkdf_derive(salt, ikm, info, &mut output);
     output
 }

@@ -1,7 +1,10 @@
 package com.ada.messenger.ui.screens
 
+import android.app.Activity
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -12,8 +15,6 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -24,7 +25,7 @@ import androidx.compose.ui.res.stringResource
 import com.ada.messenger.ui.components.PATTERN_CUBES
 import com.ada.messenger.ui.components.PatternBoardView
 import com.ada.messenger.ui.components.applyCellAction
-import com.ada.messenger.ui.components.cycleCell
+import com.ada.messenger.ui.theme.adaColors
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -52,6 +53,11 @@ fun PatternLoginScreen(
     onForgot: (() -> Unit)? = null,
     reauthMode: Boolean = false,
 ) {
+    // Stage 2.1: Prevent Back button from bypassing re-authentication!
+    BackHandler(enabled = reauthMode) {
+        // Intentionally consume Back while locked in reauthMode
+    }
+
     val scope = rememberCoroutineScope()
     val context = androidx.compose.ui.platform.LocalContext.current
     val patternLoading by viewModel.patternLoading.collectAsState()
@@ -67,20 +73,18 @@ fun PatternLoginScreen(
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var loginRequested by remember { mutableStateOf(false) }
 
-    // Read initial lockout state from persisted store
+    // Read initial monotonic lockout state from persisted store
     var lockCountdown by remember {
-        mutableStateOf(
-            ((appLock.patternLockedUntilMs - System.currentTimeMillis()) / 1000L).coerceAtLeast(0L)
-        )
+        mutableStateOf(appLock.getPatternLockoutRemainingSeconds())
     }
+    val pinShredNotice = remember { appLock.pinWasCryptoShredded }
+    val recheckNotice = remember { !pinShredNotice && appLock.isPinEnabled && appLock.isPatternRecheckDue() }
 
-    // Countdown ticker — updates every second while locked
-    LaunchedEffect(Unit) {
-        while (true) {
-            val remaining = (appLock.patternLockedUntilMs - System.currentTimeMillis()) / 1000L
-            lockCountdown = remaining.coerceAtLeast(0L)
-            if (lockCountdown <= 0L) break
+    // Fixed countdown ticker: restarts whenever lockCountdown transitions from 0 -> >0!
+    LaunchedEffect(lockCountdown > 0L) {
+        while (lockCountdown > 0L) {
             kotlinx.coroutines.delay(500L)
+            lockCountdown = appLock.getPatternLockoutRemainingSeconds()
         }
     }
 
@@ -111,7 +115,7 @@ fun PatternLoginScreen(
             }
             val attempts = appLock.failedPatternAttempts
             if (attempts >= 10) {
-                viewModel.executeKillCode()
+                viewModel.executeKillCode(context as? Activity)
                 return@LaunchedEffect
             }
             errorMsg = if (delaySec > 0) {
@@ -132,52 +136,56 @@ fun PatternLoginScreen(
         }
     }
 
-    // V-32: static gradient background
-    val shimmerBrush = Brush.linearGradient(
-        colors = listOf(
-            MaterialTheme.colorScheme.surface,
-            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-            MaterialTheme.colorScheme.background,
-        ),
-        start = Offset(0f, 0f),
-        end = Offset(500f, 500f),
-    )
+    val ada = MaterialTheme.adaColors
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(shimmerBrush)
+            .statusBarsPadding()
+            .navigationBarsPadding(),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 24.dp, vertical = 36.dp),
+                .padding(horizontal = 24.dp, vertical = 24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Spacer(Modifier.height(8.dp))
 
-            // Lock icon
-            Icon(
-                imageVector = Icons.Outlined.Lock,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(40.dp),
-            )
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = ada.cardSurface,
+                border = BorderStroke(1.dp, ada.hairline),
+                modifier = Modifier.size(52.dp),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Outlined.Lock,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(24.dp),
+                    )
+                }
+            }
 
             Text(
                 text = stringResource(R.string.pattern_login_title),
-                style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
+                style = MaterialTheme.typography.headlineSmall,
                 color = MaterialTheme.colorScheme.onBackground,
             )
             Text(
-                text = stringResource(R.string.pattern_login_subtitle),
+                text = when {
+                    pinShredNotice -> "PIN-хранилище удалено после серии ошибок. Данные целы — введите графический узор."
+                    recheckNotice -> "Плановая проверка графического узора (раз в ${appLock.patternRecheckIntervalDays} дн.)."
+                    else -> stringResource(R.string.pattern_login_subtitle)
+                },
                 style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = if (pinShredNotice) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,
             )
 
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(6.dp))
 
             PatternBoardView(
                 selectedCells = cells,
@@ -198,25 +206,26 @@ fun PatternLoginScreen(
                 exit = fadeOut() + shrinkVertically(),
             ) {
                 Surface(
-                    shape = RoundedCornerShape(8.dp),
-                    color = MaterialTheme.colorScheme.errorContainer,
+                    shape = RoundedCornerShape(12.dp),
+                    color = ada.statusErrorBg,
+                    border = BorderStroke(1.dp, ada.statusErrorDot.copy(alpha = 0.35f)),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Icon(
                             imageVector = Icons.Outlined.Info,
                             contentDescription = null,
-                            tint = MaterialTheme.colorScheme.error,
+                            tint = ada.statusErrorDot,
                             modifier = Modifier.size(16.dp),
                         )
                         Text(
                             text = errorMsg ?: "",
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            color = ada.statusErrorFg,
                         )
                     }
                 }
@@ -242,7 +251,11 @@ fun PatternLoginScreen(
             ) {
                 OutlinedButton(
                     onClick = { cells = emptyMap(); errorMsg = null },
-                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, ada.hairline),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp),
                 ) {
                     Text(stringResource(R.string.button_clear))
                 }
@@ -281,7 +294,7 @@ fun PatternLoginScreen(
                                     }
                                     val attempts = appLock.failedPatternAttempts
                                     if (attempts >= 10) {
-                                        viewModel.executeKillCode()
+                                        viewModel.executeKillCode(context as? Activity)
                                         return@launch
                                     }
                                     errorMsg = if (delaySec > 0) {
@@ -299,7 +312,9 @@ fun PatternLoginScreen(
                         }
                     },
                     enabled = cells.size == PATTERN_CUBES && !patternLoading && lockCountdown <= 0L,
-                    modifier = Modifier.weight(2f),
+                    modifier = Modifier
+                        .weight(2f)
+                        .height(48.dp),
                     shape = RoundedCornerShape(12.dp),
                 ) {
                     if (patternLoading) {

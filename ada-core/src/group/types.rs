@@ -49,14 +49,14 @@ impl Group {
                 role: GroupRole::Owner,
                 joined_at: std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
+                    .unwrap_or_default()
                     .as_secs(),
                 display_name: String::new(),
                 has_sender_key: true,
             }],
             created_at: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
+                .unwrap_or_default()
                 .as_secs(),
             created_by: creator,
             topic,
@@ -68,6 +68,10 @@ impl Group {
 
     pub fn member_count(&self) -> usize {
         self.members.len()
+    }
+
+    pub fn is_member(&self, peer: &PeerId) -> bool {
+        self.members.iter().any(|m| m.peer_id == *peer)
     }
 
     pub fn is_admin(&self, peer: &PeerId) -> bool {
@@ -83,7 +87,7 @@ impl Group {
                 role: GroupRole::Member,
                 joined_at: std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
+                    .unwrap_or_default()
                     .as_secs(),
                 display_name,
                 has_sender_key: false,

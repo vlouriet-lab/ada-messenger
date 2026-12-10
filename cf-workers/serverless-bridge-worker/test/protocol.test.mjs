@@ -13,12 +13,15 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  BRIDGE_IDENTITY_PROOF_CONTEXT,
   DEFAULT_MAILBOX_TTL_MS,
   HTTP_ACK_CONTEXT,
   HTTP_PULL_CONTEXT,
   HTTP_PUSH_CONTEXT,
   REGISTER_CONTEXT,
   bridgeFingerprintFromHex,
+  bridgeIdentityProofChallenge,
+  constantTimeEqual,
   encodeFrame,
   envelopeExpiryMs,
   fromHex,
@@ -27,6 +30,7 @@ import {
   httpPushChallenge,
   parseFrame,
   registerChallenge,
+  shardNameForPeerHex,
   toHex,
   validateEnvelope,
 } from "../protocol.js";
@@ -168,18 +172,24 @@ test("hex helpers round-trip", () => {
   assert.throws(() => fromHex("zz"), /non-hex/);
 });
 
-test("envelope expiry prefers expires_at seconds and falls back to created_at", () => {
+test("envelope expiry clamps far-future expires_at to now + TTL", () => {
   const now = 1_700_000_000_000;
 
-  // Rust sets expires_at in epoch seconds.
+  // Rust sets expires_at in epoch seconds inside TTL window -> preserved.
   assert.equal(
     envelopeExpiryMs({ expires_at: 1_700_000_500, created_at_ms: now }, now),
     1_700_000_500_000,
   );
 
-  // Unspecified expiry -> created_at + default TTL.
+  // Far-future expires_at (permanent mailbox lock DoS) -> clamped to now + defaultTtlMs.
   assert.equal(
-    envelopeExpiryMs({ expires_at: 0, created_at_ms: now }, now),
+    envelopeExpiryMs({ expires_at: 9_999_999_999, created_at_ms: now }, now),
+    now + DEFAULT_MAILBOX_TTL_MS,
+  );
+
+  // Unspecified expiry -> now + default TTL (ignores client-spoofed created_at_ms).
+  assert.equal(
+    envelopeExpiryMs({ expires_at: 0, created_at_ms: now + 999_999_999 }, now),
     now + DEFAULT_MAILBOX_TTL_MS,
   );
 
@@ -205,14 +215,30 @@ test("validateEnvelope accepts a well-formed envelope and rejects malformed ones
   assert.throws(() => validateEnvelope({ ...ENVELOPE, lane: "Nope" }), /lane/);
 });
 
-test("bridge fingerprint parsing is zero-safe and strict on demand", () => {
-  assert.deepEqual(bridgeFingerprintFromHex(""), new Array(32).fill(0));
-  assert.deepEqual(bridgeFingerprintFromHex("  "), new Array(32).fill(0));
+test("bridge fingerprint parsing is fail-closed by default and rejects all-zero", () => {
+  assert.throws(() => bridgeFingerprintFromHex(""), /64 hex/);
+  assert.throws(() => bridgeFingerprintFromHex("  "), /64 hex/);
+  assert.throws(() => bridgeFingerprintFromHex("00".repeat(32)), /all-zero/);
+  assert.throws(() => bridgeFingerprintFromHex("abcd"), /64 hex/);
 
   const hex = "ab".repeat(32);
   const parsed = bridgeFingerprintFromHex(hex);
   assert.equal(parsed.length, 32);
   assert.equal(parsed[0], 0xab);
+});
 
-  assert.throws(() => bridgeFingerprintFromHex("abcd", { strict: true }), /64 hex/);
+test("bridge identity proof challenge matches Rust layout", () => {
+  const expected = concat(BRIDGE_IDENTITY_PROOF_CONTEXT, fill(32, 9), fill(16, 7), le64(11));
+  assert.equal(toHex(bridgeIdentityProofChallenge(Array(32).fill(9), AUTH)), toHex(expected));
+});
+
+test("constantTimeEqual and shardNameForPeerHex behave deterministically", () => {
+  assert.equal(constantTimeEqual("secret-token-123", "secret-token-123"), true);
+  assert.equal(constantTimeEqual("secret-token-123", "secret-token-124"), false);
+  assert.equal(constantTimeEqual("short", "longer"), false);
+  assert.equal(constantTimeEqual("", ""), true);
+
+  assert.equal(shardNameForPeerHex("00" + "aa".repeat(31), 16), "ada-bridge-shard-00");
+  assert.equal(shardNameForPeerHex("15" + "aa".repeat(31), 16), "ada-bridge-shard-05");
+  assert.equal(shardNameForPeerHex("invalid", 16), "ada-bridge-shard-00");
 });

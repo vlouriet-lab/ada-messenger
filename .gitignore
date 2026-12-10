@@ -4,6 +4,7 @@ ada-core/target-android/
 android-app/app/build/
 android-app/build/
 android-app/.gradle/
+node_modules/
 
 # IDE
 .idea/
@@ -52,6 +53,14 @@ signing.properties
 *.ps1
 !build-installer-windows.ps1
 !scripts/*.ps1
+!operator-kit/scripts/*.ps1
+
+# Operator Kit generated runtime secrets & configs (never commit!)
+operator-kit/docker/.env
+operator-kit/docker/Caddyfile
+operator-kit/docker/turnserver.conf
+quorum-keys/
+*.seed.hex
 *.txt
 *.b64
 *.jar

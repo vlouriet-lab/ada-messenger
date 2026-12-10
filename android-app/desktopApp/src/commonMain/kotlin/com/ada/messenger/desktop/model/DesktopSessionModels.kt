@@ -35,6 +35,61 @@ data class DesktopChatMessage(
     val mimeType: String = "",
     val fileId: String = "",
     val fileSize: Long = 0L,
+    val replyToId: String? = null,
+    val replyToText: String? = null,
+    val reactions: Map<String, Int> = emptyMap(),
+    val myReactions: Set<String> = emptySet(),
+    val isEdited: Boolean = false,
+)
+
+data class DesktopGroupMember(
+    val peerId: String,
+    val displayName: String,
+    val role: String,
+)
+
+data class DesktopGroupInfo(
+    val id: String,
+    val name: String,
+    val description: String,
+    val memberCount: Int,
+    val topic: String,
+    val createdAt: Long,
+    val createdBy: String,
+    val members: List<DesktopGroupMember>,
+)
+
+data class DesktopTurnBundleConfig(
+    val url: String,
+    val username: String = "",
+    val credential: String = "",
+)
+
+data class DesktopNodeRelayBundle(
+    val version: Int = 1,
+    val label: String = "",
+    val bridges: List<String> = emptyList(),
+    val derpRelays: List<String> = emptyList(),
+    val useDefaultN0: Boolean? = null,
+    val turn: DesktopTurnBundleConfig? = null,
+    val manifestUrl: String? = null,
+    val manifestKeyHex: String? = null,
+) {
+    val totalItems: Int
+        get() = bridges.size +
+            derpRelays.size +
+            (if (turn != null) 1 else 0) +
+            (if (!manifestUrl.isNullOrBlank()) 1 else 0) +
+            (if (!manifestKeyHex.isNullOrBlank()) 1 else 0)
+
+    fun isEmpty(): Boolean = totalItems == 0
+}
+
+data class DesktopNodeProbeResult(
+    val ok: Boolean,
+    val rttMs: Long,
+    val stage: String,
+    val diagnostic: String,
 )
 
 data class DesktopCallLogEntry(
@@ -67,6 +122,7 @@ data class DesktopActiveCall(
     val groupId: String? = null,
     val callSessionId: String? = null,
     val participants: List<String> = emptyList(),
+    val mediaRoute: String = "relay",
 )
 
 data class DesktopIncomingCall(
@@ -78,6 +134,7 @@ data class DesktopIncomingCall(
     val groupId: String? = null,
     val callSessionId: String? = null,
     val participants: List<String> = emptyList(),
+    val mediaRoute: String = "relay",
 )
 
 data class DesktopBridgeNode(
@@ -149,7 +206,96 @@ data class DesktopSessionUiState(
     val wifiLinkUrl: String? = null,
     /** True while the Wi-Fi link server is running and waiting for a connection. */
     val wifiLinkActive: Boolean = false,
-    // ── Off-Grid P2P Radio Mesh (LAN Multicast) ──────────────────────────
+    // ── Off-Grid P2P Radio Mesh (LAN Multicast, opt-in & disabled on relayOnly) ──
+    val p2pRadioEnabled: Boolean = false,
     val p2pRadioActive: Boolean = false,
     val p2pRadioPeersCount: Int = 0,
+    // ── Anti-Deanon IP Shield v2 & Custom DERP/TURN ──────────────────────
+    val customRelays: List<String> = emptyList(),
+    val useDefaultN0Relays: Boolean = true,
+    val allowPublicTurnFallback: Boolean = false,
+    val customTurnUrl: String = "",
+    val customTurnUsername: String = "",
+    val customTurnCredential: String = "",
+    val activePeerDirectP2pPolicy: String = "never",
+    val activePeerVerified: Boolean = false,
+    // ── Stage 3: Contact Security, Safety Numbers & Honest PQ Status ─────
+    val activePeerSecurity: DesktopContactSecurityInfo? = null,
+    val activePeerIsPostQuantum: Boolean = false,
+    val verifiedContacts: Set<String> = emptySet(),
+    val keyChangedPeers: Set<String> = emptySet(),
+    // ── Multi-Publisher Manifest Trust (Step 1.2) ────────────────────────
+    val trustedManifestPublishers: List<DesktopTrustedManifestPublisher> = emptyList(),
+    val pendingManifestConfirmation: DesktopPendingManifestConfirmation? = null,
+    // ── Stage 2: PIN v2, Plausible Deniability, Windows OS Hardening & Sync ──
+    val isCleanMode: Boolean = false,
+    val pinAlphanumeric: Boolean = false,
+    val pinSessionOnly: Boolean = false,
+    val cleanPinEnabled: Boolean = false,
+    val killPinEnabled: Boolean = false,
+    val pinAnchorBackend: String = "none",
+    val pinLockoutRemainingSec: Long = 0L,
+    val pinWasCryptoShredded: Boolean = false,
+    val allowScreenshots: Boolean = false,
+    val lockOnMinimize: Boolean = true,
+    val syncServerPort: Int = 47821,
+    val patternRecheckIntervalDays: Int = 7,
+    val wipeOnMaxPinFailures: Boolean = false,
+    // ── Stage 5: Desktop UX Parity, Tray, Notifications & Self-Hosted Nodes Wizard ──
+    val minimizeToTrayOnClose: Boolean = true,
+    val hideNotificationPreview: Boolean = true,
+    val activeGroupInfo: DesktopGroupInfo? = null,
+    val searchResults: List<DesktopConversationItem>? = null,
+    val replyToMessage: DesktopChatMessage? = null,
+    val editingMessage: DesktopChatMessage? = null,
+    val activePeerTyping: Boolean = false,
+    val pendingNodeBundle: DesktopNodeRelayBundle? = null,
+    val lastNodeProbeResult: DesktopNodeProbeResult? = null,
+    val nodeProbeInProgress: Boolean = false,
+    val exportedNodeBundleUri: String? = null,
+)
+
+data class DesktopTrustedManifestPublisher(
+    val keyHex: String,
+    val fingerprint: String,
+    val source: String,
+    val canRevoke: Boolean = true,
+)
+
+data class DesktopPendingManifestConfirmation(
+    val sourceLabel: String,
+    val manifestUrl: String? = null,
+    val manifestJson: String? = null,
+    val trustedPublicKeyHex: String? = null,
+    val keyFingerprint: String? = null,
+    val isNewPublisherKey: Boolean = false,
+    val previewBridges: List<String> = emptyList(),
+    val previewSummary: String? = null,
+    val persistBootstrap: Boolean = false,
+)
+
+data class DesktopPendingKeyChange(
+    val identityKeyHex: String,
+    val ikAuthenticated: Boolean,
+    val displayName: String,
+    val safetyNumber: String = "",
+    val safetyNumberFormatted: String = "",
+)
+
+data class DesktopContactSecurityInfo(
+    val peerId: String,
+    val displayName: String,
+    val safetyNumber: String,
+    val safetyNumberGroups: List<String>,
+    val safetyNumberFormatted: String,
+    val identityKeyHex: String,
+    val ikAuthenticated: Boolean,
+    val isPostQuantum: Boolean,
+    val pinned: Boolean,
+    val verified: Boolean,
+    val verifiedAtMs: Long?,
+    val verifiedSafetyNumber: String?,
+    val keyChanged: Boolean,
+    val pending: DesktopPendingKeyChange?,
+    val directP2pPolicy: String = "never",
 )

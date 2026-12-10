@@ -257,6 +257,8 @@ data class PendingKeyChange(
     val identityKeyHex: String,
     val ikAuthenticated: Boolean,
     val displayName: String,
+    val safetyNumber: String = "",
+    val safetyNumberFormatted: String = "",
 )
 
 data class ContactSecurityInfo(
@@ -275,7 +277,34 @@ data class ContactSecurityInfo(
     val keyChanged: Boolean,
     val pending: PendingKeyChange?,
     val directP2PAllowed: Boolean = false,
+    val directP2pPolicy: String = "never",
 )
+
+data class DirectP2pStatus(
+    val peerIdB64: String,
+    val policy: String = "never",
+    val verified: Boolean = false,
+    val blockedReason: String? = null,
+    val localConsented: Boolean = false,
+    val remoteRequested: Boolean = false,
+    val active: Boolean = false,
+    val route: String = "relay",
+)
+
+data class RelayNodesConfig(
+    val customRelays: List<String> = emptyList(),
+    val useDefaultN0: Boolean = true,
+)
+
+data class WebRtcTurnSettings(
+    val allowPublicTurnFallback: Boolean = false,
+    val customTurnUrl: String = "",
+    val customTurnUsername: String = "",
+    val customTurnCredential: String = "",
+) {
+    val hasCustomTurn: Boolean get() = customTurnUrl.trim().isNotBlank()
+    val usesThirdPartyTurn: Boolean get() = allowPublicTurnFallback || hasCustomTurn
+}
 
 data class ContactKeyChangeEvent(
     val peerIdB64: String,
@@ -297,6 +326,8 @@ fun parseContactSecurity(json: String): ContactSecurityInfo? {
                 identityKeyHex = pendingObj.optString("identity_key", ""),
                 ikAuthenticated = pendingObj.optBoolean("ik_authenticated", false),
                 displayName = pendingObj.optString("display_name", ""),
+                safetyNumber = pendingObj.optString("safety_number", ""),
+                safetyNumberFormatted = pendingObj.optString("safety_number_formatted", ""),
             )
         } else null
         ContactSecurityInfo(
@@ -315,9 +346,83 @@ fun parseContactSecurity(json: String): ContactSecurityInfo? {
             keyChanged = o.optBoolean("key_changed", false),
             pending = pending,
             directP2PAllowed = o.optBoolean("direct_p2p_allowed", false),
+            directP2pPolicy = o.optString("direct_p2p_policy", "never"),
         )
     } catch (e: Exception) {
         null
+    }
+}
+
+fun parseDirectP2pStatus(json: String): DirectP2pStatus? {
+    return try {
+        val o = JSONObject(json)
+        if (!o.has("peer_id")) return null
+        DirectP2pStatus(
+            peerIdB64 = o.optString("peer_id", ""),
+            policy = o.optString("policy", "never"),
+            verified = o.optBoolean("verified", false),
+            blockedReason = if (o.isNull("blocked_reason")) null else o.optString("blocked_reason").ifBlank { null },
+            localConsented = o.optBoolean("local_consented", false),
+            remoteRequested = o.optBoolean("remote_requested", false),
+            active = o.optBoolean("active", false),
+            route = o.optString("route", "relay"),
+        )
+    } catch (_: Exception) {
+        null
+    }
+}
+
+fun parseRelayNodesConfig(json: String): RelayNodesConfig {
+    return try {
+        val o = JSONObject(json)
+        val arr = o.optJSONArray("custom")
+        val list = if (arr != null) {
+            (0 until arr.length()).mapNotNull { i -> arr.optString(i).takeIf { it.isNotBlank() } }
+        } else emptyList()
+        RelayNodesConfig(
+            customRelays = list,
+            useDefaultN0 = o.optBoolean("use_default_n0", true),
+        )
+    } catch (_: Exception) {
+        RelayNodesConfig()
+    }
+}
+
+data class TrustedManifestPublisher(
+    val publicKeyHex: String,
+    val fingerprint: String,
+    val builtin: Boolean,
+    val bridgeCount: Int,
+)
+
+data class PendingManifestConfirmation(
+    val manifestJson: String? = null,
+    val manifestUrl: String? = null,
+    val trustedPublicKeyHex: String? = null,
+    val source: String,
+    val noticeLabel: String,
+    val previewBridges: List<String> = emptyList(),
+    val threshold: Int = 1,
+    val alreadyTrusted: Boolean = false,
+)
+
+fun parseTrustedManifestPublishers(json: String): List<TrustedManifestPublisher> {
+    return try {
+        val o = JSONObject(json)
+        val arr = o.optJSONArray("publishers") ?: return emptyList()
+        (0 until arr.length()).mapNotNull { i ->
+            val item = arr.optJSONObject(i) ?: return@mapNotNull null
+            val key = item.optString("public_key_hex", "")
+            if (key.isBlank()) return@mapNotNull null
+            TrustedManifestPublisher(
+                publicKeyHex = key,
+                fingerprint = item.optString("fingerprint", key.take(16)),
+                builtin = item.optBoolean("builtin", false),
+                bridgeCount = item.optInt("bridge_count", 0),
+            )
+        }
+    } catch (_: Exception) {
+        emptyList()
     }
 }
 

@@ -109,6 +109,24 @@ pub struct NetworkConfig {
     /// Default: `false` (conservative — safe on all platforms).
     #[serde(default)]
     pub mdns: bool,
+    /// User- or community-operated DERP/iroh relay URLs (`https://...`).
+    /// When non-empty, these relays are added to the local endpoint's `RelayMap`
+    /// (and replace default n0 relays when `use_default_n0_relays == false`).
+    #[serde(default)]
+    pub custom_relay_urls: Vec<String>,
+    /// Whether to include default n0.computer DERP relays alongside `custom_relay_urls`.
+    /// Set to `false` (with at least one custom relay) for full independence from n0 infra.
+    #[serde(default = "default_true")]
+    pub use_default_n0_relays: bool,
+    /// Explicit opt-in for third-party public TURN fallback (`freestun.net`, `openrelay.metered.ca`)
+    /// for low-risk environments / hard NAT. Discloses IP to the third-party TURN operator.
+    /// Default: `false`.
+    #[serde(default)]
+    pub allow_public_turn_fallback: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -235,16 +253,16 @@ impl ADAConfig {
                 data_dir: "ada_data".to_string(),
             },
             network: NetworkConfig {
-                stun_servers: vec![
-                    "stun.l.google.com:19302".to_string(),
-                    "stun.cloudflare.com:3478".to_string(),
-                    "stun.nextcloud.com:443".to_string(),
-                ],
+                // Anti-Deanon IP Shield v2: no unsolicited public STUN servers by default.
+                stun_servers: vec![],
                 turn_servers: vec![],
                 connection_profile: ConnectionProfile::Auto,
                 blob_threshold_bytes: default_blob_threshold(),
                 relay_only: false,
                 mdns: false,
+                custom_relay_urls: vec![],
+                use_default_n0_relays: true,
+                allow_public_turn_fallback: false,
             },
             bridge: BridgeConfig {
                 ..BridgeConfig::default()

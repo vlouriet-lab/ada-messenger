@@ -42,8 +42,11 @@ configuration:
 - **Pattern Authentication Entropy**: The visual pattern password uses 16 cells
   chosen from an 8×8 grid with 5 distinct colors ($C(64, 16) \times 5^{16} \approx 7.45 \times 10^{25} \approx 85.9\text{ bits}$
   of raw entropy), derived via Argon2id (64 MiB, $t=3, p=1$).
-For detailed cryptographic specifications, see
+For the complete formal cryptographic & wire specification (domain separation tags, byte layouts, state machines, and threat boundaries), see
+[`docs/audits/CRYPTO_SPEC.md`](docs/audits/CRYPTO_SPEC.md) and
 [`docs/architecture/POST_QUANTUM_AND_DPI.md`](docs/architecture/POST_QUANTUM_AND_DPI.md).
+For self-hosting your own bridges, relays, Cloudflare Workers, and M-of-N community manifests without relying on the author's infrastructure, see
+[`operator-kit/README.md`](operator-kit/README.md).
 
 ## Group Gossip & Real-Time Call Security
 

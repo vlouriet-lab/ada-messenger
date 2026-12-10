@@ -130,12 +130,12 @@ impl PatternKey {
     /// Canonical 32-byte password fed to Argon2id:
     /// `[idx0, color0, idx1, color1, …]` sorted by `idx`.
     pub fn to_password_bytes(&self) -> [u8; PATTERN_KEY_BYTES] {
-        let mut bytes = Vec::with_capacity(PATTERN_KEY_BYTES);
-        for &(idx, color) in &self.cells {
-            bytes.push(idx);
-            bytes.push(color);
+        let mut arr = [0u8; PATTERN_KEY_BYTES];
+        for (i, &(idx, color)) in self.cells.iter().enumerate() {
+            arr[i * 2] = idx;
+            arr[i * 2 + 1] = color;
         }
-        bytes.try_into().unwrap_or_else(|_| panic!("pattern bytes must be exactly {}", PATTERN_KEY_BYTES))
+        arr
     }
 
     /// The sorted `(cell_idx, color_idx)` pairs — useful for UI replay.
@@ -204,23 +204,24 @@ pub fn derive_all_from_pattern(
     // C3 fix: per-user salt — load from file or generate fresh on first registration.
     let salt = load_or_create_salt(data_dir)?;
 
-    // Single Argon2id stretch — expensive, so done only once.
-    let master_seed = argon2_stretch(&pattern.to_password_bytes(), &salt)?;
+    // Single Argon2id stretch — wrap all intermediate secret buffers in Zeroizing.
+    let password_bytes = zeroize::Zeroizing::new(pattern.to_password_bytes());
+    let master_seed = zeroize::Zeroizing::new(argon2_stretch(&*password_bytes, &salt)?);
 
-    let signing_seed = hkdf_expand_32(&master_seed, b"ada/signing-key/v1");
-    let dh_seed = hkdf_expand_32(&master_seed, b"ada/dh-key/v2");
-    let db_key = hkdf_expand_32(&master_seed, b"ada/db-enc-key/v1");
+    let signing_seed = zeroize::Zeroizing::new(hkdf_expand_32(&*master_seed, b"ada/signing-key/v1"));
+    let dh_seed = zeroize::Zeroizing::new(hkdf_expand_32(&*master_seed, b"ada/dh-key/v2"));
+    let db_key = zeroize::Zeroizing::new(hkdf_expand_32(&*master_seed, b"ada/db-enc-key/v1"));
 
     let identity = Identity::import_secret(IdentityExport {
-        signing_key_bytes: signing_seed,
-        dh_key_bytes: dh_seed,
+        signing_key_bytes: *signing_seed,
+        dh_key_bytes: *dh_seed,
         display_name: display_name.to_string(),
         spk_epoch: 0,
     })?;
 
     Ok(PatternDerivedKeys {
         identity,
-        db_key: zeroize::Zeroizing::new(db_key),
+        db_key,
     })
 }
 
@@ -304,6 +305,10 @@ pub struct PatternContactCard {
     /// Optional base64-encoded Ed25519 signature of pq_spk.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub pq_spk_sig: String,
+    /// v4+: Ed25519 signature over the full canonical contact bundle
+    /// (version, peer_id, active IK, SPK, PQ-SPK, optional OPK + OPK ID).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub bundle_sig: String,
 }
 
 /// Build the QR payload JSON for a given identity.
@@ -321,6 +326,19 @@ pub fn contact_card_json(
         Some((pub_bytes, id)) => (b64.encode(pub_bytes), id.to_string()),
         None => (String::new(), String::new()),
     };
+    let pq_spk_pub = identity.pq_spk_public();
+    let spk_pub = identity.spk_public();
+    let opk_pub_opt = opk_pair.map(|(pub_bytes, _)| pub_bytes);
+    let opk_id_opt = opk_pair.map(|(_, id)| id);
+    let bundle_sig_bytes = crate::crypto::x3dh::sign_contact_bundle(
+        &identity.signing_key,
+        4,
+        ik_pub.as_bytes(),
+        &spk_pub,
+        Some(&pq_spk_pub.0),
+        opk_pub_opt.as_ref(),
+        opk_id_opt,
+    );
     let card = PatternContactCard {
         v: 4,
         id: b64.encode(&identity.peer_id.0),
@@ -336,8 +354,9 @@ pub fn contact_card_json(
             &identity.signing_key,
             ik_pub.as_bytes(),
         )),
-        pq_spk: b64.encode(&identity.pq_spk_public().0),
+        pq_spk: b64.encode(&pq_spk_pub.0),
         pq_spk_sig: b64.encode(identity.pq_spk_signature()),
+        bundle_sig: b64.encode(bundle_sig_bytes),
     };
     serde_json::to_string(&card).map_err(ADAError::Json)
 }
@@ -356,6 +375,17 @@ pub fn ephemeral_contact_card_json(
     use base64::Engine;
     let b64 = base64::engine::general_purpose::STANDARD;
     let ik_pub = x25519_dalek::PublicKey::from(&identity.dh_key);
+    let pq_spk_pub = identity.pq_spk_public();
+    let spk_pub = identity.spk_public();
+    let bundle_sig_bytes = crate::crypto::x3dh::sign_contact_bundle(
+        &identity.signing_key,
+        4,
+        ephemeral_pub,
+        &spk_pub,
+        Some(&pq_spk_pub.0),
+        None,
+        None,
+    );
     let card = PatternContactCard {
         v: 4,
         id: b64.encode(identity.peer_id.0),
@@ -373,8 +403,9 @@ pub fn ephemeral_contact_card_json(
             &identity.signing_key,
             ephemeral_pub,
         )),
-        pq_spk: b64.encode(&identity.pq_spk_public().0),
+        pq_spk: b64.encode(&pq_spk_pub.0),
         pq_spk_sig: b64.encode(identity.pq_spk_signature()),
+        bundle_sig: b64.encode(bundle_sig_bytes),
     };
     serde_json::to_string(&card).map_err(ADAError::Json)
 }
@@ -387,26 +418,65 @@ pub fn parse_contact_card(json: &str) -> Result<PatternContactCard> {
 // ── Internal helpers ──────────────────────────────────────────────────────────
 
 /// Load the per-user Argon2id salt from `{data_dir}/ada_identity.salt`.
-/// Creates and persists a fresh 32-byte random salt on first call.
+/// Creates and persists a fresh 32-byte random salt ONLY when the file does not exist.
+/// Never silently overwrites an existing salt file on read error or corruption (fail-closed).
 fn load_or_create_salt(data_dir: &str) -> Result<[u8; 32]> {
     use rand::Rng;
     if !data_dir.is_empty() {
-        let path = format!("{}/{}", data_dir, IDENTITY_SALT_FILE);
-        if let Ok(bytes) = std::fs::read(&path) {
-            if let Ok(arr) = bytes.as_slice().try_into() {
+        let path_str = format!("{}/{}", data_dir, IDENTITY_SALT_FILE);
+        let path = std::path::Path::new(&path_str);
+        match std::fs::metadata(path) {
+            Ok(_) => {
+                // File exists: MUST read intact 32 bytes; never overwrite on transient I/O error!
+                let bytes = std::fs::read(path).map_err(|e| {
+                    ADAError::Storage(format!(
+                        "failed to read existing identity salt '{}': {} (refusing to overwrite)",
+                        path_str, e
+                    ))
+                })?;
+                let arr: [u8; IDENTITY_SALT_LEN] = bytes.as_slice().try_into().map_err(|_| {
+                    ADAError::Storage(format!(
+                        "existing identity salt '{}' has invalid length {} (expected 32; refusing to overwrite)",
+                        path_str,
+                        bytes.len()
+                    ))
+                })?;
                 return Ok(arr);
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // First-time registration: atomically create new salt with create_new(true).
+                let salt: [u8; IDENTITY_SALT_LEN] = rand::rngs::OsRng.gen();
+                std::fs::create_dir_all(data_dir)
+                    .map_err(|err| ADAError::Storage(format!("mkdir: {}", err)))?;
+                use std::io::Write;
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(path)
+                    .map_err(|err| ADAError::Storage(format!("create salt: {}", err)))?;
+                file.write_all(&salt)
+                    .map_err(|err| ADAError::Storage(format!("write salt: {}", err)))?;
+                return Ok(salt);
+            }
+            Err(e) => {
+                return Err(ADAError::Storage(format!(
+                    "failed to stat identity salt '{}': {} (refusing to overwrite)",
+                    path_str, e
+                )));
+            }
         }
-        // Generate a fresh salt for new registrations.
-        let salt: [u8; IDENTITY_SALT_LEN] = rand::rngs::OsRng.gen();
-        std::fs::create_dir_all(data_dir)
-            .map_err(|e| ADAError::Storage(format!("mkdir: {}", e)))?;
-        std::fs::write(&path, salt).map_err(|e| ADAError::Storage(format!("write salt: {}", e)))?;
-        return Ok(salt);
     }
     // In-memory / test path: generate ephemeral salt (not persisted).
     let salt: [u8; IDENTITY_SALT_LEN] = rand::rngs::OsRng.gen();
     Ok(salt)
+}
+
+/// Returns `true` if `{data_dir}/ada_identity.salt` does not yet exist (new account registration).
+pub fn is_new_registration_dir(data_dir: &str) -> bool {
+    if data_dir.is_empty() {
+        return false;
+    }
+    !std::path::Path::new(&format!("{}/{}", data_dir, IDENTITY_SALT_FILE)).exists()
 }
 
 fn argon2_stretch(password: &[u8], salt: &[u8]) -> Result<[u8; 32]> {

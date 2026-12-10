@@ -2,10 +2,8 @@ package com.ada.messenger.ui.screens
 
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
-import androidx.compose.foundation.background
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -32,7 +30,7 @@ import androidx.compose.ui.res.stringResource
 import com.ada.messenger.ui.components.PATTERN_CUBES
 import com.ada.messenger.ui.components.PatternBoardView
 import com.ada.messenger.ui.components.applyCellAction
-import com.ada.messenger.ui.components.cycleCell
+import com.ada.messenger.ui.theme.adaColors
 
 // ── Registration steps ─────────────────────────────────────────────────────────
 
@@ -113,21 +111,11 @@ fun PatternRegistrationScreen(
         }
     }
 
-    // V-32: static gradient background
-    val shimmerBrush = Brush.linearGradient(
-        colors = listOf(
-            MaterialTheme.colorScheme.background,
-            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-            MaterialTheme.colorScheme.background,
-        ),
-        start = Offset(0f, 0f),
-        end = Offset(500f, 500f),
-    )
-
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(shimmerBrush)
+            .statusBarsPadding()
+            .navigationBarsPadding(),
     ) {
         AnimatedContent(
             targetState = step,
@@ -274,35 +262,33 @@ private fun DrawStep(
     secondaryActionLabel: String? = null,
     onSecondaryAction: (() -> Unit)? = null,
 ) {
+    val ada = MaterialTheme.adaColors
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 24.dp, vertical = 32.dp),
+            .padding(horizontal = 20.dp, vertical = 12.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Spacer(Modifier.height(8.dp))
-
         Text(
             text = title,
-            style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
+            style = MaterialTheme.typography.headlineSmall,
             color = MaterialTheme.colorScheme.onBackground,
         )
         Text(
             text = subtitle,
-            style = MaterialTheme.typography.bodyMedium,
+            style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,
         )
-
-        Spacer(Modifier.height(8.dp))
 
         PatternBoardView(
             selectedCells = cells,
             onCellTap = onCellTap,
             activeColor = activeColor,
             onColorSelect = onColorSelect,
+            cellSize = 33.dp,
             shakeError = shakeError,
             showCounter = true,
         )
@@ -310,11 +296,12 @@ private fun DrawStep(
         // Hint row
         AnimatedVisibility(visible = hintText.isNotEmpty()) {
             Surface(
-                shape = RoundedCornerShape(8.dp),
-                color = if (hintIsError)
-                    MaterialTheme.colorScheme.errorContainer
-                else
-                    MaterialTheme.colorScheme.secondaryContainer,
+                shape = RoundedCornerShape(12.dp),
+                color = if (hintIsError) ada.statusErrorBg else ada.cardSurface,
+                border = BorderStroke(
+                    width = 1.dp,
+                    color = if (hintIsError) ada.statusErrorDot.copy(alpha = 0.35f) else ada.hairline,
+                ),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Row(
@@ -325,30 +312,26 @@ private fun DrawStep(
                     Icon(
                         imageVector = Icons.Outlined.Info,
                         contentDescription = null,
-                        tint = if (hintIsError)
-                            MaterialTheme.colorScheme.error
-                        else
-                            MaterialTheme.colorScheme.secondary,
+                        tint = if (hintIsError) ada.statusErrorDot else MaterialTheme.colorScheme.primary,
                         modifier = Modifier.size(16.dp),
                     )
                     Text(
                         text = hintText,
                         style = MaterialTheme.typography.bodySmall,
-                        color = if (hintIsError)
-                            MaterialTheme.colorScheme.onErrorContainer
-                        else
-                            MaterialTheme.colorScheme.onSecondaryContainer,
+                        color = if (hintIsError) ada.statusErrorFg else MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
         }
 
-        Spacer(Modifier.weight(1f))
-
         if (onGenerateRandom != null) {
             OutlinedButton(
                 onClick = onGenerateRandom,
-                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, ada.hairline),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(44.dp),
             ) {
                 Icon(
                     imageVector = Icons.Outlined.Refresh,
@@ -366,14 +349,21 @@ private fun DrawStep(
         ) {
             OutlinedButton(
                 onClick = onClear,
-                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, ada.hairline),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(44.dp),
             ) {
                 Text(stringResource(R.string.button_clear))
             }
             Button(
                 onClick = onNext,
                 enabled = nextEnabled,
-                modifier = Modifier.weight(2f),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .weight(2f)
+                    .height(44.dp),
             ) {
                 Text(nextLabel)
             }

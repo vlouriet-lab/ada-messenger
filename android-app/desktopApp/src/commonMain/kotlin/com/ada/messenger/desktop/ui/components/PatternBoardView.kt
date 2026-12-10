@@ -2,29 +2,29 @@ package com.ada.messenger.desktop.ui.components
 
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.keyframes
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.offset
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -33,7 +33,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.contentDescription
@@ -42,30 +41,39 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.ada.messenger.desktop.ui.theme.LocalDesktopColors
 
 const val BOARD_SIZE = 8
 const val PATTERN_CUBES = 16
 const val PATTERN_COLORS = 5
 
+private val PatternMineralDark = listOf(
+    Color(0xFF5B9BFF), // 0: Luminous Sapphire
+    Color(0xFF3EB8A4), // 1: Mineral Seafoam
+    Color(0xFFE0A248), // 2: Warm Amber
+    Color(0xFFDF6C6C), // 3: Soft Coral
+    Color(0xFF917EE8), // 4: Muted Iris
+)
+
+private val PatternMineralLight = listOf(
+    Color(0xFF2563EB), // 0: Deep Sapphire
+    Color(0xFF0F8B79), // 1: Deep Seafoam
+    Color(0xFFC9821E), // 2: Burnished Amber
+    Color(0xFFCC4C52), // 3: Refined Coral
+    Color(0xFF6D5BD0), // 4: Deep Iris
+)
+
 /**
- * Returns the theme/accent color for each pattern color index (0 to 4).
- * 0: Primary
- * 1: Secondary
- * 2: Tertiary
- * 3: Ruby Coral (#FF6E6E)
- * 4: Emerald Green (#69F0AE)
+ * Returns a harmonious mineral tone for each pattern color index (0 to 4).
+ * Matches Android's `PatternBoardView` 1:1.
  */
 @Composable
 fun getPatternColor(colorIndex: Int?): Color {
-    val colorScheme = MaterialTheme.colorScheme
-    return when (colorIndex) {
-        0    -> colorScheme.primary
-        1    -> colorScheme.secondary
-        2    -> colorScheme.tertiary
-        3    -> Color(0xFFFF6E6E)
-        4    -> Color(0xFF69F0AE)
-        else -> colorScheme.surfaceVariant
+    val desktopColors = LocalDesktopColors.current
+    if (colorIndex == null || colorIndex !in 0 until PATTERN_COLORS) {
+        return MaterialTheme.colorScheme.surfaceVariant
     }
+    return if (desktopColors.isDark) PatternMineralDark[colorIndex] else PatternMineralLight[colorIndex]
 }
 
 @Composable
@@ -76,23 +84,24 @@ fun PatternBoardView(
     activeColor: Int = 0,
     onColorSelect: ((Int) -> Unit)? = null,
     readOnly: Boolean = false,
-    cellSize: Dp = 36.dp,
+    cellSize: Dp = 35.dp,
     showCounter: Boolean = true,
     showPalette: Boolean = true,
     shakeError: Boolean = false,
 ) {
+    val desktopColors = LocalDesktopColors.current
     val shakeOffset by animateFloatAsState(
         targetValue = if (shakeError) 1f else 0f,
-        animationSpec = if (shakeError) androidx.compose.animation.core.keyframes {
-            durationMillis = 400
+        animationSpec = if (shakeError) keyframes {
+            durationMillis = 360
             0f at 0
-            -12f at 50
-            12f at 100
-            -10f at 150
-            10f at 200
-            -6f at 250
-            6f at 300
-            0f at 400
+            -10f at 45
+            10f at 90
+            -8f at 140
+            8f at 190
+            -4f at 250
+            4f at 300
+            0f at 360
         } else {
             tween(durationMillis = 0)
         },
@@ -103,19 +112,29 @@ fun PatternBoardView(
         modifier = modifier,
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Box(modifier = Modifier.offset(x = shakeOffset.dp)) {
-            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                for (row in 0 until BOARD_SIZE) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                        for (col in 0 until BOARD_SIZE) {
-                            val index = row * BOARD_SIZE + col
-                            PatternCell(
-                                index = index,
-                                colorIndex = selectedCells[index],
-                                readOnly = readOnly,
-                                size = cellSize,
-                                onClick = { if (!readOnly) onCellTap(index) },
-                            )
+        Surface(
+            modifier = Modifier.offset(x = shakeOffset.dp),
+            shape = RoundedCornerShape(16.dp),
+            color = desktopColors.chatAreaBg,
+            border = BorderStroke(
+                width = 1.dp,
+                color = if (shakeError) MaterialTheme.colorScheme.error.copy(alpha = 0.7f) else desktopColors.hairline,
+            ),
+        ) {
+            Box(modifier = Modifier.padding(10.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    for (row in 0 until BOARD_SIZE) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            for (col in 0 until BOARD_SIZE) {
+                                val index = row * BOARD_SIZE + col
+                                PatternCell(
+                                    index = index,
+                                    colorIndex = selectedCells[index],
+                                    readOnly = readOnly,
+                                    size = cellSize,
+                                    onClick = { if (!readOnly) onCellTap(index) },
+                                )
+                            }
                         }
                     }
                 }
@@ -123,7 +142,7 @@ fun PatternBoardView(
         }
 
         if (showPalette && !readOnly && onColorSelect != null) {
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(12.dp))
             PatternColorPalette(
                 selectedColor = activeColor,
                 onColorSelect = onColorSelect,
@@ -131,14 +150,14 @@ fun PatternBoardView(
         }
 
         if (showCounter) {
-            Spacer(Modifier.height(if (showPalette && onColorSelect != null) 6.dp else 12.dp))
+            Spacer(Modifier.height(if (showPalette && onColorSelect != null) 8.dp else 12.dp))
             PatternCounter(count = selectedCells.size, target = PATTERN_CUBES)
         }
     }
 }
 
 /**
- * 5-color palette selector for desktop UI.
+ * 5-color mineral palette selector inside a refined capsule dock.
  */
 @Composable
 fun PatternColorPalette(
@@ -147,66 +166,65 @@ fun PatternColorPalette(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
 ) {
-    Row(
-        modifier = modifier.padding(vertical = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-        verticalAlignment = Alignment.CenterVertically,
+    val desktopColors = LocalDesktopColors.current
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(99.dp),
+        color = desktopColors.chatAreaBg,
+        border = BorderStroke(1.dp, desktopColors.hairline),
     ) {
-        for (i in 0 until PATTERN_COLORS) {
-            val color = getPatternColor(i)
-            val isSelected = selectedColor == i
-            val scale by animateFloatAsState(
-                targetValue = if (isSelected) 1.25f else 1.0f,
-                animationSpec = spring(dampingRatio = androidx.compose.animation.core.Spring.DampingRatioMediumBouncy),
-                label = "paletteScale-$i"
-            )
-            val borderAlpha by animateFloatAsState(
-                targetValue = if (isSelected) 1f else 0.35f,
-                animationSpec = tween(150),
-                label = "paletteBorder-$i"
-            )
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            for (i in 0 until PATTERN_COLORS) {
+                val color = getPatternColor(i)
+                val isSelected = selectedColor == i
+                val scale by animateFloatAsState(
+                    targetValue = if (isSelected) 1.16f else 1.0f,
+                    animationSpec = spring(
+                        dampingRatio = Spring.DampingRatioNoBouncy,
+                        stiffness = Spring.StiffnessMedium,
+                    ),
+                    label = "paletteScale-$i",
+                )
 
-            Box(
-                modifier = Modifier
-                    .size(28.dp)
-                    .scale(scale)
-                    .shadow(if (isSelected) 4.dp else 1.dp, RoundedCornerShape(14.dp))
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(color)
-                    .border(
-                        width = if (isSelected) 2.dp else 1.dp,
-                        color = Color.White.copy(alpha = borderAlpha),
-                        shape = RoundedCornerShape(14.dp),
-                    )
-                    .clickable(enabled = enabled) { onColorSelect(i) },
-                contentAlignment = Alignment.Center
-            ) {
-                if (isSelected) {
-                    Box(
-                        modifier = Modifier
-                            .size(7.dp)
-                            .clip(RoundedCornerShape(3.5.dp))
-                            .background(Color.White)
-                    )
+                Box(
+                    modifier = Modifier
+                        .size(26.dp)
+                        .scale(scale)
+                        .clip(CircleShape)
+                        .background(color)
+                        .border(
+                            width = if (isSelected) 2.5.dp else 1.dp,
+                            color = if (isSelected) MaterialTheme.colorScheme.onSurface else Color.White.copy(alpha = 0.25f),
+                            shape = CircleShape,
+                        )
+                        .clickable(enabled = enabled) { onColorSelect(i) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (isSelected) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(Color.White),
+                        )
+                    }
                 }
             }
         }
     }
 }
 
-/**
- * Palette-based action:
- * - If cell is empty and count < 16: places activeColor.
- * - If cell already has activeColor: removes it (toggle off in 1 tap).
- * - If cell has another color: recolors to activeColor in 1 tap.
- */
 fun applyCellAction(current: Map<Int, Int>, index: Int, activeColor: Int): Map<Int, Int> {
     val existing = current[index]
     return when {
         existing == null && current.size < PATTERN_CUBES -> current + (index to activeColor)
-        existing == null -> current // limit reached
-        existing == activeColor -> current - index // erase on second tap
-        else -> current + (index to activeColor) // recolor
+        existing == null -> current
+        existing == activeColor -> current - index
+        else -> current + (index to activeColor)
     }
 }
 
@@ -228,52 +246,54 @@ private fun PatternCell(
     size: Dp,
     onClick: () -> Unit,
 ) {
-    val colorScheme = MaterialTheme.colorScheme
+    val desktopColors = LocalDesktopColors.current
+    val isFilled = colorIndex != null
     val targetBgColor = getPatternColor(colorIndex)
-    val targetBorderColor = if (colorIndex != null) {
-        targetBgColor.copy(alpha = 0.7f)
+    val emptyFill = if (desktopColors.isDark) Color(0xFF1A222E) else Color(0xFFEDF1F7)
+    val targetFill = if (isFilled) targetBgColor else emptyFill
+    val targetBorder = if (isFilled) {
+        Color.White.copy(alpha = if (desktopColors.isDark) 0.22f else 0.30f)
     } else {
-        colorScheme.outline.copy(alpha = 0.25f)
+        desktopColors.hairline
     }
 
-    val bgColor by animateColorAsState(targetValue = targetBgColor, animationSpec = tween(150), label = "cellBg-$index")
-    val borderColor by animateColorAsState(targetValue = targetBorderColor, animationSpec = tween(150), label = "cellBorder-$index")
-    val infiniteTransition = rememberInfiniteTransition(label = "pulse-$index")
-    val pulseFactor by infiniteTransition.animateFloat(
-        initialValue = 1f,
-        targetValue = 1.06f,
-        animationSpec = infiniteRepeatable(animation = tween(700, easing = FastOutSlowInEasing), repeatMode = RepeatMode.Reverse),
-        label = "pulse-$index",
+    val bgColor by animateColorAsState(
+        targetValue = targetFill,
+        animationSpec = tween(140, easing = FastOutSlowInEasing),
+        label = "cellBg-$index",
+    )
+    val borderColor by animateColorAsState(
+        targetValue = targetBorder,
+        animationSpec = tween(140),
+        label = "cellBorder-$index",
     )
     val scale by animateFloatAsState(
-        targetValue = if (colorIndex != null) pulseFactor else 1f,
-        animationSpec = spring(dampingRatio = androidx.compose.animation.core.Spring.DampingRatioMediumBouncy),
+        targetValue = if (isFilled) 1.0f else 0.94f,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness = Spring.StiffnessMedium,
+        ),
         label = "scale-$index",
     )
-    val elevation by animateDpAsState(
-        targetValue = if (colorIndex != null) (6f * pulseFactor).dp else 1.dp,
-        animationSpec = spring(dampingRatio = androidx.compose.animation.core.Spring.DampingRatioLowBouncy),
-        label = "elevation-$index",
-    )
+
+    val cellShape = RoundedCornerShape(7.dp)
 
     Box(
         modifier = Modifier
             .size(size)
             .scale(scale)
-            .shadow(elevation, RoundedCornerShape(6.dp))
-            .clip(RoundedCornerShape(6.dp))
+            .clip(cellShape)
             .background(
-                brush = if (colorIndex != null) {
-                    val dimmed = bgColor.copy(alpha = 0.75f)
-                    Brush.radialGradient(colors = listOf(bgColor, dimmed))
+                brush = if (isFilled) {
+                    Brush.verticalGradient(colors = listOf(bgColor, bgColor.copy(alpha = 0.86f)))
                 } else {
-                    Brush.linearGradient(colors = listOf(bgColor, bgColor.copy(alpha = 0.85f)))
+                    Brush.verticalGradient(colors = listOf(bgColor, bgColor))
                 },
             )
             .border(
-                width = if (colorIndex != null) 1.5.dp else 0.5.dp,
+                width = if (isFilled) 1.dp else 0.75.dp,
                 color = borderColor,
-                shape = RoundedCornerShape(6.dp),
+                shape = cellShape,
             )
             .clickable(
                 enabled = !readOnly,
@@ -287,6 +307,8 @@ private fun PatternCell(
                     0 -> "Cell $index colour primary"
                     1 -> "Cell $index colour secondary"
                     2 -> "Cell $index colour tertiary"
+                    3 -> "Cell $index colour ruby"
+                    4 -> "Cell $index colour emerald"
                     else -> "Cell $index"
                 }
             },
@@ -298,14 +320,14 @@ private fun PatternCounter(count: Int, target: Int) {
     val done = count == target
     val textColor by animateColorAsState(
         targetValue = if (done) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-        animationSpec = tween(200),
+        animationSpec = tween(180),
         label = "counterColor",
     )
     Text(
         text = "$count / $target",
         style = MaterialTheme.typography.labelMedium.copy(
-            fontWeight = if (done) FontWeight.Bold else FontWeight.Normal,
-            letterSpacing = 1.5.sp,
+            fontWeight = if (done) FontWeight.SemiBold else FontWeight.Medium,
+            letterSpacing = 1.sp,
         ),
         color = textColor,
     )

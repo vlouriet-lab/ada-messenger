@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "issued_at_ms": 1765200000000,
+  "ttl_secs": 604800,
+  "max_attachment_bytes": 4194304,
+  "supports_realtime_calls": false,
+  "bridges": [
+    {
+      "id": "community-ws-eu-1",
+      "address": "bridge-eu.example.org",
+      "port": 443,
+      "protocol": "websocket",
+      "hostname": "bridge-eu.example.org",
+      "insecure": false,
+      "fingerprint_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+      "priority": 200,
+      "is_active": true,
+      "wire_format": "json"
+    },
+    {
+      "id": "community-obfs-eu-1",
+      "address": "bridge-eu.example.org",
+      "port": 4443,
+      "protocol": "obfs4",
+      "hostname": "bridge-eu.example.org",
+      "insecure": false,
+      "fingerprint_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+      "shared_secret_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+      "priority": 180,
+      "is_active": true,
+      "wire_format": "bincode"
+    }
+  ]
+}

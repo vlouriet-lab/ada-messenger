@@ -43,6 +43,7 @@ class SyncReceiveServer(
     private val linkKeyProvider: () -> String?,
     private val onSyncPush: (linkKeyHex: String, dataB64: String) -> Unit,
     private val onError: (message: String) -> Unit = {},
+    private val preferredPort: Int = DEFAULT_DESKTOP_SYNC_PORT,
 ) {
     private var serverSocket: ServerSocket? = null
     private var thread: Thread? = null
@@ -91,12 +92,18 @@ class SyncReceiveServer(
         private set
 
     /**
-     * Bind to a random port and start accepting connections in a background
-     * daemon thread.  Safe to call only once.
+     * Bind to the configured stable sync port (default 47821, falling back to an OS-assigned port
+     * only if the preferred port is occupied) and start accepting connections in a daemon thread.
      */
     fun start() {
         val addr = getLocalBindAddress()
-        val ss = ServerSocket(0, 50, addr)
+        val ss = if (preferredPort in 1024..65535) {
+            runCatching { ServerSocket(preferredPort, 50, addr) }.getOrElse {
+                ServerSocket(0, 50, addr)
+            }
+        } else {
+            ServerSocket(0, 50, addr)
+        }
         serverSocket = ss
         port = ss.localPort
         host = addr.hostAddress ?: "127.0.0.1"

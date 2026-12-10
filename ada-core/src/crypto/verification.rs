@@ -31,9 +31,15 @@ use crate::{
 /// verified against.
 pub const IK_SIGN_PREFIX: &[u8] = b"ADA-IK-v1:";
 
-/// Domain separation + scheme version for safety numbers.
+/// Domain separation + scheme versions for safety numbers.
 const SAFETY_NUMBER_PREFIX: &[u8] = b"ada/safety-number/v1";
 const SAFETY_NUMBER_VERSION: u8 = 1;
+const SAFETY_NUMBER_V2_PREFIX: &[u8] = b"ada/safety-number/v2";
+const SAFETY_NUMBER_V2_VERSION: u8 = 2;
+
+/// Signal-standard SHA-512 iteration count (5200 rounds) to slow down preimage/vanity
+/// collision attacks against 60-digit safety numbers.
+pub const SAFETY_NUMBER_ITERATIONS: usize = 5_200;
 
 /// Number of digit groups in a safety number.  12 groups of 5 = 60 digits, the
 /// same shape Signal uses, which stays readable when split over a phone screen.
@@ -100,32 +106,21 @@ impl SafetyNumber {
         self.groups().join(" ")
     }
 
-    /// Compare against anything the user may paste back, ignoring separators.
+    /// Compare against anything the user may paste back or scan from QR, ignoring separators
+    /// and optional `ada://safety/v2/` URI prefix.
     pub fn matches(&self, other: &str) -> bool {
-        let normalized: String = other.chars().filter(char::is_ascii_digit).collect();
+        let stripped = other
+            .trim()
+            .strip_prefix("ada://safety/v2/")
+            .or_else(|| other.trim().strip_prefix("ada://safety/"))
+            .unwrap_or(other);
+        let normalized: String = stripped.chars().filter(char::is_ascii_digit).collect();
         normalized.len() == self.digits.len() && normalized == self.digits()
     }
 }
 
-/// Compute the safety number for a pair of identities.
-///
-/// The two keys are sorted before hashing so both sides derive the same value
-/// regardless of who asks.
-pub fn safety_number(our: &PeerId, theirs: &PeerId) -> SafetyNumber {
-    let (first, second) = if our.0 <= theirs.0 {
-        (&our.0, &theirs.0)
-    } else {
-        (&theirs.0, &our.0)
-    };
-
-    let mut hasher = Sha512::new();
-    hasher.update(SAFETY_NUMBER_PREFIX);
-    hasher.update([SAFETY_NUMBER_VERSION]);
-    hasher.update(first);
-    hasher.update(second);
-    let digest = hasher.finalize();
-
-    // Fold five digest bytes into one group.  5 bytes = 40 bits, which fits a u64
+fn fold_digest_to_safety_number(digest: &[u8; 64]) -> SafetyNumber {
+    // Fold five digest bytes into one group. 5 bytes = 40 bits, which fits a u64
     // with room to spare, and `% 100_000` yields exactly five decimal digits.
     let mut digits = [0u8; SAFETY_GROUP_COUNT * GROUP_DIGITS];
     for group in 0..SAFETY_GROUP_COUNT {
@@ -143,6 +138,78 @@ pub fn safety_number(our: &PeerId, theirs: &PeerId) -> SafetyNumber {
     }
 
     SafetyNumber { digits }
+}
+
+/// Compute the v2 safety number bound to BOTH `(PeerId, dh_public)` pairs using
+/// `SAFETY_NUMBER_ITERATIONS` (5200) chained SHA-512 rounds.
+///
+/// Binding `dh_public` directly into the safety number guarantees that even a legacy
+/// card without `ik_sig` cannot silently swap the X3DH identity key without changing
+/// the 60-digit comparison value.
+///
+/// The two `(PeerId, dh_public)` tuples are sorted lexicographically so both sides
+/// derive the identical safety number regardless of caller order.
+pub fn safety_number_v2(
+    our_peer: &PeerId,
+    our_dh_public: &[u8; 32],
+    their_peer: &PeerId,
+    their_dh_public: &[u8; 32],
+) -> SafetyNumber {
+    let our_tuple = (&our_peer.0, our_dh_public);
+    let their_tuple = (&their_peer.0, their_dh_public);
+    let ((first_peer, first_dh), (second_peer, second_dh)) = if our_tuple <= their_tuple {
+        (our_tuple, their_tuple)
+    } else {
+        (their_tuple, our_tuple)
+    };
+
+    let mut hasher = Sha512::new();
+    hasher.update(SAFETY_NUMBER_V2_PREFIX);
+    hasher.update([SAFETY_NUMBER_V2_VERSION]);
+    hasher.update(first_peer);
+    hasher.update(first_dh);
+    hasher.update(second_peer);
+    hasher.update(second_dh);
+    let mut digest: [u8; 64] = hasher.finalize().into();
+
+    for _ in 1..SAFETY_NUMBER_ITERATIONS {
+        let mut round = Sha512::new();
+        round.update(digest);
+        round.update(first_peer);
+        round.update(first_dh);
+        round.update(second_peer);
+        round.update(second_dh);
+        digest = round.finalize().into();
+    }
+
+    fold_digest_to_safety_number(&digest)
+}
+
+/// Fallback safety number derived solely from `PeerId`s (5200 SHA-512 rounds)
+/// when the peer's X3DH `dh_public` bundle is not yet available locally.
+pub fn safety_number(our: &PeerId, theirs: &PeerId) -> SafetyNumber {
+    let (first, second) = if our.0 <= theirs.0 {
+        (&our.0, &theirs.0)
+    } else {
+        (&theirs.0, &our.0)
+    };
+
+    let mut hasher = Sha512::new();
+    hasher.update(SAFETY_NUMBER_PREFIX);
+    hasher.update([SAFETY_NUMBER_VERSION]);
+    hasher.update(first);
+    hasher.update(second);
+    let mut digest: [u8; 64] = hasher.finalize().into();
+
+    for _ in 1..SAFETY_NUMBER_ITERATIONS {
+        let mut round = Sha512::new();
+        round.update(digest);
+        round.update(first);
+        round.update(second);
+        digest = round.finalize().into();
+    }
+
+    fold_digest_to_safety_number(&digest)
 }
 
 #[cfg(test)]
@@ -271,5 +338,27 @@ mod tests {
 
         assert!(!number.matches("00000"), "a truncated value must not match");
         assert!(!number.matches(""), "an empty value must not match");
+    }
+
+    #[test]
+    fn safety_number_v2_is_symmetric_and_binds_dh_public() {
+        let alice = peer(1);
+        let bob = peer(2);
+        let alice_dh = [0x11u8; 32];
+        let bob_dh = [0x22u8; 32];
+        let bob_dh_swapped = [0x99u8; 32];
+
+        let from_alice = safety_number_v2(&alice, &alice_dh, &bob, &bob_dh);
+        let from_bob = safety_number_v2(&bob, &bob_dh, &alice, &alice_dh);
+        assert_eq!(from_alice, from_bob);
+        assert_eq!(from_alice.digits().len(), 60);
+
+        // Swapping dh_public for the exact same PeerId MUST change the safety number.
+        let with_swapped_dh = safety_number_v2(&alice, &alice_dh, &bob, &bob_dh_swapped);
+        assert_ne!(
+            from_alice, with_swapped_dh,
+            "safety_number_v2 must bind dh_public as well as PeerId"
+        );
+        assert!(from_alice.matches(&format!("ada://safety/v2/{}", from_alice.digits())));
     }
 }

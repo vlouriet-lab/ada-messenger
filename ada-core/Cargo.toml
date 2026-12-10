@@ -1,6 +1,6 @@
 [package]
 name = "ada-core"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 
 [lib]
@@ -74,8 +74,6 @@ n0-watcher = "0.6"
 log = "0.4"
 android_logger = { version = "0.14", optional = true }
 tracing-log = { version = "0.2", optional = true }
-opus = "0.3.1"
-image = "0.25.10"
 
 [dev-dependencies]
 tempfile = "3"
@@ -103,16 +101,7 @@ test-helpers = []
 opt-level = "z"          # optimize for binary size (vs "3" for speed)
 lto = true               # link-time optimization — removes dead code across crates
 codegen-units = 1        # single codegen unit — better LTO, smaller binary
-panic = "abort"          # no unwinding machinery (~2–5 MB saved)
+# Keep unwinding enabled so `std::panic::catch_unwind` at FFI/JNI boundaries
+# catches panics safely instead of aborting the host Android/Desktop JVM process.
+panic = "unwind"
 strip = true             # strip debug symbols from .so (377 MB → ~15–25 MB)
-
-# `audiopus_sys` infers CMake's build type from Cargo's opt-level/debug env.
-# Without this override, Windows dev/test builds select CMAKE_BUILD_TYPE=Debug,
-# which pulls in the debug CRT and breaks MSVC linking for vendored Opus.
-[profile.dev.package.audiopus_sys]
-opt-level = 1
-debug = false
-
-[profile.test.package.audiopus_sys]
-opt-level = 1
-debug = false

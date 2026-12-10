@@ -608,6 +608,60 @@ pub unsafe extern "C" fn Java_com_ada_messenger_desktop_core_DesktopAdaCore_nati
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_desktop_core_DesktopAdaCore_nativeListTrustedManifestPublishersJson(
+    env: JNIEnv,
+    obj: JObject,
+    handle: jlong,
+) -> jstring {
+    Java_com_ada_messenger_core_AdaCore_nativeListTrustedManifestPublishersJson(env, obj, handle)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_desktop_core_DesktopAdaCore_nativeAddTrustedManifestPublisher(
+    env: JNIEnv,
+    obj: JObject,
+    handle: jlong,
+    public_key_hex: JString,
+) -> jint {
+    Java_com_ada_messenger_core_AdaCore_nativeAddTrustedManifestPublisher(
+        env,
+        obj,
+        handle,
+        public_key_hex,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_desktop_core_DesktopAdaCore_nativeRemoveTrustedManifestPublisher(
+    env: JNIEnv,
+    obj: JObject,
+    handle: jlong,
+    public_key_hex: JString,
+) -> jint {
+    Java_com_ada_messenger_core_AdaCore_nativeRemoveTrustedManifestPublisher(
+        env,
+        obj,
+        handle,
+        public_key_hex,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_desktop_core_DesktopAdaCore_nativePreviewBridgeManifestJson(
+    env: JNIEnv,
+    obj: JObject,
+    handle: jlong,
+    manifest_json: JString,
+) -> jstring {
+    Java_com_ada_messenger_core_AdaCore_nativePreviewBridgeManifestJson(
+        env,
+        obj,
+        handle,
+        manifest_json,
+    )
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn Java_com_ada_messenger_desktop_core_DesktopAdaCore_nativeGetContactCardJson(
     env: JNIEnv,
     obj: JObject,
@@ -687,6 +741,53 @@ pub unsafe extern "C" fn Java_com_ada_messenger_desktop_core_DesktopAdaCore_nati
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_desktop_core_DesktopAdaCore_nativeSetPeerDirectP2pPolicy(
+    env: JNIEnv,
+    obj: JObject,
+    handle: jlong,
+    peer_id_b64: JString,
+    policy: JString,
+) -> jint {
+    Java_com_ada_messenger_core_AdaCore_nativeSetPeerDirectP2pPolicy(
+        env,
+        obj,
+        handle,
+        peer_id_b64,
+        policy,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_desktop_core_DesktopAdaCore_nativeGetDirectP2pStatusJson(
+    env: JNIEnv,
+    obj: JObject,
+    handle: jlong,
+    peer_id_b64: JString,
+) -> jstring {
+    Java_com_ada_messenger_core_AdaCore_nativeGetDirectP2pStatusJson(env, obj, handle, peer_id_b64)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_desktop_core_DesktopAdaCore_nativeGrantEphemeralDirectP2p(
+    env: JNIEnv,
+    obj: JObject,
+    handle: jlong,
+    peer_id_b64: JString,
+) -> jint {
+    Java_com_ada_messenger_core_AdaCore_nativeGrantEphemeralDirectP2p(env, obj, handle, peer_id_b64)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_desktop_core_DesktopAdaCore_nativeRevokeEphemeralDirectP2p(
+    env: JNIEnv,
+    obj: JObject,
+    handle: jlong,
+    peer_id_b64: JString,
+) -> jint {
+    Java_com_ada_messenger_core_AdaCore_nativeRevokeEphemeralDirectP2p(env, obj, handle, peer_id_b64)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn Java_com_ada_messenger_desktop_core_DesktopAdaCore_nativeAcceptContactKeyChange(
     env: JNIEnv,
     obj: JObject,
@@ -714,6 +815,35 @@ pub unsafe extern "C" fn Java_com_ada_messenger_desktop_core_DesktopAdaCore_nati
     relay_url: JString,
 ) -> jint {
     Java_com_ada_messenger_core_AdaCore_nativeAddRelayNode(env, obj, handle, relay_url)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_desktop_core_DesktopAdaCore_nativeRemoveRelayNode(
+    env: JNIEnv,
+    obj: JObject,
+    handle: jlong,
+    relay_url: JString,
+) -> jint {
+    Java_com_ada_messenger_core_AdaCore_nativeRemoveRelayNode(env, obj, handle, relay_url)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_desktop_core_DesktopAdaCore_nativeListRelayNodesJson(
+    env: JNIEnv,
+    obj: JObject,
+    handle: jlong,
+) -> jstring {
+    Java_com_ada_messenger_core_AdaCore_nativeListRelayNodesJson(env, obj, handle)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_desktop_core_DesktopAdaCore_nativeSetUseDefaultRelays(
+    env: JNIEnv,
+    obj: JObject,
+    handle: jlong,
+    enabled: jint,
+) -> jint {
+    Java_com_ada_messenger_core_AdaCore_nativeSetUseDefaultRelays(env, obj, handle, enabled)
 }
 
 #[no_mangle]
@@ -851,6 +981,183 @@ pub unsafe extern "C" fn Java_com_ada_messenger_desktop_core_DesktopAdaCore_nati
         session_id_hex,
         has_video,
     )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_desktop_core_DesktopAdaCore_nativeSendReply(
+    env: JNIEnv,
+    obj: JObject,
+    handle: jlong,
+    peer_id_b64: JString,
+    text: JString,
+    reply_to_msg_id_hex: JString,
+) -> jint {
+    Java_com_ada_messenger_core_AdaCore_nativeSendReply(
+        env,
+        obj,
+        handle,
+        peer_id_b64,
+        text,
+        reply_to_msg_id_hex,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_desktop_core_DesktopAdaCore_nativeEditMessage(
+    env: JNIEnv,
+    obj: JObject,
+    handle: jlong,
+    peer_id_b64: JString,
+    target_msg_id_hex: JString,
+    new_text: JString,
+) -> jint {
+    Java_com_ada_messenger_core_AdaCore_nativeEditMessage(
+        env,
+        obj,
+        handle,
+        peer_id_b64,
+        target_msg_id_hex,
+        new_text,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_desktop_core_DesktopAdaCore_nativeSendReaction(
+    env: JNIEnv,
+    obj: JObject,
+    handle: jlong,
+    peer_id_b64: JString,
+    target_msg_id_hex: JString,
+    emoji: JString,
+) -> jint {
+    Java_com_ada_messenger_core_AdaCore_nativeSendReaction(
+        env,
+        obj,
+        handle,
+        peer_id_b64,
+        target_msg_id_hex,
+        emoji,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_desktop_core_DesktopAdaCore_nativeSendGroupReply(
+    env: JNIEnv,
+    obj: JObject,
+    handle: jlong,
+    group_id_hex: JString,
+    text: JString,
+    reply_to_msg_id_hex: JString,
+) -> jint {
+    Java_com_ada_messenger_core_AdaCore_nativeSendGroupReply(
+        env,
+        obj,
+        handle,
+        group_id_hex,
+        text,
+        reply_to_msg_id_hex,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_desktop_core_DesktopAdaCore_nativeEditGroupMessage(
+    env: JNIEnv,
+    obj: JObject,
+    handle: jlong,
+    group_id_hex: JString,
+    target_msg_id_hex: JString,
+    new_text: JString,
+) -> jint {
+    Java_com_ada_messenger_core_AdaCore_nativeEditGroupMessage(
+        env,
+        obj,
+        handle,
+        group_id_hex,
+        target_msg_id_hex,
+        new_text,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_desktop_core_DesktopAdaCore_nativeSendGroupReaction(
+    env: JNIEnv,
+    obj: JObject,
+    handle: jlong,
+    group_id_hex: JString,
+    target_msg_id_hex: JString,
+    emoji: JString,
+) -> jint {
+    Java_com_ada_messenger_core_AdaCore_nativeSendGroupReaction(
+        env,
+        obj,
+        handle,
+        group_id_hex,
+        target_msg_id_hex,
+        emoji,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_desktop_core_DesktopAdaCore_nativeInviteToGroup(
+    env: JNIEnv,
+    obj: JObject,
+    handle: jlong,
+    group_id_hex: JString,
+    peer_id_b64: JString,
+) -> jint {
+    Java_com_ada_messenger_core_AdaCore_nativeInviteToGroup(
+        env,
+        obj,
+        handle,
+        group_id_hex,
+        peer_id_b64,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_desktop_core_DesktopAdaCore_nativeRemoveGroupMember(
+    env: JNIEnv,
+    obj: JObject,
+    handle: jlong,
+    group_id_hex: JString,
+    peer_id_b64: JString,
+) -> jint {
+    Java_com_ada_messenger_core_AdaCore_nativeRemoveGroupMember(
+        env,
+        obj,
+        handle,
+        group_id_hex,
+        peer_id_b64,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_desktop_core_DesktopAdaCore_nativeLeaveGroup(
+    env: JNIEnv,
+    obj: JObject,
+    handle: jlong,
+    group_id_hex: JString,
+) -> jint {
+    Java_com_ada_messenger_core_AdaCore_nativeLeaveGroup(env, obj, handle, group_id_hex)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_desktop_core_DesktopAdaCore_nativeGetGroupsJson(
+    env: JNIEnv,
+    obj: JObject,
+    handle: jlong,
+) -> jstring {
+    Java_com_ada_messenger_core_AdaCore_nativeGetGroupsJson(env, obj, handle)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_desktop_core_DesktopAdaCore_nativeGetGroupInfoJson(
+    env: JNIEnv,
+    obj: JObject,
+    handle: jlong,
+    group_id_hex: JString,
+) -> jstring {
+    Java_com_ada_messenger_core_AdaCore_nativeGetGroupInfoJson(env, obj, handle, group_id_hex)
 }
 
 /// Called by the JVM when the native library is loaded (`System.loadLibrary`).
@@ -1143,6 +1450,363 @@ pub unsafe extern "C" fn Java_com_ada_messenger_desktop_core_DesktopAdaCore_nati
     }
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_core_AdaCore_nativePinValidateStrength(
+    mut env: JNIEnv,
+    _class: JClass,
+    pin: JString,
+    allow_legacy_4_digit: jboolean,
+) -> jstring {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let pin_str: String = match env.get_string(&pin) {
+            Ok(s) => s.into(),
+            Err(_) => return std::ptr::null_mut(),
+        };
+        let pin_c = match CString::new(pin_str) {
+            Ok(s) => s,
+            Err(_) => return std::ptr::null_mut(),
+        };
+        let ptr = crate::ffi::ada_pin_validate_strength(
+            pin_c.as_ptr(),
+            if allow_legacy_4_digit != 0 { 1 } else { 0 },
+        );
+        if ptr.is_null() {
+            return std::ptr::null_mut();
+        }
+        let s = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+        crate::ffi::ada_string_free(ptr);
+        match env.new_string(&s) {
+            Ok(js) => js.into_raw(),
+            Err(_) => std::ptr::null_mut(),
+        }
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_desktop_core_DesktopAdaCore_nativePinValidateStrength(
+    env: JNIEnv,
+    class: JClass,
+    pin: JString,
+    allow_legacy_4_digit: jboolean,
+) -> jstring {
+    Java_com_ada_messenger_core_AdaCore_nativePinValidateStrength(
+        env,
+        class,
+        pin,
+        allow_legacy_4_digit,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_core_AdaCore_nativePinVaultSealBundle(
+    mut env: JNIEnv,
+    _class: JClass,
+    real_pin: JString,
+    clean_pin: JString,
+    kill_pin: JString,
+    anchor: JByteArray,
+    real_cells: JByteArray,
+    is_desktop: jboolean,
+) -> jni::sys::jbyteArray {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let real_str: String = match env.get_string(&real_pin) {
+            Ok(s) => s.into(),
+            Err(_) => return std::ptr::null_mut(),
+        };
+        let real_c = match CString::new(real_str) {
+            Ok(s) => s,
+            Err(_) => return std::ptr::null_mut(),
+        };
+        let clean_c = if clean_pin.is_null() {
+            None
+        } else {
+            env.get_string(&clean_pin)
+                .ok()
+                .map(|s| String::from(s))
+                .and_then(|s| CString::new(s).ok())
+        };
+        let kill_c = if kill_pin.is_null() {
+            None
+        } else {
+            env.get_string(&kill_pin)
+                .ok()
+                .map(|s| String::from(s))
+                .and_then(|s| CString::new(s).ok())
+        };
+        let anchor_u8 = match env.convert_byte_array(&anchor) {
+            Ok(b) => b,
+            Err(_) => return std::ptr::null_mut(),
+        };
+        let cells_u8 = match env.convert_byte_array(&real_cells) {
+            Ok(b) => b,
+            Err(_) => return std::ptr::null_mut(),
+        };
+        let mut out_len = 0usize;
+        let ptr = crate::ffi::ada_pin_vault_seal_bundle(
+            real_c.as_ptr(),
+            clean_c.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+            kill_c.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+            anchor_u8.as_ptr(),
+            anchor_u8.len(),
+            cells_u8.as_ptr(),
+            cells_u8.len(),
+            if is_desktop != 0 { 1 } else { 0 },
+            &mut out_len,
+        );
+        if ptr.is_null() || out_len == 0 {
+            return std::ptr::null_mut();
+        }
+        let slice = std::slice::from_raw_parts(ptr, out_len);
+        let res = env.byte_array_from_slice(slice);
+        crate::ffi::ada_bytes_free(ptr, out_len);
+        match res {
+            Ok(arr) => arr.into_raw(),
+            Err(_) => std::ptr::null_mut(),
+        }
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_desktop_core_DesktopAdaCore_nativePinVaultSealBundle(
+    env: JNIEnv,
+    class: JClass,
+    real_pin: JString,
+    clean_pin: JString,
+    kill_pin: JString,
+    anchor: JByteArray,
+    real_cells: JByteArray,
+    is_desktop: jboolean,
+) -> jni::sys::jbyteArray {
+    Java_com_ada_messenger_core_AdaCore_nativePinVaultSealBundle(
+        env, class, real_pin, clean_pin, kill_pin, anchor, real_cells, is_desktop,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_core_AdaCore_nativePinVaultUnsealBundle(
+    mut env: JNIEnv,
+    _class: JClass,
+    pin: JString,
+    anchor: JByteArray,
+    bundle: JByteArray,
+) -> jstring {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let pin_str: String = match env.get_string(&pin) {
+            Ok(s) => s.into(),
+            Err(_) => return std::ptr::null_mut(),
+        };
+        let pin_c = match CString::new(pin_str) {
+            Ok(s) => s,
+            Err(_) => return std::ptr::null_mut(),
+        };
+        let anchor_u8 = match env.convert_byte_array(&anchor) {
+            Ok(b) => b,
+            Err(_) => return std::ptr::null_mut(),
+        };
+        let bundle_u8 = match env.convert_byte_array(&bundle) {
+            Ok(b) => b,
+            Err(_) => return std::ptr::null_mut(),
+        };
+        let ptr = crate::ffi::ada_pin_vault_unseal_bundle(
+            pin_c.as_ptr(),
+            anchor_u8.as_ptr(),
+            anchor_u8.len(),
+            bundle_u8.as_ptr(),
+            bundle_u8.len(),
+        );
+        if ptr.is_null() {
+            return std::ptr::null_mut();
+        }
+        let s = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+        crate::ffi::ada_string_free(ptr);
+        match env.new_string(&s) {
+            Ok(js) => js.into_raw(),
+            Err(_) => std::ptr::null_mut(),
+        }
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_desktop_core_DesktopAdaCore_nativePinVaultUnsealBundle(
+    env: JNIEnv,
+    class: JClass,
+    pin: JString,
+    anchor: JByteArray,
+    bundle: JByteArray,
+) -> jstring {
+    Java_com_ada_messenger_core_AdaCore_nativePinVaultUnsealBundle(
+        env, class, pin, anchor, bundle,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_desktop_core_DesktopAdaCore_nativeDesktopAnchorProtect(
+    env: JNIEnv,
+    _class: JClass,
+    plaintext: JByteArray,
+    profile_salt: JByteArray,
+) -> jstring {
+    use base64::Engine as _;
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let pt_u8 = match env.convert_byte_array(&plaintext) {
+            Ok(b) => b,
+            Err(_) => return std::ptr::null_mut(),
+        };
+        let salt_u8 = if profile_salt.is_null() {
+            Vec::new()
+        } else {
+            env.convert_byte_array(&profile_salt).unwrap_or_default()
+        };
+        let mut out_len = 0usize;
+        let mut backend_ptr: *mut std::os::raw::c_char = std::ptr::null_mut();
+        let ptr = crate::ffi::ada_desktop_anchor_protect(
+            pt_u8.as_ptr(),
+            pt_u8.len(),
+            salt_u8.as_ptr(),
+            salt_u8.len(),
+            &mut out_len,
+            &mut backend_ptr,
+        );
+        if ptr.is_null() || out_len == 0 {
+            if !backend_ptr.is_null() {
+                crate::ffi::ada_string_free(backend_ptr);
+            }
+            return std::ptr::null_mut();
+        }
+        let slice = std::slice::from_raw_parts(ptr, out_len);
+        let blob_b64 = base64::engine::general_purpose::STANDARD.encode(slice);
+        crate::ffi::ada_bytes_free(ptr, out_len);
+        let backend = if backend_ptr.is_null() {
+            "dpapi_entropy".to_string()
+        } else {
+            let b = CStr::from_ptr(backend_ptr).to_string_lossy().into_owned();
+            crate::ffi::ada_string_free(backend_ptr);
+            b
+        };
+        let json = serde_json::json!({
+            "blob_b64": blob_b64,
+            "backend": backend,
+        })
+        .to_string();
+        match env.new_string(&json) {
+            Ok(js) => js.into_raw(),
+            Err(_) => std::ptr::null_mut(),
+        }
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_desktop_core_DesktopAdaCore_nativeDesktopAnchorUnprotect(
+    env: JNIEnv,
+    _class: JClass,
+    blob: JByteArray,
+    profile_salt: JByteArray,
+) -> jstring {
+    use base64::Engine as _;
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let blob_u8 = match env.convert_byte_array(&blob) {
+            Ok(b) => b,
+            Err(_) => return std::ptr::null_mut(),
+        };
+        let salt_u8 = if profile_salt.is_null() {
+            Vec::new()
+        } else {
+            env.convert_byte_array(&profile_salt).unwrap_or_default()
+        };
+        let mut out_len = 0usize;
+        let mut backend_ptr: *mut std::os::raw::c_char = std::ptr::null_mut();
+        let ptr = crate::ffi::ada_desktop_anchor_unprotect(
+            blob_u8.as_ptr(),
+            blob_u8.len(),
+            salt_u8.as_ptr(),
+            salt_u8.len(),
+            &mut out_len,
+            &mut backend_ptr,
+        );
+        if ptr.is_null() || out_len == 0 {
+            if !backend_ptr.is_null() {
+                crate::ffi::ada_string_free(backend_ptr);
+            }
+            return std::ptr::null_mut();
+        }
+        let slice = std::slice::from_raw_parts(ptr, out_len);
+        let pt_b64 = base64::engine::general_purpose::STANDARD.encode(slice);
+        crate::ffi::ada_bytes_free(ptr, out_len);
+        let backend = if backend_ptr.is_null() {
+            "dpapi_entropy".to_string()
+        } else {
+            let b = CStr::from_ptr(backend_ptr).to_string_lossy().into_owned();
+            crate::ffi::ada_string_free(backend_ptr);
+            b
+        };
+        let json = serde_json::json!({
+            "plaintext_b64": pt_b64,
+            "backend": backend,
+        })
+        .to_string();
+        match env.new_string(&json) {
+            Ok(js) => js.into_raw(),
+            Err(_) => std::ptr::null_mut(),
+        }
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_desktop_core_DesktopAdaCore_nativeDesktopAnchorDeleteTpm(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jboolean {
+    std::panic::catch_unwind(|| if crate::ffi::ada_desktop_anchor_delete_tpm() != 0 { 1 } else { 0 })
+        .unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_desktop_core_DesktopAdaCore_nativeWindowsHardenProcess(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jboolean {
+    std::panic::catch_unwind(|| if crate::ffi::ada_windows_harden_process() != 0 { 1 } else { 0 })
+        .unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_desktop_core_DesktopAdaCore_nativeWindowsSetCaptureProtection(
+    _env: JNIEnv,
+    _class: JClass,
+    enabled: jboolean,
+) -> jint {
+    std::panic::catch_unwind(|| {
+        crate::ffi::ada_windows_set_capture_protection(if enabled != 0 { 1 } else { 0 }) as jint
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_core_AdaCore_nativeCheckpointDatabases(
+    _env: JNIEnv,
+    _obj: JObject,
+    handle: jlong,
+) -> jint {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::ffi::ada_checkpoint_databases(handle as *const AdaCoreHandle) as jint
+    }))
+    .unwrap_or(AdaResult::Error as jint)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_desktop_core_DesktopAdaCore_nativeCheckpointDatabases(
+    env: JNIEnv,
+    obj: JObject,
+    handle: jlong,
+) -> jint {
+    Java_com_ada_messenger_core_AdaCore_nativeCheckpointDatabases(env, obj, handle)
+}
+
 
 /// Notify the Rust core that the Android network has been restored.
 /// Call from `ConnectivityManager.NetworkCallback.onAvailable()`.
@@ -1269,7 +1933,7 @@ pub unsafe extern "C" fn Java_com_ada_messenger_core_AdaCore_nativeMeshRadioProc
         Err(_) => return std::ptr::null_mut(),
     };
 
-    let mut ack_buf = [0u8; 64];
+    let mut ack_buf = [0u8; 2048];
     let mut ack_len = 0usize;
 
     let res = crate::ffi::ada_mesh_radio_process_frame(
@@ -1300,7 +1964,7 @@ pub unsafe extern "C" fn Java_com_ada_messenger_core_AdaCore_nativeMeshRadioGene
     _obj: JObject,
     handle: jlong,
 ) -> jni::sys::jbyteArray {
-    let mut beacon_buf = [0u8; 64];
+    let mut beacon_buf = [0u8; 256];
     let written = crate::ffi::ada_mesh_radio_generate_beacon(
         handle as *const crate::ffi::AdaCoreHandle,
         beacon_buf.as_mut_ptr(),
@@ -1438,6 +2102,142 @@ pub unsafe extern "C" fn Java_com_ada_messenger_core_AdaCore_nativeMeshRadioPrep
     obj_array.into_raw()
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_core_AdaCore_nativeMeshRadioSetDtnRelayEnabled(
+    _env: JNIEnv,
+    _obj: JObject,
+    handle: jlong,
+    enabled: jboolean,
+) -> jint {
+    crate::ffi::ada_mesh_radio_set_dtn_relay(
+        handle as *const crate::ffi::AdaCoreHandle,
+        if enabled != 0 { 1 } else { 0 },
+    ) as jint
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_core_AdaCore_nativeMeshRadioListRoutes(
+    env: JNIEnv,
+    _obj: JObject,
+    handle: jlong,
+) -> jstring {
+    let ptr = crate::ffi::ada_mesh_radio_list_routes(handle as *const crate::ffi::AdaCoreHandle);
+    if ptr.is_null() {
+        return env
+            .new_string("[]")
+            .map(|s| s.into_raw())
+            .unwrap_or(std::ptr::null_mut());
+    }
+    let s = CStr::from_ptr(ptr).to_str().unwrap_or("[]").to_string();
+    crate::ffi::ada_string_free(ptr);
+    env.new_string(s)
+        .map(|j| j.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+// ─── Desktop JNI Forwarding Wrappers for Off-Grid Radio Mesh ──────────────────
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_desktop_core_DesktopAdaCore_nativeMeshRadioProcessFrame(
+    env: JNIEnv,
+    obj: JObject,
+    handle: jlong,
+    bytes: jni::objects::JByteArray,
+    transport_kind: jint,
+    hw_addr: JString,
+    rssi_dbm: jint,
+) -> jni::sys::jbyteArray {
+    Java_com_ada_messenger_core_AdaCore_nativeMeshRadioProcessFrame(
+        env,
+        obj,
+        handle,
+        bytes,
+        transport_kind,
+        hw_addr,
+        rssi_dbm,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_desktop_core_DesktopAdaCore_nativeMeshRadioGenerateBeacon(
+    env: JNIEnv,
+    obj: JObject,
+    handle: jlong,
+) -> jni::sys::jbyteArray {
+    Java_com_ada_messenger_core_AdaCore_nativeMeshRadioGenerateBeacon(env, obj, handle)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_desktop_core_DesktopAdaCore_nativeMeshRadioRegisterPeer(
+    env: JNIEnv,
+    obj: JObject,
+    handle: jlong,
+    peer_b64: JString,
+) -> jint {
+    Java_com_ada_messenger_core_AdaCore_nativeMeshRadioRegisterPeer(env, obj, handle, peer_b64)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_desktop_core_DesktopAdaCore_nativeMeshRadioUpdateMetrics(
+    env: JNIEnv,
+    obj: JObject,
+    handle: jlong,
+    peer_b64: JString,
+    transport_kind: jint,
+    hw_addr: JString,
+    rssi_dbm: jint,
+) -> jint {
+    Java_com_ada_messenger_core_AdaCore_nativeMeshRadioUpdateMetrics(
+        env,
+        obj,
+        handle,
+        peer_b64,
+        transport_kind,
+        hw_addr,
+        rssi_dbm,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_desktop_core_DesktopAdaCore_nativeMeshRadioPrepareFrames(
+    env: JNIEnv,
+    obj: JObject,
+    handle: jlong,
+    peer_b64: JString,
+    wire_bytes: jni::objects::JByteArray,
+    transport_kind: jint,
+    requires_ack: jboolean,
+) -> jni::sys::jobjectArray {
+    Java_com_ada_messenger_core_AdaCore_nativeMeshRadioPrepareFrames(
+        env,
+        obj,
+        handle,
+        peer_b64,
+        wire_bytes,
+        transport_kind,
+        requires_ack,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_desktop_core_DesktopAdaCore_nativeMeshRadioSetDtnRelayEnabled(
+    env: JNIEnv,
+    obj: JObject,
+    handle: jlong,
+    enabled: jboolean,
+) -> jint {
+    Java_com_ada_messenger_core_AdaCore_nativeMeshRadioSetDtnRelayEnabled(env, obj, handle, enabled)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_desktop_core_DesktopAdaCore_nativeMeshRadioListRoutes(
+    env: JNIEnv,
+    obj: JObject,
+    handle: jlong,
+) -> jstring {
+    Java_com_ada_messenger_core_AdaCore_nativeMeshRadioListRoutes(env, obj, handle)
+}
+
 // ─── Identity ─────────────────────────────────────────────────────────────────
 
 #[no_mangle]
@@ -1520,7 +2320,7 @@ pub unsafe extern "C" fn Java_com_ada_messenger_core_AdaCore_nativeExportSnapsho
         }
         let s = CStr::from_ptr(ptr).to_str().unwrap_or("");
         let result = env.new_string(s);
-        crate::ffi::ada_free_string(ptr);
+        crate::ffi::ada_string_free(ptr);
         match result {
             Ok(j) => j.into_raw(),
             Err(_) => std::ptr::null_mut(),
@@ -1574,7 +2374,7 @@ pub unsafe extern "C" fn Java_com_ada_messenger_core_AdaCore_nativeGetLinkKeyHex
         }
         let s = CStr::from_ptr(ptr).to_str().unwrap_or("");
         let result = env.new_string(s);
-        crate::ffi::ada_free_string(ptr);
+        crate::ffi::ada_string_free(ptr);
         match result {
             Ok(j) => j.into_raw(),
             Err(_) => std::ptr::null_mut(),
@@ -1619,7 +2419,7 @@ pub unsafe extern "C" fn Java_com_ada_messenger_core_AdaCore_nativeGetLinkedDevi
         }
         let s = CStr::from_ptr(ptr).to_str().unwrap_or("");
         let result = env.new_string(s);
-        crate::ffi::ada_free_string(ptr);
+        crate::ffi::ada_string_free(ptr);
         match result {
             Ok(j) => j.into_raw(),
             Err(_) => std::ptr::null_mut(),
@@ -1652,7 +2452,7 @@ pub unsafe extern "C" fn Java_com_ada_messenger_core_AdaCore_nativeSealSyncPushJ
         }
         let s = CStr::from_ptr(ptr).to_str().unwrap_or("");
         let result = env.new_string(s);
-        crate::ffi::ada_free_string(ptr);
+        crate::ffi::ada_string_free(ptr);
         match result {
             Ok(j) => j.into_raw(),
             Err(_) => std::ptr::null_mut(),
@@ -1814,33 +2614,45 @@ pub unsafe extern "C" fn Java_com_ada_messenger_core_AdaCore_nativeSendEphemeral
     text: JString,
     expires_in_secs: jint,
 ) -> jint {
-    let peer_str: String = match env.get_string(&peer_id_b64) {
-        Ok(s) => s.into(),
-        Err(_) => return 1,
-    };
-    let text_str: String = match env.get_string(&text) {
-        Ok(s) => s.into(),
-        Err(_) => return 1,
-    };
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if expires_in_secs < 0 {
+            return crate::ffi::AdaResult::InvalidArg as jint;
+        }
+        let Ok(expires_u32) = u32::try_from(expires_in_secs) else {
+            return crate::ffi::AdaResult::InvalidArg as jint;
+        };
+        let peer_str: String = match env.get_string(&peer_id_b64) {
+            Ok(s) => s.into(),
+            Err(_) => return 1,
+        };
+        let text_str: String = match env.get_string(&text) {
+            Ok(s) => s.into(),
+            Err(_) => return 1,
+        };
 
-    let peer_c = match CString::new(peer_str) {
-        Ok(s) => s,
-        Err(_) => return 1,
-    };
-    let text_c = match CString::new(text_str) {
-        Ok(s) => s,
-        Err(_) => return 1,
-    };
+        let peer_c = match CString::new(peer_str) {
+            Ok(s) => s,
+            Err(_) => return 1,
+        };
+        let text_c = match CString::new(text_str) {
+            Ok(s) => s,
+            Err(_) => return 1,
+        };
 
-    let mut msg_id = [0u8; 16];
-    let res = crate::ffi::ada_send_ephemeral_text(
-        handle as *const AdaCoreHandle,
-        peer_c.as_ptr(),
-        text_c.as_ptr(),
-        expires_in_secs as u32,
-        msg_id.as_mut_ptr(),
-    );
-    res as jint
+        let mut msg_id = [0u8; 16];
+        let res = crate::ffi::ada_send_ephemeral_text(
+            handle as *const AdaCoreHandle,
+            peer_c.as_ptr(),
+            text_c.as_ptr(),
+            expires_u32,
+            msg_id.as_mut_ptr(),
+        );
+        res as jint
+    }))
+    .unwrap_or_else(|_| {
+        tracing::error!("[jni] nativeSendEphemeralText panicked");
+        1
+    })
 }
 
 #[no_mangle]
@@ -2630,6 +3442,10 @@ pub unsafe extern "C" fn Java_com_ada_messenger_core_AdaCore_nativeSendIceCandid
             .map(|c| c.as_ptr())
             .unwrap_or(std::ptr::null());
 
+        let Ok(mline_u16) = u16::try_from(sdp_mline_index) else {
+            return crate::ffi::AdaResult::InvalidArg as jint;
+        };
+
         let mut cid = [0u8; 16];
         cid.copy_from_slice(&call_bytes);
 
@@ -2639,7 +3455,7 @@ pub unsafe extern "C" fn Java_com_ada_messenger_core_AdaCore_nativeSendIceCandid
             peer_c.as_ptr(),
             cand_c.as_ptr(),
             mid_ptr,
-            sdp_mline_index as u16,
+            mline_u16,
         ) as jint
     }))
     .unwrap_or_else(|_| {
@@ -3246,6 +4062,113 @@ pub unsafe extern "C" fn Java_com_ada_messenger_core_AdaCore_nativeImportBridgeM
     ) as jint
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_core_AdaCore_nativeListTrustedManifestPublishersJson(
+    env: JNIEnv,
+    _obj: JObject,
+    handle: jlong,
+) -> jstring {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let ptr =
+            crate::ffi::ada_list_trusted_manifest_publishers_json(handle as *const AdaCoreHandle);
+        if ptr.is_null() {
+            return std::ptr::null_mut();
+        }
+        let s = CStr::from_ptr(ptr)
+            .to_str()
+            .unwrap_or("{\"publishers\":[],\"revoked_count\":0}");
+        let j = env
+            .new_string(s)
+            .map(|s| s.into_raw())
+            .unwrap_or(std::ptr::null_mut());
+        crate::ffi::ada_string_free(ptr);
+        j
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_core_AdaCore_nativeAddTrustedManifestPublisher(
+    mut env: JNIEnv,
+    _obj: JObject,
+    handle: jlong,
+    public_key_hex: JString,
+) -> jint {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let key_str: String = match env.get_string(&public_key_hex) {
+            Ok(s) => s.into(),
+            Err(_) => return 1,
+        };
+        let key_c = match CString::new(key_str) {
+            Ok(s) => s,
+            Err(_) => return 1,
+        };
+        crate::ffi::ada_add_trusted_manifest_publisher(
+            handle as *const AdaCoreHandle,
+            key_c.as_ptr(),
+        ) as jint
+    }))
+    .unwrap_or(1)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_core_AdaCore_nativeRemoveTrustedManifestPublisher(
+    mut env: JNIEnv,
+    _obj: JObject,
+    handle: jlong,
+    public_key_hex: JString,
+) -> jint {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let key_str: String = match env.get_string(&public_key_hex) {
+            Ok(s) => s.into(),
+            Err(_) => return 1,
+        };
+        let key_c = match CString::new(key_str) {
+            Ok(s) => s,
+            Err(_) => return 1,
+        };
+        crate::ffi::ada_remove_trusted_manifest_publisher(
+            handle as *const AdaCoreHandle,
+            key_c.as_ptr(),
+        ) as jint
+    }))
+    .unwrap_or(1)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_core_AdaCore_nativePreviewBridgeManifestJson(
+    mut env: JNIEnv,
+    _obj: JObject,
+    handle: jlong,
+    manifest_json: JString,
+) -> jstring {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let raw: String = match env.get_string(&manifest_json) {
+            Ok(s) => s.into(),
+            Err(_) => return std::ptr::null_mut(),
+        };
+        let raw_c = match CString::new(raw) {
+            Ok(s) => s,
+            Err(_) => return std::ptr::null_mut(),
+        };
+        let ptr = crate::ffi::ada_preview_bridge_manifest_json(
+            handle as *const AdaCoreHandle,
+            raw_c.as_ptr(),
+        );
+        if ptr.is_null() {
+            return std::ptr::null_mut();
+        }
+        let s = CStr::from_ptr(ptr).to_str().unwrap_or("{}");
+        let j = env
+            .new_string(s)
+            .map(|s| s.into_raw())
+            .unwrap_or(std::ptr::null_mut());
+        crate::ffi::ada_string_free(ptr);
+        j
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
 // ─── Pattern authentication JNI ───────────────────────────────────────────────
 
 /// Create a new ADA Core instance from a visual pattern.
@@ -3527,6 +4450,129 @@ pub unsafe extern "C" fn Java_com_ada_messenger_core_AdaCore_nativeIsPeerDirectP
     .unwrap_or(0)
 }
 
+/// Set the per-contact Direct P2P policy ("never" | "ask_per_session" | "always_for_media_and_files").
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_core_AdaCore_nativeSetPeerDirectP2pPolicy(
+    mut env: JNIEnv,
+    _obj: JObject,
+    handle: jlong,
+    peer_id_b64: JString,
+    policy: JString,
+) -> jint {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let peer_str: String = match env.get_string(&peer_id_b64) {
+            Ok(s) => s.into(),
+            Err(_) => return 1,
+        };
+        let policy_str: String = match env.get_string(&policy) {
+            Ok(s) => s.into(),
+            Err(_) => return 1,
+        };
+        let peer_c = match CString::new(peer_str) {
+            Ok(s) => s,
+            Err(_) => return 1,
+        };
+        let policy_c = match CString::new(policy_str) {
+            Ok(s) => s,
+            Err(_) => return 1,
+        };
+        let res = crate::ffi::ada_set_peer_direct_p2p_policy(
+            handle as *const AdaCoreHandle,
+            peer_c.as_ptr(),
+            policy_c.as_ptr(),
+        );
+        matches!(res, crate::ffi::AdaResult::Ok) as jint ^ 1
+    }))
+    .unwrap_or(1)
+}
+
+/// Get runtime Direct P2P status and actual route as JSON for one contact.
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_core_AdaCore_nativeGetDirectP2pStatusJson(
+    mut env: JNIEnv,
+    _obj: JObject,
+    handle: jlong,
+    peer_id_b64: JString,
+) -> jstring {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let peer_str: String = match env.get_string(&peer_id_b64) {
+            Ok(s) => s.into(),
+            Err(_) => return std::ptr::null_mut(),
+        };
+        let peer_c = match CString::new(peer_str) {
+            Ok(s) => s,
+            Err(_) => return std::ptr::null_mut(),
+        };
+        let ptr = crate::ffi::ada_get_direct_p2p_status_json(
+            handle as *const AdaCoreHandle,
+            peer_c.as_ptr(),
+        );
+        if ptr.is_null() {
+            return std::ptr::null_mut();
+        }
+        let s = CStr::from_ptr(ptr).to_str().unwrap_or("{}");
+        let j = env
+            .new_string(s)
+            .map(|s| s.into_raw())
+            .unwrap_or(std::ptr::null_mut());
+        crate::ffi::ada_string_free(ptr);
+        j
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+/// Consent to an ephemeral Direct P2P grant for the active call/file session.
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_core_AdaCore_nativeGrantEphemeralDirectP2p(
+    mut env: JNIEnv,
+    _obj: JObject,
+    handle: jlong,
+    peer_id_b64: JString,
+) -> jint {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let peer_str: String = match env.get_string(&peer_id_b64) {
+            Ok(s) => s.into(),
+            Err(_) => return 1,
+        };
+        let peer_c = match CString::new(peer_str) {
+            Ok(s) => s,
+            Err(_) => return 1,
+        };
+        let res = crate::ffi::ada_grant_ephemeral_direct_p2p(
+            handle as *const AdaCoreHandle,
+            peer_c.as_ptr(),
+        );
+        matches!(res, crate::ffi::AdaResult::Ok) as jint ^ 1
+    }))
+    .unwrap_or(1)
+}
+
+/// Revoke an active ephemeral Direct P2P grant for a contact.
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_core_AdaCore_nativeRevokeEphemeralDirectP2p(
+    mut env: JNIEnv,
+    _obj: JObject,
+    handle: jlong,
+    peer_id_b64: JString,
+) -> jint {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let peer_str: String = match env.get_string(&peer_id_b64) {
+            Ok(s) => s.into(),
+            Err(_) => return 1,
+        };
+        let peer_c = match CString::new(peer_str) {
+            Ok(s) => s,
+            Err(_) => return 1,
+        };
+        let res = crate::ffi::ada_revoke_ephemeral_direct_p2p(
+            handle as *const AdaCoreHandle,
+            peer_c.as_ptr(),
+        );
+        matches!(res, crate::ffi::AdaResult::Ok) as jint ^ 1
+    }))
+    .unwrap_or(1)
+}
+
 /// Accept a pending identity key change for a contact.
 #[no_mangle]
 pub unsafe extern "C" fn Java_com_ada_messenger_core_AdaCore_nativeAcceptContactKeyChange(
@@ -3598,6 +4644,67 @@ pub unsafe extern "C" fn Java_com_ada_messenger_core_AdaCore_nativeAddRelayNode(
         Err(_) => return 1,
     };
     crate::ffi::ada_add_relay_node(handle as *const AdaCoreHandle, url_c.as_ptr()) as jint
+}
+
+/// Remove a custom DERP relay node at runtime. Returns 0 on success.
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_core_AdaCore_nativeRemoveRelayNode(
+    mut env: JNIEnv,
+    _obj: JObject,
+    handle: jlong,
+    relay_url: JString,
+) -> jint {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let url_str: String = match env.get_string(&relay_url) {
+            Ok(s) => s.into(),
+            Err(_) => return 1,
+        };
+        let url_c = match CString::new(url_str) {
+            Ok(s) => s,
+            Err(_) => return 1,
+        };
+        crate::ffi::ada_remove_relay_node(handle as *const AdaCoreHandle, url_c.as_ptr()) as jint
+    }))
+    .unwrap_or(1)
+}
+
+/// List configured custom DERP relays and default n0 flag as JSON.
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_core_AdaCore_nativeListRelayNodesJson(
+    env: JNIEnv,
+    _obj: JObject,
+    handle: jlong,
+) -> jstring {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let ptr = crate::ffi::ada_list_relay_nodes_json(handle as *const AdaCoreHandle);
+        if ptr.is_null() {
+            return std::ptr::null_mut();
+        }
+        let s = CStr::from_ptr(ptr)
+            .to_str()
+            .unwrap_or("{\"custom\":[],\"use_default_n0\":true}");
+        let j = env
+            .new_string(s)
+            .map(|s| s.into_raw())
+            .unwrap_or(std::ptr::null_mut());
+        crate::ffi::ada_string_free(ptr);
+        j
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+/// Enable or disable default n0 DERP relays at runtime. Returns 0 on success.
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_core_AdaCore_nativeSetUseDefaultRelays(
+    _env: JNIEnv,
+    _obj: JObject,
+    handle: jlong,
+    enabled: jint,
+) -> jint {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::ffi::ada_set_use_default_relays(handle as *const AdaCoreHandle, enabled) as jint
+    }))
+    .unwrap_or(1)
 }
 
 /// Enable or disable relay-only routing at runtime.
@@ -3865,6 +4972,38 @@ pub unsafe extern "C" fn Java_com_ada_messenger_core_AdaCore_nativeInviteToGroup
         Err(_) => return 1,
     };
     crate::ffi::ada_invite_to_group(
+        handle as *const AdaCoreHandle,
+        gid_c.as_ptr(),
+        peer_c.as_ptr(),
+    ) as jint
+}
+
+/// Remove (kick) a peer from a group (Owner/Admin only). Returns 0 on success.
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_core_AdaCore_nativeRemoveGroupMember(
+    mut env: JNIEnv,
+    _obj: JObject,
+    handle: jlong,
+    group_id_hex: JString,
+    peer_id_b64: JString,
+) -> jint {
+    let gid_str: String = match env.get_string(&group_id_hex) {
+        Ok(s) => s.into(),
+        Err(_) => return 1,
+    };
+    let peer_str: String = match env.get_string(&peer_id_b64) {
+        Ok(s) => s.into(),
+        Err(_) => return 1,
+    };
+    let gid_c = match CString::new(gid_str) {
+        Ok(s) => s,
+        Err(_) => return 1,
+    };
+    let peer_c = match CString::new(peer_str) {
+        Ok(s) => s,
+        Err(_) => return 1,
+    };
+    crate::ffi::ada_remove_group_member(
         handle as *const AdaCoreHandle,
         gid_c.as_ptr(),
         peer_c.as_ptr(),

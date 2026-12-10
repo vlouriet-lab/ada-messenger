@@ -40,3 +40,11 @@
 # ── Tink (underlying library for EncryptedSharedPreferences) ──────────────
 -keep class com.google.crypto.tink.** { *; }
 -dontwarn com.google.crypto.tink.**
+
+# ── Stage 2.3: Strip verbose/debug/info logs from release builds ──────────
+-assumenosideeffects class android.util.Log {
+    public static int v(...);
+    public static int d(...);
+    public static int i(...);
+    public static boolean isLoggable(java.lang.String, int);
+}

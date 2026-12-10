@@ -4,16 +4,49 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+[package.metadata]
+cargo-fuzz = true
+
 [dependencies]
 libfuzzer-sys = "0.4"
 ada-core = { path = ".." }
 bincode = "1.3"
+bytes = "1"
 hex = "0.4"
 serde_json = "1.0"
-prost = "0.13"
 
 [[bin]]
 name = "wire_format_fuzz"
 path = "fuzz_targets/wire_format_fuzz.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_compact_frame"
+path = "fuzz_targets/fuzz_compact_frame.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_dpi_morpher"
+path = "fuzz_targets/fuzz_dpi_morpher.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_gossip_envelope"
+path = "fuzz_targets/fuzz_gossip_envelope.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_bridge_manifest"
+path = "fuzz_targets/fuzz_bridge_manifest.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_ratchet"
+path = "fuzz_targets/fuzz_ratchet.rs"
 test = false
 doc = false

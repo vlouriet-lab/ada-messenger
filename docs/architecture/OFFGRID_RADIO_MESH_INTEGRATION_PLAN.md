@@ -1,9 +1,9 @@
 # План интеграции автономного многоканального радио-меш стека (Off-Grid Radio Mesh) в ADA Messenger
 
-> **Статус документа:** Проект плана (ожидает утверждения пользователем)  
-> **Основа:** Экспериментальные наработки из `E:\Эксперименты для Ады` (`p2p-radio-core`)  
-> **Целевые платформы:** Android (Kotlin / NDK), Windows Desktop (Compose Multiplatform / C++ WinRT), ядро Rust (`ada-core`), задел под iOS (Swift / AWDL)  
-> **Дата составления:** 20 октября 2026 г.  
+> **Статус документа:** Реализовано в `ada-core` и Android (BLE Coded PHY / L2CAP CoC / Wi-Fi Aware / Foreground Service / BeaconV2 / SQLite DTN) + Desktop LAN Multicast; нативный Windows C++/WinRT BLE и полевые замеры дальности остаются в статусе Beta/Planned  
+> **Основа:** Реализация `ada-core/src/network/mesh_radio.rs`, `LocalMeshManager.kt`, `DesktopP2pRadioEngine.kt`  
+> **Целевые платформы:** Android (Kotlin / NDK), Windows Desktop (Compose Multiplatform LAN Multicast; C++/WinRT BLE — в плане), ядро Rust (`ada-core`), задел под iOS (Swift / AWDL)  
+> **Актуализировано:** Декабрь 2026 г.  
 
 ---
 
@@ -87,16 +87,16 @@ graph TD
 | Байт | Поле | Описание |
 |---|---|---|
 | `[0]` | `ver_type` | `version` (старшие 4 бита) + `frame_type` (младшие 4 бита) |
-| `[1..4]` | `sender_short_id` | Первые 4 байта `Blake3(Ed25519_PubKey)` отправителя |
+| `[1..4]` | `sender_short_id` | Первые 4 байта `Blake3(Ed25519_PubKey)` отправителя (для `BeaconV2` — первые 4 байта ротируемого эфемерного тега) |
 | `[5..8]` | `recipient_short_id` | Первые 4 байта `Blake3(Ed25519_PubKey)` получателя (`0xFFFFFFFF` = Broadcast) |
 | `[9..10]` | `msg_id` | Уникальный счетчик сообщения `u16` |
 | `[11]` | `frag_index` | Индекс фрагмента (`0..frag_total-1`) |
 | `[12]` | `frag_total` | Общее количество фрагментов в сообщении |
-| `[13]` | `ttl` | Ограничение пересылок / Hop Limit |
-| `[14..]` | `payload` | Зашифрованная полезная нагрузка (или 32 байта PubKey для Beacon) |
+| `[13]` | `ttl` | Ограничение пересылок / Hop Limit (жёстко `1..=5`) |
+| `[14..]` | `payload` | Зашифрованная полезная нагрузка (или 97-байтовый подписанный `BeaconV2`: `version || epoch || nonce || ephemeral_tag || Ed25519_sig`) |
 
 **Типы фреймов (`FrameType`):**
-- `0x01` — `Beacon`: Эфирный маяк обнаружения (содержит полный 32-байтный Ed25519 PubKey).
+- `0x01` — `Beacon` (`BeaconV2`): Приватный эфирный маяк обнаружения с ротируемым 16-байтным тегом (`Blake3("ADA-MESH-BEACON-TAG-v2:" || PeerId || epoch || nonce)`) и Ed25519-подписью. Открытый 32-байтный `PeerId` в эфир никогда не передаётся; неподписанные legacy-маяки отклоняются.
 - `0x02` — `Handshake`: Инициализация криптографического контекста.
 - `0x03` — `DataConfirm`: Пакет данных, требующий обязательного подтверждения `Ack`.
 - `0x04` — `DataNonConf`: Потоковые данные без подтверждения (фрагменты голоса, телеметрия).
@@ -215,16 +215,17 @@ $$\text{Score} = (\text{RSSI}_{\text{dBm}} + 110) \times 10 - \frac{\text{Payloa
 
 ---
 
-## 6. Чеклист готовности к реализации
+## 6. Чеклист реализации и фактический статус
 
-- [ ] **Шаг 1:** Согласование архитектурного плана с пользователем.
-- [ ] **Шаг 2:** Создание модуля `ada-core/src/network/mesh_radio.rs` с фреймингом `CompactFrame` и unit-тестами.
-- [ ] **Шаг 3:** Интеграция DTN Store-and-Forward в `ada-core` с поддержкой эфирных маяков.
-- [ ] **Шаг 4:** Реализация BLE Coded PHY (S=8) + L2CAP CoC в Android `LocalMeshManager.kt`.
-- [ ] **Шаг 5:** Реализация Wi-Fi Aware (NAN) в Android `LocalMeshManager.kt`.
-- [ ] **Шаг 6:** Разработка Windows C++/WinRT модуля для десктопного меша.
-- [ ] **Шаг 7:** Прогон регрессионных тестов `cargo test` и Android `testDebugUnitTest`.
+- [x] **Шаг 1:** Согласование архитектурного плана и модели безопасности маяков (`BeaconV2` без утечки открытого `PeerId`).
+- [x] **Шаг 2:** Создание модуля `ada-core/src/network/mesh_radio.rs` с фреймингом `CompactFrame` (14 Б), подписанными ротируемыми маяками `BeaconV2`, ограниченными anti-DoS кэшами (`seen_cache`, `reassembly_buf`, `seen_beacons`) и unit-тестами + фаззинг-таргетом `fuzz_compact_frame`.
+- [x] **Шаг 3:** Интеграция персистентного SQLite DTN Store-and-Forward в `ada-core` с удалением пакетов строго после получения link-layer `Ack`.
+- [x] **Шаг 4:** Реализация BLE Coded PHY (S=8) + L2CAP CoC и выделенного `ForegroundService` (`connectedDevice`) в Android `LocalMeshManager.kt`.
+- [x] **Шаг 5:** Реализация Wi-Fi Aware (NAN) в Android `LocalMeshManager.kt` и UDP Multicast LAN P2P в Desktop `DesktopP2pRadioEngine.kt`.
+- [ ] **Шаг 6 (Post-1.0):** Разработка нативного Windows C++/WinRT модуля для BLE Extended Advertising и Wi-Fi Direct Services (WFDS).
+- [x] **Шаг 7:** Прогон регрессионных тестов `cargo test` (251 тест, включая 10 000 мутаций `CompactFrame`/`MeshRadioRouter` в `fuzz_smoke.rs`) и Android/Desktop unit-тестов.
+- [ ] **Шаг 8 (Полевые испытания):** Инструментальные замеры дальности BLE Coded PHY (300–800 м) и энергопотребления в Android Doze Mode на матрице реальных устройств.
 
 ---
 
-*Документ подготовлен для предварительного ознакомления. Реализация не начинается до явного подтверждения пользователя.*
+*Обновлено по итогам Этапов 3 и 6. Формальная спецификация `CompactFrame` и `BeaconV2`: [docs/audits/CRYPTO_SPEC.md](../audits/CRYPTO_SPEC.md).*

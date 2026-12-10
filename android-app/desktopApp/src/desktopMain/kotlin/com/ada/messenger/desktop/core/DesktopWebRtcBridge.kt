@@ -55,6 +55,7 @@ import kotlin.coroutines.resumeWithException
 
 class DesktopWebRtcBridge(
     private val coreProvider: () -> DesktopAdaCore?,
+    private val turnPrefsProvider: () -> DesktopPreferences = { DesktopPreferences() },
     private val onError: (String) -> Unit,
     private val onVideoStateChanged: (DesktopVideoCallUiState) -> Unit = {},
 ) {
@@ -68,20 +69,23 @@ class DesktopWebRtcBridge(
         private const val SCREEN_SHARE_MAX_WIDTH = 1920
         private const val SCREEN_SHARE_MAX_HEIGHT = 1080
 
-        private val STUN_SERVERS = listOf(
-            "stun:stun.l.google.com:19302",
-            "stun:stun1.l.google.com:19302",
-            "stun:stun.cloudflare.com:3478",
-            "stun:stun.nextcloud.com:443",
-        )
-
-        private val TURN_SERVERS = listOf(
+        // Opt-in ONLY ("Для безопасных стран / сложного NAT"): never added by default.
+        private val OPT_IN_PUBLIC_TURN_SERVERS = listOf(
             Triple("turns:freestun.net:5349", "free", "free"),
             Triple("turn:freestun.net:3479", "free", "free"),
             Triple("turn:freestun.net:3479?transport=tcp", "free", "free"),
             Triple("turn:openrelay.metered.ca:443?transport=tcp", "openrelayproject", "openrelayproject"),
             Triple("turn:openrelay.metered.ca:80", "openrelayproject", "openrelayproject"),
         )
+
+        fun isIpSafeIceCandidate(candidateSdp: String, allowTurnRelay: Boolean): Boolean {
+            val tokens = candidateSdp.trim().split(Regex("\\s+"))
+            if (tokens.size < 8 || tokens[6] != "typ") return false
+            val candType = tokens[7].lowercase()
+            if (candType == "relay") return allowTurnRelay
+            val addr = tokens[4].trim('[', ']')
+            return addr == "127.0.0.1" || addr == "::1"
+        }
     }
 
     private enum class LocalVideoSourceKind {
@@ -123,6 +127,7 @@ class DesktopWebRtcBridge(
     private var lastRemoteFrameUpdateNs = 0L
     private var currentVideoDeviceIndex = 0
     private var currentAudioOutputDescriptor: String? = null
+    private var currentAudioInputDescriptor: String? = null
     private var currentScreenSourceTitle: String? = null
     private var currentVideoSourceKind = LocalVideoSourceKind.CAMERA
     private var videoEnabledBeforeScreenShare = true
@@ -184,11 +189,103 @@ class DesktopWebRtcBridge(
         val currentIndex = devices.indexOfFirst { it.descriptor == currentAudioOutputDescriptor }
             .takeIf { it >= 0 }
             ?: 0
-        val nextDevice = devices[(currentIndex + 1) % devices.size]
-        module.setPlayoutDevice(nextDevice)
-        currentAudioOutputDescriptor = nextDevice.descriptor
-        refreshDeviceState()
-        return true
+        return selectAudioOutputDevice((currentIndex + 1) % devices.size)
+    }
+
+    fun selectAudioOutputDevice(index: Int): Boolean {
+        val module = audioDeviceModule ?: return false
+        val devices = runCatching { module.getPlayoutDevices() }.getOrElse { emptyList() }
+        val nextDevice = devices.getOrNull(index) ?: return false
+        return runCatching {
+            val wasPlaying = runCatching { module.stopPlayout(); true }.getOrDefault(false)
+            module.setPlayoutDevice(nextDevice)
+            module.initPlayout()
+            if (wasPlaying) {
+                runCatching { module.startPlayout() }
+            }
+            currentAudioOutputDescriptor = nextDevice.descriptor
+            logInfo("desktop WASAPI playout switched to=${nextDevice.name}")
+            refreshDeviceState()
+            true
+        }.getOrElse { err ->
+            logWarn("desktop WASAPI playout switch failed", err)
+            false
+        }
+    }
+
+    fun cycleAudioInputDevice(): Boolean {
+        val module = audioDeviceModule ?: return false
+        val devices = runCatching { module.getRecordingDevices() }.getOrElse { emptyList() }
+        if (devices.size < 2) {
+            refreshDeviceState()
+            return false
+        }
+        val currentIndex = devices.indexOfFirst { it.descriptor == currentAudioInputDescriptor }
+            .takeIf { it >= 0 }
+            ?: 0
+        return selectAudioInputDevice((currentIndex + 1) % devices.size)
+    }
+
+    fun selectAudioInputDevice(index: Int): Boolean {
+        val module = audioDeviceModule ?: return false
+        val devices = runCatching { module.getRecordingDevices() }.getOrElse { emptyList() }
+        val nextDevice = devices.getOrNull(index) ?: return false
+        return runCatching {
+            val wasRecording = runCatching { module.stopRecording(); true }.getOrDefault(false)
+            module.setRecordingDevice(nextDevice)
+            module.initRecording()
+            if (wasRecording) {
+                runCatching { module.startRecording() }
+            }
+            currentAudioInputDescriptor = nextDevice.descriptor
+            logInfo("desktop WASAPI recording mic switched to=${nextDevice.name}")
+            refreshDeviceState()
+            true
+        }.getOrElse { err ->
+            logWarn("desktop WASAPI recording switch failed", err)
+            false
+        }
+    }
+
+    suspend fun startGroupParticipantCall(
+        groupIdHex: String,
+        sessionIdHex: String,
+        peerIdB64: String,
+        hasVideo: Boolean,
+    ): DesktopCallStartResult {
+        return try {
+            logInfo("desktop group participant call start group=${groupIdHex.take(8)} peer=${shortPeerId(peerIdB64)} video=$hasVideo")
+            onCallEnded(peerIdB64 = peerIdB64)
+            val session = prepareSession(peerIdB64, hasVideo)
+            attachLocalTracks(session)
+            val offerSdp = createOffer(session, iceRestart = false)
+            val core = requireCore()
+            val callId = core.callInGroupRoom(
+                peerIdB64 = peerIdB64,
+                offerSdp = offerSdp,
+                groupIdHex = groupIdHex,
+                sessionIdHex = sessionIdHex,
+                hasVideo = hasVideo,
+            )
+            if (callId.isNullOrBlank()) {
+                onCallEnded(peerIdB64 = peerIdB64)
+                DesktopCallStartResult(error = "Не удалось дозвониться до участника группы.")
+            } else {
+                synchronized(sessionLock) {
+                    session.callId = callId
+                    session.hasVideo = hasVideo
+                    session.isOfferer = true
+                    peerIdByCallId[callId] = peerIdB64
+                }
+                flushBufferedLocalIce(callId, peerIdB64)
+                ensureWebRtcProxyRunning(callId, peerIdB64, hasVideo)
+                DesktopCallStartResult(callId = callId)
+            }
+        } catch (error: Throwable) {
+            logWarn("desktop group participant call failed peer=${shortPeerId(peerIdB64)}", error)
+            onCallEnded(peerIdB64 = peerIdB64)
+            DesktopCallStartResult(error = error.message ?: "Ошибка подключения участника группы.")
+        }
     }
 
     fun cycleVideoDevice(): Boolean {
@@ -331,6 +428,11 @@ class DesktopWebRtcBridge(
         sdpMLineIndex: Int,
     ) {
         if (candidate.isBlank()) return
+        val allowTurn = turnPrefsProvider().usesThirdPartyTurn
+        if (!isIpSafeIceCandidate(candidate, allowTurnRelay = allowTurn)) {
+            logDebug("desktop remote ICE candidate dropped by Anti-Deanon IP Shield")
+            return
+        }
         val iceCandidate = RTCIceCandidate(sdpMid ?: "0", sdpMLineIndex, candidate)
         val session = session(callIdHex = callIdHex, peerIdB64 = peerIdB64) ?: return
         synchronized(sessionLock) {
@@ -427,7 +529,10 @@ class DesktopWebRtcBridge(
 
         val audioModule = AudioDeviceModule().also { module ->
             val captureDevice = runCatching { MediaDevices.getDefaultAudioCaptureDevice() }.getOrNull()
-            captureDevice?.let(module::setRecordingDevice)
+            captureDevice?.let { device ->
+                module.setRecordingDevice(device)
+                currentAudioInputDescriptor = device.descriptor
+            }
             runCatching { MediaDevices.getDefaultAudioRenderDevice() }.getOrNull()?.let { device ->
                 module.setPlayoutDevice(device)
                 currentAudioOutputDescriptor = device.descriptor
@@ -446,26 +551,40 @@ class DesktopWebRtcBridge(
     }
 
     private fun createPeerConnection(peerIdB64: String): RTCPeerConnection {
+        val prefs = turnPrefsProvider()
+        val allowTurn = prefs.usesThirdPartyTurn
         val config = RTCConfiguration().apply {
-            val directAllowed = requireCoreOrNull()?.isPeerDirectP2PAllowed(peerIdB64) ?: false
-            if (!directAllowed) {
-                iceTransportPolicy = RTCIceTransportPolicy.RELAY
-                logDebug("desktop WebRTC enforcing Relay-Only for peer=${shortPeerId(peerIdB64)}")
+            // Anti-Deanon IP Shield v2: keep iceTransportPolicy = ALL so the injected
+            // 127.0.0.1 local Iroh proxy host candidate works (previously RELAY dropped it!),
+            // while default iceServers = [] and strict IP-safe ICE filtering strips every
+            // non-loopback host/srflx/prflx candidate on both send and receive.
+            iceTransportPolicy = RTCIceTransportPolicy.ALL
+            if (prefs.customTurnUrl.isNotBlank()) {
+                iceServers.add(
+                    RTCIceServer().apply {
+                        urls.add(prefs.customTurnUrl)
+                        if (prefs.customTurnUsername.isNotBlank()) this.username = prefs.customTurnUsername
+                        if (prefs.customTurnCredential.isNotBlank()) this.password = prefs.customTurnCredential
+                    }
+                )
             }
-            iceServers.addAll(STUN_SERVERS.map { url ->
-                RTCIceServer().apply { urls.add(url) }
-            })
-            iceServers.addAll(TURN_SERVERS.map { (url, username, password) ->
-                RTCIceServer().apply {
-                    urls.add(url)
-                    this.username = username
-                    this.password = password
-                }
-            })
+            if (prefs.allowPublicTurnFallback) {
+                iceServers.addAll(OPT_IN_PUBLIC_TURN_SERVERS.map { (url, username, password) ->
+                    RTCIceServer().apply {
+                        urls.add(url)
+                        this.username = username
+                        this.password = password
+                    }
+                })
+            }
         }
 
         return checkNotNull(factory).createPeerConnection(config, object : PeerConnectionObserver {
             override fun onIceCandidate(candidate: RTCIceCandidate) {
+                if (!isIpSafeIceCandidate(candidate.sdp, allowTurnRelay = allowTurn)) {
+                    logDebug("desktop local ICE candidate stripped by Anti-Deanon IP Shield")
+                    return
+                }
                 val session = session(peerIdB64 = peerIdB64) ?: return
                 val callId = session.callId
                 if (callId.isNullOrBlank()) {
@@ -504,16 +623,24 @@ class DesktopWebRtcBridge(
                 val session = session(peerIdB64 = peerIdB64) ?: return
                 logInfo("desktop ICE connection state peer=${shortPeerId(peerIdB64)} state=$state")
                 when (state) {
+                    RTCIceConnectionState.CONNECTED,
+                    RTCIceConnectionState.COMPLETED -> {
+                        updateVideoState { copy(isReconnecting = false) }
+                    }
                     RTCIceConnectionState.FAILED -> {
                         logWarn("desktop ICE failed; restarting peer=${shortPeerId(peerIdB64)}")
+                        updateVideoState { copy(isReconnecting = true) }
                         session.peerConnection.restartIce()
                     }
-                    RTCIceConnectionState.DISCONNECTED -> scope.launch {
-                        delay(2_000L)
-                        val liveSession = session(peerIdB64 = peerIdB64)
-                        if (liveSession?.peerConnection?.iceConnectionState == RTCIceConnectionState.DISCONNECTED) {
-                            logWarn("desktop ICE still disconnected; restarting peer=${shortPeerId(peerIdB64)}")
-                            liveSession.peerConnection.restartIce()
+                    RTCIceConnectionState.DISCONNECTED -> {
+                        updateVideoState { copy(isReconnecting = true) }
+                        scope.launch {
+                            delay(2_000L)
+                            val liveSession = session(peerIdB64 = peerIdB64)
+                            if (liveSession?.peerConnection?.iceConnectionState == RTCIceConnectionState.DISCONNECTED) {
+                                logWarn("desktop ICE still disconnected; restarting peer=${shortPeerId(peerIdB64)}")
+                                liveSession.peerConnection.restartIce()
+                            }
                         }
                     }
 
@@ -1048,11 +1175,18 @@ class DesktopWebRtcBridge(
             ?: devices.firstOrNull()?.also { currentAudioOutputDescriptor = it.descriptor }
     }
 
+    private fun currentAudioInputDevice(devices: List<AudioDevice>): AudioDevice? {
+        return devices.firstOrNull { it.descriptor == currentAudioInputDescriptor }
+            ?: devices.firstOrNull()?.also { currentAudioInputDescriptor = it.descriptor }
+    }
+
     private fun refreshDeviceState() {
         val devices = loadVideoDevices()
         val screens = availableScreenSources()
         val playoutDevices = runCatching { audioDeviceModule?.getPlayoutDevices().orEmpty() }.getOrElse { emptyList() }
+        val recordingDevices = runCatching { audioDeviceModule?.getRecordingDevices().orEmpty() }.getOrElse { emptyList() }
         val currentAudioDevice = currentAudioOutputDevice(playoutDevices)
+        val currentInputDevice = currentAudioInputDevice(recordingDevices)
         val activeVideoLabel = when (currentVideoSourceKind) {
             LocalVideoSourceKind.SCREEN -> currentScreenSourceTitle ?: screens.firstOrNull()?.title ?: "Экран"
             LocalVideoSourceKind.CAMERA -> devices.getOrNull(currentVideoDeviceIndex)?.name
@@ -1065,7 +1199,11 @@ class DesktopWebRtcBridge(
                 isScreenSharing = currentVideoSourceKind == LocalVideoSourceKind.SCREEN,
                 activeVideoSourceLabel = activeVideoLabel,
                 activeAudioOutputLabel = currentAudioDevice?.name,
+                activeAudioInputLabel = currentInputDevice?.name,
                 audioOutputCount = playoutDevices.size,
+                audioInputCount = recordingDevices.size,
+                audioOutputDevices = playoutDevices.map { it.name },
+                audioInputDevices = recordingDevices.map { it.name },
             )
         }
     }

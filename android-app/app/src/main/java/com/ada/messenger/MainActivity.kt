@@ -14,6 +14,7 @@ import androidx.appcompat.app.AppCompatDelegate
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.os.LocaleListCompat
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
+import androidx.core.view.WindowCompat
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -21,6 +22,9 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.unit.dp
+import com.ada.messenger.ui.theme.adaColors
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
@@ -85,6 +89,8 @@ class MainActivity : AppCompatActivity() {
         const val EXTRA_CALL_PEER      = "ada_call_peer"
         const val EXTRA_CALL_VIDEO     = "ada_call_video"
         const val EXTRA_ANSWER_NOW     = "ada_answer_now"
+        const val EXTRA_INTERNAL_AUTH  = "ada_internal_intent_auth"
+        internal val INTERNAL_INTENT_TOKEN: String = java.util.UUID.randomUUID().toString()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -104,29 +110,13 @@ class MainActivity : AppCompatActivity() {
         // message content and QR codes, unless user allowed it.
         appLock = com.ada.messenger.core.AppLockManager(applicationContext)
         
-        // Auto-Wipe check (Roadmap 2.0 Self-Destruct feature)
-        val now = System.currentTimeMillis()
-        val lastActive = appLock.lastActiveMs
-        val wipeDays = appLock.autoWipeDays
-        if (wipeDays > 0) {
-            val maxInactivityMs = wipeDays * 86400000L
-            if (now - lastActive > maxInactivityMs) {
-                Log.w(TAG, "Self-Destruct Triggered: Inactive for more than $wipeDays days.")
-                appLock.resetFailedPinAttempts()
-                // executeKillCode usually exists in ViewModel, we can just delete files here or call a helper
-                appLock.disableCleanPin()
-                appLock.disableKillPin()
-                appLock.disablePin()
-                appLock.clearLegacyQuickUnlockState()
-                val dataDir = applicationContext.filesDir
-                dataDir.deleteRecursively()
-                val prefsDir = java.io.File(applicationContext.applicationInfo.dataDir, "shared_prefs")
-                prefsDir.deleteRecursively()
-                finishAffinity()
-                stopService(Intent(this, com.ada.messenger.service.AdaForegroundService::class.java))
-                System.exit(0)
-                return
-            }
+        // Auto-Wipe check (monotonic clock + BOOT_COUNT immune to clock rollback)
+        if (appLock.isAutoWipeDue()) {
+            Log.w(TAG, "Self-Destruct Triggered: inactivity threshold exceeded (${appLock.autoWipeDays} days).")
+            com.ada.messenger.core.SecureWipeManager.wipeEverythingAndExit(
+                context = applicationContext,
+                activity = this,
+            )
         }
         
         applyScreenshotPolicy()
@@ -186,37 +176,42 @@ class MainActivity : AppCompatActivity() {
                 themeMode = themeMode.value,
                 dynamicColor = dynamicColor.value,
             ) {
+                val view = LocalView.current
+                val isDark = MaterialTheme.adaColors.isDark
+                SideEffect {
+                    val controller = WindowCompat.getInsetsController(window, view)
+                    controller.isAppearanceLightStatusBars = !isDark
+                    controller.isAppearanceLightNavigationBars = !isDark
+                }
                 Surface(
                     modifier = Modifier.fillMaxSize(),
-                    color = Color.Transparent,
+                    color = MaterialTheme.colorScheme.background,
                 ) {
-                    AdaHexBackground {
-                        AppNavigation(
-                            viewModel = sharedViewModel,
-                            onThemeModeChange = { mode ->
-                                themeMode.value = mode
-                                themePrefs.edit().putString("theme_mode", mode.name).apply()
-                            },
-                            onDynamicColorChange = { enabled ->
-                                dynamicColor.value = enabled
-                                themePrefs.edit().putBoolean("dynamic_color", enabled).apply()
-                            },
-                            currentThemeMode = themeMode.value,
-                            currentDynamicColor = dynamicColor.value,
-                            currentLocaleTag = localeTag.value,
-                            onLocaleChange = { tag ->
-                                localeTag.value = tag
-                                themePrefs.edit().putString("locale_tag", tag).apply()
-                                val locales = if (tag.isEmpty()) {
-                                    LocaleListCompat.getEmptyLocaleList()
-                                } else {
-                                    LocaleListCompat.forLanguageTags(tag)
-                                }
-                                AppCompatDelegate.setApplicationLocales(locales)
-                            },
-                            onScreenshotPolicyChange = { applyScreenshotPolicy() },
-                        )
-                    }
+                    AppNavigation(
+                        viewModel = sharedViewModel,
+                        onThemeModeChange = { mode ->
+                            themeMode.value = mode
+                            themePrefs.edit().putString("theme_mode", mode.name).apply()
+                        },
+                        onDynamicColorChange = { enabled ->
+                            dynamicColor.value = enabled
+                            themePrefs.edit().putBoolean("dynamic_color", enabled).apply()
+                        },
+                        currentThemeMode = themeMode.value,
+                        currentDynamicColor = dynamicColor.value,
+                        currentLocaleTag = localeTag.value,
+                        onLocaleChange = { tag ->
+                            localeTag.value = tag
+                            themePrefs.edit().putString("locale_tag", tag).apply()
+                            val locales = if (tag.isEmpty()) {
+                                LocaleListCompat.getEmptyLocaleList()
+                            } else {
+                                LocaleListCompat.forLanguageTags(tag)
+                            }
+                            AppCompatDelegate.setApplicationLocales(locales)
+                        },
+                        onScreenshotPolicyChange = { applyScreenshotPolicy() },
+                    )
                 }
             }
         }
@@ -233,7 +228,7 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         Log.d(TAG, "onResume")
         applyScreenshotPolicy()
-        appLock.lastActiveMs = System.currentTimeMillis()
+        appLock.recordActivity()
         
         if (::sharedViewModel.isInitialized && sharedViewModel.core != null) {
             sharedViewModel.core?.setAppBackgroundState(false)
@@ -296,6 +291,13 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
+        // ── ada://node-bundle?data=... — user/community nodes & relays bundle ──
+        if (uri?.scheme == "ada" && uri.host == "node-bundle") {
+            sharedViewModel.queuePendingNodeBundle(uri.toString())
+            intent.data = null
+            return
+        }
+
         if (uri?.scheme == "ada" && uri.host == "call") {
             sharedViewModel.queueGroupCallDeepLink(uri.toString())
             intent.data = null
@@ -327,26 +329,37 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
+        // Stage 2.1: Authenticate internal notification extras using per-process secret token
+        // so external apps cannot spoof EXTRA_OPEN_CALL / EXTRA_ANSWER_NOW / EXTRA_OPEN_CONV.
+        val internalAuthOk = intent?.getStringExtra(EXTRA_INTERNAL_AUTH) == INTERNAL_INTENT_TOKEN
+        intent?.removeExtra(EXTRA_INTERNAL_AUTH)
+
         // Conversation deep-link
         val convId = intent?.getStringExtra(EXTRA_OPEN_CONV)
         if (convId != null) {
-            val convName = intent.getStringExtra(EXTRA_OPEN_CONV_NAME) ?: "Chat"
-            Log.i(TAG, "deep-link from notification: conv=$convId name=$convName")
-            sharedViewModel.openFromNotification(convId, convName)
             intent.removeExtra(EXTRA_OPEN_CONV)
+            if (!internalAuthOk) {
+                Log.w(TAG, "Rejected unauthenticated external EXTRA_OPEN_CONV intent")
+                return
+            }
+            val convName = intent.getStringExtra(EXTRA_OPEN_CONV_NAME) ?: "Chat"
+            sharedViewModel.openFromNotification(convId, convName)
             return
         }
         // Incoming call deep-link (from background notification)
         val openCall = intent?.getBooleanExtra(EXTRA_OPEN_CALL, false) ?: false
         if (openCall) {
+            intent?.removeExtra(EXTRA_OPEN_CALL)
+            intent?.removeExtra(EXTRA_ANSWER_NOW)
+            if (!internalAuthOk) {
+                Log.w(TAG, "Rejected unauthenticated external EXTRA_OPEN_CALL intent")
+                return
+            }
             val callId    = intent?.getStringExtra(EXTRA_CALL_ID) ?: ""
             val peer      = intent?.getStringExtra(EXTRA_CALL_PEER) ?: ""
             val video     = intent?.getBooleanExtra(EXTRA_CALL_VIDEO, false) ?: false
             val answerNow = intent?.getBooleanExtra(EXTRA_ANSWER_NOW, false) ?: false
-            Log.i(TAG, "deep-link incoming call: id=$callId peer=${peer.take(12)} video=$video answerNow=$answerNow")
             sharedViewModel.openFromCallNotification(callId, peer, video, answerNow)
-            intent?.removeExtra(EXTRA_OPEN_CALL)
-            intent?.removeExtra(EXTRA_ANSWER_NOW)
         }
     }
 }
@@ -377,16 +390,12 @@ fun AppNavigation(
         }
     }
 
-    // Choose start screen
-    // L1: If pattern-only and the user unlocked recently, skip directly to main
-    val PATTERN_GRACE_MS = 5 * 60 * 1000L // 5 minutes
+    // Stage 2.1: Never skip auth on cold start (fixes cold-start & clock-rollback grace bypass)
+    // and enforce periodic full pattern re-verification (default every 7 days).
     val startDestination = when {
         !viewModel.hasStoredIdentity() -> "pattern_register"
-        viewModel.appLock.isPinEnabled -> "quick_unlock"
-        else -> {
-            val elapsed = System.currentTimeMillis() - viewModel.appLock.lastUnlockMs
-            if (elapsed < PATTERN_GRACE_MS) "main" else "pattern_login"
-        }
+        viewModel.appLock.isPinEnabled && !viewModel.appLock.isPatternRecheckDue() -> "quick_unlock"
+        else -> "pattern_login"
     }
     Log.i(TAG, "AppNavigation start: startDestination=$startDestination")
 
@@ -397,36 +406,44 @@ fun AppNavigation(
     val pendingCall by viewModel.pendingNavCall.collectAsState()
     val pendingOpenCallScreen by viewModel.pendingOpenCallScreen.collectAsState()
     val isInitialized by viewModel.initialized.collectAsState()
+    val isCleanMode by viewModel.isCleanMode.collectAsState()
     val lifecycleOwner = LocalLifecycleOwner.current
     val currentBackStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = currentBackStackEntry?.destination?.route
-    val appLockEnabled = viewModel.appLock.isPinEnabled
+    val authRoutes = remember {
+        setOf("quick_unlock", "quick_reauth", "pattern_login", "pattern_reauth", "pattern_register")
+    }
     var requireReauthOnForeground by rememberSaveable { mutableStateOf(false) }
-    var lastStopTimeMs by rememberSaveable { mutableStateOf(0L) }
-    // L1: grace period — don't demand PIN if the app was only backgrounded briefly
-    val PIN_LOCK_GRACE_MS = 30_000L // 30 seconds
+    var lastStopMonoMs by rememberSaveable { mutableStateOf(0L) }
+    val LOCK_GRACE_MS = 30_000L // 30s monotonic brief-background grace
 
-    DisposableEffect(lifecycleOwner, isInitialized, appLockEnabled) {
+    DisposableEffect(lifecycleOwner, isInitialized, isCleanMode) {
         val observer = LifecycleEventObserver { _, event ->
+            val hasIdentity = viewModel.hasStoredIdentity()
             when (event) {
                 Lifecycle.Event.ON_STOP -> {
                     val activity = context as? Activity
-                    if (activity?.isChangingConfigurations != true && isInitialized && appLockEnabled) {
-                        lastStopTimeMs = System.currentTimeMillis()
+                    // Stage 2.1: Auto-lock applies to BOTH PIN and pattern-only users
+                    if (activity?.isChangingConfigurations != true && isInitialized && hasIdentity && !isCleanMode) {
+                        lastStopMonoMs = android.os.SystemClock.elapsedRealtime()
                         requireReauthOnForeground = true
                     }
                 }
 
                 Lifecycle.Event.ON_START -> {
-                    if (requireReauthOnForeground && isInitialized && appLockEnabled) {
+                    if (requireReauthOnForeground && isInitialized && hasIdentity && !isCleanMode) {
                         requireReauthOnForeground = false
-                        val elapsed = System.currentTimeMillis() - lastStopTimeMs
-                        // Skip lock for incoming calls or brief background stays
-                        val hasIncomingCall = viewModel.incomingCall.value != null ||
-                            viewModel.pendingNavCall.value != null
-                        if (elapsed > PIN_LOCK_GRACE_MS && !hasIncomingCall) {
-                            if (currentRoute != "quick_reauth" && currentRoute != "pattern_reauth") {
-                                navController.navigate("quick_reauth") { launchSingleTop = true }
+                        val nowMono = android.os.SystemClock.elapsedRealtime()
+                        val elapsed = nowMono - lastStopMonoMs
+                        val hasActiveCall = viewModel.incomingCall.value != null
+                        if ((elapsed < 0L || elapsed > LOCK_GRACE_MS) && !hasActiveCall) {
+                            if (currentRoute !in authRoutes) {
+                                val target = if (viewModel.appLock.isPinEnabled && !viewModel.appLock.isPatternRecheckDue()) {
+                                    "quick_reauth"
+                                } else {
+                                    "pattern_reauth"
+                                }
+                                navController.navigate(target) { launchSingleTop = true }
                             }
                         }
                     }
@@ -439,16 +456,16 @@ fun AppNavigation(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    LaunchedEffect(incomingCallGlobal) {
-        if (incomingCallGlobal != null) {
-            // Only navigate if we are not already on the call screen
+    LaunchedEffect(incomingCallGlobal, currentRoute, isInitialized) {
+        if (incomingCallGlobal != null && isInitialized && currentRoute !in authRoutes) {
             if (currentRoute != "call") {
                 navController.navigate("call") { launchSingleTop = true }
             }
         }
     }
 
-    LaunchedEffect(pendingCall, pendingOpenCallScreen) {
+    LaunchedEffect(pendingCall, pendingOpenCallScreen, currentRoute, isInitialized) {
+        if (!isInitialized || currentRoute in authRoutes) return@LaunchedEffect
         if (pendingCall != null) {
             viewModel.clearPendingCallNav()
             if (currentRoute != "call") {
@@ -462,10 +479,10 @@ fun AppNavigation(
         }
     }
 
-    LaunchedEffect(pendingNav, currentRoute) {
+    LaunchedEffect(pendingNav, currentRoute, isInitialized) {
         val (cid, name) = pendingNav ?: return@LaunchedEffect
         // Do not bypass any authentication screen — wait until the user completes login
-        if (currentRoute in setOf("quick_unlock", "quick_reauth", "pattern_login", "pattern_reauth", "pattern_register")) {
+        if (!isInitialized || currentRoute in authRoutes) {
             return@LaunchedEffect
         }
         viewModel.clearPendingNav()
@@ -497,109 +514,135 @@ fun AppNavigation(
 
         // ── Pattern registration (first launch) ─────────────────────────────
         composable("pattern_register") {
-            PatternRegistrationScreen(
-                viewModel = viewModel,
-                onFinished = {
-                    navController.navigate("main") {
-                        popUpTo("pattern_register") { inclusive = true }
-                    }
-                },
-                onImportRecovery = {
-                    navController.navigate("recovery_import")
-                },
-            )
+            AdaHexBackground {
+                PatternRegistrationScreen(
+                    viewModel = viewModel,
+                    onFinished = {
+                        navController.navigate("main") {
+                            popUpTo("pattern_register") { inclusive = true }
+                        }
+                    },
+                    onImportRecovery = {
+                        navController.navigate("recovery_import")
+                    },
+                )
+            }
         }
 
         // ── PIN quick unlock ─────────────────────────────────────────────────
         composable("quick_unlock") {
-            PinLoginScreen(
-                viewModel = viewModel,
-                onSuccess = {
-                    viewModel.appLock.lastUnlockMs = System.currentTimeMillis()
-                    navController.navigate("main") {
-                        popUpTo("quick_unlock") { inclusive = true }
-                    }
-                },
-                onUsePattern = {
-                    navController.navigate("pattern_login") {
-                        popUpTo("quick_unlock") { inclusive = true }
-                    }
-                },
-            )
+            AdaHexBackground {
+                PinLoginScreen(
+                    viewModel = viewModel,
+                    onSuccess = {
+                        viewModel.appLock.lastUnlockMs = System.currentTimeMillis()
+                        navController.navigate("main") {
+                            popUpTo("quick_unlock") { inclusive = true }
+                        }
+                    },
+                    onUsePattern = {
+                        navController.navigate("pattern_login") {
+                            popUpTo("quick_unlock") { inclusive = true }
+                        }
+                    },
+                    onEnterCleanMode = {
+                        navController.navigate("main") {
+                            popUpTo(0) { inclusive = true }
+                        }
+                    },
+                )
+            }
         }
 
         composable("quick_reauth") {
-            PinLoginScreen(
-                viewModel = viewModel,
-                reauthMode = true,
-                onSuccess = {
-                    viewModel.appLock.lastUnlockMs = System.currentTimeMillis()
-                    if (!navController.popBackStack()) {
-                        navController.navigate("main") { launchSingleTop = true }
-                    }
-                },
-                onUsePattern = {
-                    navController.navigate("pattern_reauth") {
-                        popUpTo("quick_reauth") { inclusive = true }
-                    }
-                },
-            )
+            AdaHexBackground {
+                PinLoginScreen(
+                    viewModel = viewModel,
+                    reauthMode = true,
+                    onSuccess = {
+                        viewModel.appLock.lastUnlockMs = System.currentTimeMillis()
+                        if (!navController.popBackStack()) {
+                            navController.navigate("main") { launchSingleTop = true }
+                        }
+                    },
+                    onUsePattern = {
+                        navController.navigate("pattern_reauth") {
+                            popUpTo("quick_reauth") { inclusive = true }
+                        }
+                    },
+                    onEnterCleanMode = {
+                        navController.navigate("main") {
+                            popUpTo(0) { inclusive = true }
+                        }
+                    },
+                )
+            }
         }
 
         // ── Pattern login (fallback) ──────────────────────────────────────────
         composable("pattern_login") {
-            PatternLoginScreen(
-                viewModel = viewModel,
-                onSuccess = {
-                    viewModel.appLock.lastUnlockMs = System.currentTimeMillis()
-                    navController.navigate("main") {
-                        popUpTo("pattern_login") { inclusive = true }
-                    }
-                },
-                onForgot = {
-                    navController.navigate("pattern_register") {
-                        popUpTo("pattern_login") { inclusive = true }
-                    }
-                },
-            )
+            AdaHexBackground {
+                PatternLoginScreen(
+                    viewModel = viewModel,
+                    onSuccess = {
+                        viewModel.appLock.lastUnlockMs = System.currentTimeMillis()
+                        viewModel.appLock.recordPatternVerified()
+                        navController.navigate("main") {
+                            popUpTo("pattern_login") { inclusive = true }
+                        }
+                    },
+                    onForgot = {
+                        navController.navigate("pattern_register") {
+                            popUpTo("pattern_login") { inclusive = true }
+                        }
+                    },
+                )
+            }
         }
 
         composable("pattern_reauth") {
-            PatternLoginScreen(
-                viewModel = viewModel,
-                reauthMode = true,
-                onSuccess = {
-                    viewModel.appLock.lastUnlockMs = System.currentTimeMillis()
-                    if (!navController.popBackStack()) {
-                        navController.navigate("main") { launchSingleTop = true }
-                    }
-                },
-                onForgot = null,
-            )
+            AdaHexBackground {
+                PatternLoginScreen(
+                    viewModel = viewModel,
+                    reauthMode = true,
+                    onSuccess = {
+                        viewModel.appLock.lastUnlockMs = System.currentTimeMillis()
+                        viewModel.appLock.recordPatternVerified()
+                        if (!navController.popBackStack()) {
+                            navController.navigate("main") { launchSingleTop = true }
+                        }
+                    },
+                    onForgot = null,
+                )
+            }
         }
 
         composable("recovery_import") {
-            RecoveryImportScreen(
-                viewModel = viewModel,
-                onBack = { navController.popBackStack() },
-                onImported = {
-                    navController.navigate("pattern_login") {
-                        popUpTo("recovery_import") { inclusive = true }
-                    }
-                },
-            )
+            AdaHexBackground {
+                RecoveryImportScreen(
+                    viewModel = viewModel,
+                    onBack = { navController.popBackStack() },
+                    onImported = {
+                        navController.navigate("pattern_login") {
+                            popUpTo("recovery_import") { inclusive = true }
+                        }
+                    },
+                )
+            }
         }
 
         // ── Legacy onboarding (nickname-only, kept for compatibility) ─────────
         composable("onboarding") {
-            OnboardingScreen(
-                viewModel = viewModel,
-                onIdentityCreated = {
-                    navController.navigate("main") {
-                        popUpTo("onboarding") { inclusive = true }
-                    }
-                },
-            )
+            AdaHexBackground {
+                OnboardingScreen(
+                    viewModel = viewModel,
+                    onIdentityCreated = {
+                        navController.navigate("main") {
+                            popUpTo("onboarding") { inclusive = true }
+                        }
+                    },
+                )
+            }
         }
         composable("main") {
             // Auto-navigate to call screen when an incoming call arrives in foreground
@@ -646,6 +689,11 @@ fun AppNavigation(
                     // ada:// contact cards shared in chat open the add-contact flow.
                     val uri = android.net.Uri.parse(url)
                     when {
+                        uri.scheme == "ada" && uri.host == "node-bundle" -> {
+                            if (viewModel.queuePendingNodeBundle(url)) {
+                                navController.navigate("bridge") { launchSingleTop = true }
+                            }
+                        }
                         uri.scheme == "ada" && uri.host == "bridge-manifest" -> {
                             if (viewModel.importBridgeManifestFromText(
                                     url,
@@ -729,6 +777,7 @@ fun AppNavigation(
                 patternCells         = viewModel.lastPatternCells,
                 onBack               = { navController.popBackStack() },
                 onLinkDesktop        = { navController.navigate("desktop_link") },
+                onOpenNodesAndRelays = { navController.navigate("bridge") },
                 currentThemeMode     = currentThemeMode,
                 currentDynamicColor  = currentDynamicColor,
                 onThemeModeChange    = onThemeModeChange,
@@ -750,6 +799,11 @@ fun AppNavigation(
             QrScannerScreen(
                 onResult = { raw ->
                     Log.i(TAG, "QR scanned, raw length=${raw.length}")
+                    if (viewModel.queuePendingNodeBundle(raw)) {
+                        navController.popBackStack()
+                        navController.navigate("bridge") { launchSingleTop = true }
+                        return@QrScannerScreen
+                    }
                     if (viewModel.importBridgeManifestFromText(
                             raw,
                             sourceHint = context.getString(R.string.bridge_manifest_import_source_qr),
@@ -777,6 +831,58 @@ fun AppNavigation(
                 },
             )
         }
+    }
+
+    // Step 1.2: Explicit confirmation dialog for external/key-bearing bridge manifest imports
+    // (Intent / QR / chat links) — eliminates silent foreign publisher key pinning.
+    val pendingManifest by viewModel.pendingManifestConfirmation.collectAsState()
+    pendingManifest?.let { pending ->
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { viewModel.dismissPendingBridgeManifestImport() },
+            title = { androidx.compose.material3.Text("Подтвердить импорт манифеста мостов") },
+            text = {
+                androidx.compose.foundation.layout.Column(
+                    verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp),
+                ) {
+                    androidx.compose.material3.Text("Источник: ${pending.noticeLabel}")
+                    pending.manifestUrl?.let { url ->
+                        androidx.compose.material3.Text("HTTPS URL: $url")
+                    }
+                    if (!pending.trustedPublicKeyHex.isNullOrBlank()) {
+                        val fp = pending.trustedPublicKeyHex.let {
+                            if (it.length >= 16) "${it.take(8)}:${it.takeLast(8)}" else it
+                        }
+                        androidx.compose.material3.Text(
+                            text = "⚠️ Новый ключ издателя: $fp\nДоверяйте этому ключу только если вы получили его от проверенного оператора/сообщества.",
+                            color = androidx.compose.material3.MaterialTheme.colorScheme.error,
+                        )
+                    }
+                    if (pending.threshold > 1) {
+                        androidx.compose.material3.Text("Требуется кворум подписей: M=${pending.threshold}")
+                    }
+                    if (pending.previewBridges.isNotEmpty()) {
+                        androidx.compose.material3.Text(
+                            "Мосты (${pending.previewBridges.size}):\n" +
+                                pending.previewBridges.take(6).joinToString("\n") { "• $it" },
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                androidx.compose.material3.TextButton(
+                    onClick = { viewModel.confirmPendingBridgeManifestImport() },
+                ) {
+                    androidx.compose.material3.Text("Доверять и импортировать")
+                }
+            },
+            dismissButton = {
+                androidx.compose.material3.TextButton(
+                    onClick = { viewModel.dismissPendingBridgeManifestImport() },
+                ) {
+                    androidx.compose.material3.Text("Отмена")
+                }
+            },
+        )
     }
 }
 

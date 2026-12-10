@@ -33,6 +33,11 @@ try {
     $publicKey = (Get-Content $publicKeyPath -Raw).Trim()
     $fingerprint = (Get-Content $fingerprintPath -Raw).Trim()
 
+    # Production auto-lint: reject http://, localhost, and raw loopback addresses.
+    if ($BridgeHost -match '^http://' -or $BridgeHost -match '^(127\.|localhost|0\.0\.0\.0|::1)') {
+        throw "Production manifest lint failed: BridgeHost '$BridgeHost' must be a public HTTPS host (no http:// or loopback)."
+    }
+
     $manifestArgs = @(
         "-BridgeHost", $BridgeHost,
         "-FingerprintHex", $fingerprint,
@@ -50,6 +55,11 @@ try {
         $manifestArgs += "-NoRealtimeCalls"
     }
     & .\scripts\New-BridgeManifestPayload.ps1 @manifestArgs
+
+    $rawPayload = Get-Content $payloadPath -Raw
+    if ($rawPayload -match '"insecure"\s*:\s*true' -or $rawPayload -match 'http://') {
+        throw "Production manifest lint failed: payload contains insecure=true or http:// URL."
+    }
 
     $oldSeed = $env:ADA_BRIDGE_SIGNING_SEED
     try {

@@ -10,8 +10,8 @@ use ada_core::{
     bridge::{
         mailbox::{
             fresh_bridge_auth, recv_frame, register_challenge, send_frame,
-            verify_bridge_fingerprint, HttpAckRequest, HttpAckResponse, HttpPullRequest,
-            HttpPullResponse, HttpPushRequest, HttpPushResponse,
+            sign_bridge_identity_proof, verify_bridge_identity, HttpAckRequest, HttpAckResponse,
+            HttpPullRequest, HttpPullResponse, HttpPushRequest, HttpPushResponse,
         },
         manifest::{BridgeManifestPayload, ManifestBridgeEntry, SignedBridgeManifest},
         server::BridgeServerState,
@@ -232,10 +232,13 @@ async fn start_http_only_mailbox_bridge(signing_seed: [u8; 32]) -> HttpOnlyMailb
     let bind = listener
         .local_addr()
         .expect("http-only bridge listener should have a local address");
-    let signing_key = SigningKey::from_bytes(&signing_seed);
+    let signing_key = Arc::new(SigningKey::from_bytes(&signing_seed));
     let fingerprint = signing_key.verifying_key().to_bytes();
     let (tx, deliveries) = tokio::sync::mpsc::unbounded_channel();
     let fingerprint_for_handler = fingerprint;
+    let push_key = Arc::clone(&signing_key);
+    let pull_key = Arc::clone(&signing_key);
+    let ack_key = Arc::clone(&signing_key);
     let queue = Arc::new(tokio::sync::Mutex::new(Vec::<
         ada_core::bridge::BridgeEnvelope,
     >::new()));
@@ -250,6 +253,7 @@ async fn start_http_only_mailbox_bridge(signing_seed: [u8; 32]) -> HttpOnlyMailb
             axum::routing::post(move |axum::Json(request): axum::Json<HttpPushRequest>| {
                 let tx = tx.clone();
                 let queue = Arc::clone(&push_queue);
+                let key = Arc::clone(&push_key);
                 async move {
                     let mut guard = queue.lock().await;
                     if !guard
@@ -266,6 +270,7 @@ async fn start_http_only_mailbox_bridge(signing_seed: [u8; 32]) -> HttpOnlyMailb
                         disposition: ada_core::bridge::BridgePushDisposition::MailboxQueued,
                         queue_depth,
                         bridge_fingerprint: Some(fingerprint_for_handler),
+                        bridge_signature: sign_bridge_identity_proof(&key, &request.auth).ok(),
                     })
                 }
             }),
@@ -273,12 +278,14 @@ async fn start_http_only_mailbox_bridge(signing_seed: [u8; 32]) -> HttpOnlyMailb
         .route(
             "/mailbox/pull",
             axum::routing::post({
-                move |axum::Json(_request): axum::Json<HttpPullRequest>| {
+                move |axum::Json(request): axum::Json<HttpPullRequest>| {
                     let queue = Arc::clone(&pull_queue);
+                    let key = Arc::clone(&pull_key);
                     async move {
                         axum::Json(HttpPullResponse {
                             envelopes: queue.lock().await.clone(),
                             bridge_fingerprint: Some(fingerprint_for_handler),
+                            bridge_signature: sign_bridge_identity_proof(&key, &request.auth).ok(),
                         })
                     }
                 }
@@ -289,12 +296,14 @@ async fn start_http_only_mailbox_bridge(signing_seed: [u8; 32]) -> HttpOnlyMailb
             axum::routing::post({
                 move |axum::Json(request): axum::Json<HttpAckRequest>| {
                     let queue = Arc::clone(&ack_queue);
+                    let key = Arc::clone(&ack_key);
                     async move {
                         let mut guard = queue.lock().await;
                         guard.retain(|item| !request.message_ids.contains(&item.message_id));
                         axum::Json(HttpAckResponse {
                             remaining: guard.len() as u32,
                             bridge_fingerprint: Some(fingerprint_for_handler),
+                            bridge_signature: sign_bridge_identity_proof(&key, &request.auth).ok(),
                         })
                     }
                 }
@@ -369,7 +378,8 @@ async fn start_test_bridge(signing_seed: [u8; 32]) -> TestBridgeServer {
     .to_signed(&signing_key)
     .expect("test bridge manifest should sign");
 
-    let state = BridgeServerState::new(manifest, fingerprint, 128);
+    let state = BridgeServerState::new(manifest, signing_key, 128)
+        .with_ops_token("integration-test-ops-token");
     let handle = tokio::spawn(async move {
         state
             .serve(listener)
@@ -417,6 +427,8 @@ fn signed_manifest_json_unchecked(
     let manifest = SignedBridgeManifest {
         payload_json,
         signature_hex: hex::encode(signature.to_bytes()),
+        signatures: Vec::new(),
+        threshold: None,
     };
 
     (
@@ -520,9 +532,22 @@ async fn bridge_manifest_import_rejects_invalid_fields_without_replacing_existin
 }
 
 async fn bridge_ops_status(server: &TestBridgeServer) -> Value {
-    reqwest::get(format!("http://{}/ops/status", server.bind))
+    let client = reqwest::Client::new();
+    let unauth = client
+        .get(format!("http://{}/ops/status", server.bind))
+        .send()
+        .await
+        .expect("unauthenticated ops request should complete");
+    assert_eq!(unauth.status(), reqwest::StatusCode::NOT_FOUND);
+
+    client
+        .get(format!("http://{}/ops/status", server.bind))
+        .header("Authorization", "Bearer integration-test-ops-token")
+        .send()
         .await
         .expect("bridge ops request should succeed")
+        .error_for_status()
+        .expect("authenticated ops request should return 200")
         .json::<Value>()
         .await
         .expect("bridge ops JSON should parse")
@@ -685,10 +710,17 @@ async fn register_live_bridge_peer(
         .expect("bridge register response should arrive")
     {
         BridgeFrame::RegisterOk {
-            bridge_fingerprint, ..
+            bridge_fingerprint,
+            bridge_signature,
+            ..
         } => {
-            verify_bridge_fingerprint(&connected.bridge.fingerprint, &bridge_fingerprint)
-                .expect("bridge fingerprint should verify");
+            verify_bridge_identity(
+                &connected.bridge.fingerprint,
+                &bridge_fingerprint,
+                &auth,
+                bridge_signature.as_deref(),
+            )
+            .expect("bridge cryptographic identity proof should verify");
             connected
         }
         other => panic!("unexpected bridge register frame: {:?}", other),

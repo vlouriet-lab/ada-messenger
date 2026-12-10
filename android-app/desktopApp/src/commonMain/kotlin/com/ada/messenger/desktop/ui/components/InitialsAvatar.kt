@@ -11,6 +11,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -18,22 +19,31 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.ada.messenger.desktop.ui.theme.LocalDesktopColors
 
-private val avatarBackgroundColors = listOf(
-    Color(0xFF1565C0), // blue
-    Color(0xFF6A1B9A), // purple
-    Color(0xFFC62828), // red
-    Color(0xFF2E7D32), // green
-    Color(0xFFE65100), // orange
-    Color(0xFF00695C), // teal
-    Color(0xFF283593), // indigo
-    Color(0xFF558B2F), // lime green
+private data class DesktopMineralTone(val top: Color, val bottom: Color)
+
+private val editorialDesktopAvatarTones = listOf(
+    DesktopMineralTone(Color(0xFF336CC2), Color(0xFF245299)), // Sapphire
+    DesktopMineralTone(Color(0xFF248277), Color(0xFF1A635B)), // Spruce
+    DesktopMineralTone(Color(0xFF4D6282), Color(0xFF394B66)), // Slate Blue
+    DesktopMineralTone(Color(0xFFB85C49), Color(0xFF944434)), // Terracotta
+    DesktopMineralTone(Color(0xFF72508C), Color(0xFF593C70)), // Muted Plum
+    DesktopMineralTone(Color(0xFFA87A32), Color(0xFF876022)), // Warm Ochre
+    DesktopMineralTone(Color(0xFF2A7996), Color(0xFF1E5D75)), // Deep Ocean
+    DesktopMineralTone(Color(0xFF3F7E59), Color(0xFF2E6344)), // Forest Sage
 )
 
 fun avatarColorForName(name: String): Color {
-    if (name.isBlank()) return avatarBackgroundColors[0]
-    val index = kotlin.math.abs(name.fold(0) { acc, c -> acc * 31 + c.code }) % avatarBackgroundColors.size
-    return avatarBackgroundColors[index]
+    if (name.isBlank()) return editorialDesktopAvatarTones[0].top
+    val index = kotlin.math.abs(name.fold(0) { acc, c -> acc * 31 + c.code }) % editorialDesktopAvatarTones.size
+    return editorialDesktopAvatarTones[index].top
+}
+
+private fun avatarToneForName(name: String): DesktopMineralTone {
+    if (name.isBlank()) return editorialDesktopAvatarTones[0]
+    val index = kotlin.math.abs(name.fold(0) { acc, c -> acc * 31 + c.code }) % editorialDesktopAvatarTones.size
+    return editorialDesktopAvatarTones[index]
 }
 
 @Composable
@@ -44,33 +54,42 @@ fun InitialsAvatar(
     fontSize: TextUnit = 15.sp,
     isOnline: Boolean? = null,
 ) {
-    val initial = remember(name) {
-        name.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "?"
+    val initials = remember(name) {
+        val parts = name.trim().split(' ', '_', '-').filter { it.isNotBlank() }
+        val letters = parts.mapNotNull { w -> w.firstOrNull { it.isLetter() } }
+        when {
+            letters.size >= 2 -> "${letters[0].uppercaseChar()}${letters[1].uppercaseChar()}"
+            letters.size == 1 -> letters[0].uppercaseChar().toString()
+            else -> name.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "?"
+        }
     }
-    val bgColor = remember(name) { avatarColorForName(name) }
+    val tone = remember(name) { avatarToneForName(name) }
+    val brush = remember(tone) { Brush.verticalGradient(listOf(tone.top, tone.bottom)) }
+    val desktopColors = LocalDesktopColors.current
 
     Box(modifier = modifier.size(size)) {
         Box(
             modifier = Modifier
                 .size(size)
                 .clip(CircleShape)
-                .background(bgColor),
+                .background(brush),
             contentAlignment = Alignment.Center,
         ) {
             Text(
-                text = initial,
+                text = initials,
                 color = Color.White,
-                fontWeight = FontWeight.Bold,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = 0.4.sp,
                 fontSize = fontSize,
                 textAlign = TextAlign.Center,
+                maxLines = 1,
             )
         }
 
         if (isOnline != null) {
-            val dotSize = (size.value * 0.28f).dp
-            val borderBg = MaterialTheme.colorScheme.background
-            val dotColor = if (isOnline) Color(0xFF66BB6A) else Color(0xFF616161)
-            // Outer box acts as the border ring (uses background color to separate from avatar)
+            val dotSize = (size.value * 0.25f).coerceIn(9f, 13f).dp
+            val borderBg = desktopColors.conversationListBg
+            val dotColor = if (isOnline) desktopColors.onlineIndicator else MaterialTheme.colorScheme.outline
             Box(
                 modifier = Modifier
                     .size(dotSize + 3.dp)

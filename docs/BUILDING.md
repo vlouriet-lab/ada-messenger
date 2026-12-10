@@ -68,65 +68,59 @@ cd android-app
 
 ```bash
 cd ada-core
-cargo test --no-default-features --features mobile-dev
+# Fast local SQLite suite (desktop/dev):
+cargo test --no-default-features --features mobile-dev --lib --tests
+
+# Production SQLCipher suite (vendored OpenSSL, Linux / macOS / Windows with Perl):
+cargo test --no-default-features --features mobile --lib --tests
 ```
 
-### Windows: `audiopus_sys` / CMake fails to configure
+*(Note: the unused `opus` / `audiopus_sys` dependency and its CMake/vcpkg workarounds have been removed — `ada-core` builds cleanly with standard Rust + MSVC/NDK without vcpkg or `.cargo/config.toml` overrides.)*
 
-`ada-core` depends on `opus`, and `audiopus_sys` builds Opus's bundled sources
-through CMake. On a machine with **only Visual Studio 2026** installed this breaks
-before any ADA code compiles:
+## 5. Reproducible Builds & Author-Independent Verification
 
+ADA Messenger is designed so that **no user has to trust prebuilt binaries or the author's GitHub account**. Anyone can clone the repository from any Git mirror/fork, reproduce release builds from source, and verify `SHA256SUMS.txt`:
+
+- **No built-in self-updater & no external telemetry**: ADA intentionally omits any auto-update channel, Firebase/Crashlytics SDK, or central update server. Upgrades happen solely by installing a verified build or compiling from source.
+- **Fail-closed release signing**: `:app:assembleRelease` refuses to fall back to the Android debug keystore. Either provide your own keystore credentials in `android-app/local.properties` or pass `-Pada.allowUnsignedRelease=true` for an unsigned reproducible verification build.
+- **Deterministic build flags**:
+  ```bash
+  export SOURCE_DATE_EPOCH="$(git log -1 --pretty=%ct)"
+  export RUSTFLAGS="--remap-path-prefix=$PWD=/ada-src"
+  ```
+  Gradle subprojects enforce `isPreserveFileTimestamps = false` and `isReproducibleFileOrder = true` on all archive tasks (`android-app/build.gradle.kts`).
+- **Verifying release checksums**:
+  ```bash
+  sha256sum -c SHA256SUMS.txt
+  ```
+  On Windows PowerShell:
+  ```powershell
+  Get-FileHash .\ADA-Messenger-Setup-<tag>.exe -Algorithm SHA256
+  ```
+
+### Clean from-scratch Android release build (Linux)
+```bash
+export SOURCE_DATE_EPOCH="$(git log -1 --pretty=%ct)"
+export RUSTFLAGS="--remap-path-prefix=$PWD=/ada-src"
+
+# 1. Build Rust core with SQLCipher (mobile feature)
+cargo install cargo-ndk --version 4.1.2 --locked
+cd ada-core
+cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -o ../android-app/app/src/main/jniLibs \
+  build --features mobile --release
+cd ..
+
+# 2. Assemble release APK (with your own keystore in android-app/local.properties,
+#    or add -Pada.allowUnsignedRelease=true for an unsigned verification APK)
+cd android-app
+./gradlew :app:assembleRelease -Pada.skipNativeBuild=true --no-daemon
 ```
-CMake Error: Could not create named generator Visual Studio 18 2026
-```
 
-`cmake-rs` auto-detects the installed Visual Studio and asks for the VS 18 2026
-generator, but the standalone CMake on `PATH` (3.x, e.g. 3.29) predates that
-generator. The CMake bundled with Visual Studio 4.x does know it, but then Opus's
-`cmake_minimum_required(VERSION 2.8)` collides with CMake 4 removing pre-3.5
-compatibility. That is why CI avoids CMake entirely and installs Opus through
-vcpkg (`LIBOPUS_LIB_DIR` makes `audiopus_sys` skip CMake — see
-`.github/workflows/build-windows.yml`).
+## 6. Continuous integration
 
-The repository pins the generator in `.cargo/config.toml`:
-
-```toml
-[env]
-CMAKE_GENERATOR = "Ninja"
-```
-
-With that file in place, a plain `cargo test` invoked from the repository root
-works. Run cargo from the repository root or below: a crate-local
-`ada-core/.cargo/config.toml` is **not** read when Cargo is invoked with
-`--manifest-path ada-core/Cargo.toml`.
-
-If Ninja or the MSVC toolchain is not resolvable in your shell, fall back to an
-explicit single-config generator inside the Visual Studio developer environment:
-
-```powershell
-$env:CMAKE_GENERATOR = 'NMake Makefiles'
-$vs = (& "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath).Trim()
-$vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
-cmd /c "call ""$vcvars"" >nul 2>&1 && cargo test --manifest-path ada-core\Cargo.toml --no-default-features --features mobile-dev --lib"
-Remove-Item Env:CMAKE_GENERATOR
-```
-
-Notes:
-
-- An explicitly exported `CMAKE_GENERATOR` takes precedence over
-  `.cargo/config.toml` (`[env]` never overrides an already-set variable), which is
-  what keeps the fallback above usable.
-- `vcvars64.bat` supplies `nmake` and `cl`; without it CMake has no toolset.
-- `CMAKE_GENERATOR` must not carry a trailing space (do not write
-  `set CMAKE_GENERATOR=Ninja &&` inside a `cmd /c` string), or CMake reports
-  `Could not create named generator` for an otherwise valid name.
-- Once `audiopus_sys` has been built successfully the artifact is cached, and
-  later `cargo test` runs succeed without any of this.
-
-## 5. Continuous integration
-
-GitHub Actions builds and tests automatically:
-- `.github/workflows/build-android.yml` — Rust core, Android APK, tests, security audit.
-- `.github/workflows/build-windows.yml` — Windows installer.
-- `.github/workflows/publish-release.yml` — signs and publishes releases (uses repo secrets).
+All GitHub Actions workflows pin third-party Actions by full 40-character commit SHA and pin CLI tool versions (`cargo-ndk`, `cargo-audit`, `cargo-fuzz`, `nsis`):
+- `.github/workflows/build-android.yml` — Rust core (arm64/armv7/x86_64), SQLCipher (`--features mobile`) + `mobile-dev` tests, Android/Desktop JVM unit tests, Android 12 & 14 emulator instrumentation tests, `cf-workers` tests, blocking `cargo audit`, debug/quasiRelease APK.
+- `.github/workflows/build-windows.yml` — Desktop unit tests, Windows installer + `SHA256SUMS.txt` (read-only permissions on PRs).
+- `.github/workflows/release.yml` — Gated release pipeline: requires all Rust (including SQLCipher), Android/Desktop, Android instrumentation, `cf-workers`, and blocking `cargo audit` gates to pass before publishing signed APKs, Windows installer, and `SHA256SUMS.txt`.
+- `.github/workflows/codeql.yml` — Static security analysis (CodeQL) for Kotlin/Java, JavaScript/TypeScript, and Rust.
+- `.github/workflows/fuzz.yml` — Scheduled/manual `cargo-fuzz` (libFuzzer) across all 6 binary/protocol fuzz targets.

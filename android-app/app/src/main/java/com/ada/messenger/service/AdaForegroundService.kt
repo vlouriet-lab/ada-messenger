@@ -1,5 +1,6 @@
 package com.ada.messenger.service
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,6 +8,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
 import android.media.RingtoneManager
@@ -20,12 +22,15 @@ import android.os.PowerManager
 import android.util.Log
 import java.lang.ref.WeakReference
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.ada.messenger.MainActivity
 import com.ada.messenger.R
 import com.ada.messenger.core.AdaConfig
 import com.ada.messenger.core.AdaCore
 import com.ada.messenger.core.AdaCoreHolder
 import com.ada.messenger.core.AppLockManager
+import com.ada.messenger.core.BlockedPeersStore
+import com.ada.messenger.core.ContactAliasStore
 import com.ada.messenger.core.IdentityManager
 import org.json.JSONObject
 import kotlinx.coroutines.launch
@@ -80,16 +85,33 @@ class AdaForegroundService : Service() {
          */
         fun promoteToMediaProjection() {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
-            serviceRef?.get()?.promoteTypeInternal()
+            serviceRef?.get()?.setMediaProjectionActive(true)
         }
 
         /**
-         * Demote the foreground service type back to DATA_SYNC only after screen sharing ends.
+         * Demote the foreground service type after screen sharing ends.
          * No-op on API < Q (10).
          */
         fun demoteFromMediaProjection() {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
-            serviceRef?.get()?.demoteTypeInternal()
+            serviceRef?.get()?.setMediaProjectionActive(false)
+        }
+
+        /**
+         * Stage 5: Promote FGS type to include MICROPHONE (and CAMERA for video calls)
+         * so Android 14+ allows background call audio/video without silencing the mic.
+         */
+        fun promoteToActiveCall(hasVideo: Boolean) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+            serviceRef?.get()?.setActiveCallState(active = true, hasVideo = hasVideo)
+        }
+
+        /**
+         * Stage 5: Demote call-specific FGS types after the call terminates.
+         */
+        fun demoteFromActiveCall() {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+            serviceRef?.get()?.setActiveCallState(active = false, hasVideo = false)
         }
 
         /**
@@ -112,6 +134,9 @@ class AdaForegroundService : Service() {
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     @Volatile private var running = false
+    @Volatile private var mediaProjectionActive = false
+    @Volatile private var activeCallInProgress = false
+    @Volatile private var activeCallHasVideo = false
     private var serviceScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO)
     private var pollingJob: kotlinx.coroutines.Job? = null
     private var wakeLockRenewalJob: kotlinx.coroutines.Job? = null
@@ -250,11 +275,12 @@ class AdaForegroundService : Service() {
 
         Log.i(TAG, "onTaskRemoved — scheduling restart in 2s")
         val restartIntent = buildStartIntent(this, credentials.displayName, credentials.dataDir)
-        val pi = android.app.PendingIntent.getService(
-            this, 1,
-            restartIntent,
-            android.app.PendingIntent.FLAG_ONE_SHOT or android.app.PendingIntent.FLAG_IMMUTABLE,
-        )
+        val piFlags = android.app.PendingIntent.FLAG_ONE_SHOT or android.app.PendingIntent.FLAG_IMMUTABLE
+        val pi = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            android.app.PendingIntent.getForegroundService(this, 1, restartIntent, piFlags)
+        } else {
+            android.app.PendingIntent.getService(this, 1, restartIntent, piFlags)
+        }
         val am = getSystemService(android.app.AlarmManager::class.java)
         val triggerAt = android.os.SystemClock.elapsedRealtime() + 2_000L
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -336,33 +362,58 @@ class AdaForegroundService : Service() {
             networkCallback = null
         }
     }
-    // ── FGS type promotion for screen sharing ─────────────────────────────
+    // ── FGS type promotion for active calls & screen sharing ──────────────
 
-    /**
-     * Called just before ScreenCapturerAndroid is created. On Android 14+ the system
-     * validates that the FGS type includes MEDIA_PROJECTION before granting the token.
-     */
-    private fun promoteTypeInternal() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIF_ID_FOREGROUND,
-                buildForegroundNotification(),
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC or
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-            )
-            Log.d(TAG, "FGS type promoted to DATA_SYNC|MEDIA_PROJECTION")
-        }
+    private fun setMediaProjectionActive(active: Boolean) {
+        mediaProjectionActive = active
+        applyForegroundServiceTypes()
     }
 
-    /** Called after screen sharing stops — reverts to DATA_SYNC only. */
-    private fun demoteTypeInternal() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIF_ID_FOREGROUND,
-                buildForegroundNotification(),
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            )
-            Log.d(TAG, "FGS type demoted back to DATA_SYNC")
+    private fun setActiveCallState(active: Boolean, hasVideo: Boolean) {
+        activeCallInProgress = active
+        activeCallHasVideo = active && hasVideo
+        if (!active) {
+            mediaProjectionActive = false
+        }
+        applyForegroundServiceTypes()
+    }
+
+    /**
+     * Dynamically updates the foreground service type bitmask on API 29+.
+     * Checks runtime permissions on Android 14+ before adding MICROPHONE/CAMERA
+     * so missing optional permissions never trigger a SecurityException crash.
+     */
+    private fun applyForegroundServiceTypes() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        var fgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+        if (mediaProjectionActive) {
+            fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+        }
+        if (activeCallInProgress && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            }
+            if (activeCallHasVideo &&
+                ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+            }
+        }
+        runCatching {
+            startForeground(NOTIF_ID_FOREGROUND, buildForegroundNotification(), fgsType)
+            Log.d(TAG, "FGS types updated: mask=0x${fgsType.toString(16)}")
+        }.onFailure { err ->
+            Log.w(TAG, "FGS promotion failed (falling back to DATA_SYNC): ${err.message}")
+            runCatching {
+                startForeground(
+                    NOTIF_ID_FOREGROUND,
+                    buildForegroundNotification(),
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+                )
+            }
         }
     }
 
@@ -404,24 +455,47 @@ class AdaForegroundService : Service() {
         Log.d(TAG, "bg handleEvent type=$type")
         when (type) {
             "MessageReceived" -> {
-                // Use display_name if known, fall back to truncated peer_id
-                val senderName = obj.optString("sender_name", "").ifBlank {
-                    obj.optString("sender", "?").take(8) + "…"
+                val sender = obj.optString("sender", "")
+                if (sender.isEmpty()) return
+                if (BlockedPeersStore(this).isBlocked(sender)) {
+                    Log.d(TAG, "bg MessageReceived suppressed for blocked peer")
+                    return
+                }
+                val groupId = obj.optString("group_id", "").trim()
+                val convId = if (groupId.isNotEmpty()) "g:$groupId" else "d:$sender"
+                val alias = ContactAliasStore(this).getAlias(sender)
+                val senderName = alias ?: obj.optString("sender_name", "").ifBlank {
+                    sender.take(8) + "…"
+                }
+                val groupName = obj.optString("group_name", "").trim()
+                val notifTitle = if (groupId.isNotEmpty() && groupName.isNotEmpty()) {
+                    "$groupName · $senderName"
+                } else {
+                    senderName
                 }
                 val text = obj.optString("text", getString(R.string.notification_default_message)).let {
                     if (it.length > 80) it.take(80) + "…" else it
                 }
-                val sender = obj.optString("sender", "")
-                if (sender.isEmpty()) return
-                val convId = "d:$sender"
-                postMessageNotification(senderName, text, convId)
+                postMessageNotification(notifTitle, text, convId)
             }
             "IncomingCall" -> {
                 val callId   = obj.optString("call_id", "")
                 val peer     = obj.optString("peer", "Unknown")
+                if (BlockedPeersStore(this).isBlocked(peer)) {
+                    Log.d(TAG, "bg IncomingCall suppressed for blocked peer")
+                    return
+                }
                 val hasVideo = obj.optBoolean("has_video")
-                val label    = if (hasVideo) getString(R.string.notification_incoming_video_call) else getString(R.string.notification_incoming_audio_call)
-                postIncomingCallNotification(label, peer.take(20), callId, peer, hasVideo)
+                val groupId  = obj.optString("group_id", "").trim()
+                val alias    = ContactAliasStore(this).getAlias(peer)
+                val callerLabel = when {
+                    groupId.isNotEmpty() -> obj.optString("group_name", "").ifBlank {
+                        alias ?: peer.take(12)
+                    }
+                    else -> alias ?: obj.optString("sender_name", "").ifBlank { peer.take(12) }
+                }
+                val label = if (hasVideo) getString(R.string.notification_incoming_video_call) else getString(R.string.notification_incoming_audio_call)
+                postIncomingCallNotification(label, callerLabel, callId, peer, hasVideo)
             }
         }
     }
@@ -498,8 +572,10 @@ class AdaForegroundService : Service() {
 
     /** Post a message notification with a deep-link to the specific conversation. */
     private fun postMessageNotification(from: String, text: String, convId: String) {
+        if (AdaCoreHolder.isInCleanMode) return
         val showContent = appLockManager.notificationShowContent
         val deepLinkIntent = Intent(this, MainActivity::class.java).apply {
+            putExtra(MainActivity.EXTRA_INTERNAL_AUTH, MainActivity.INTERNAL_INTENT_TOKEN)
             putExtra(MainActivity.EXTRA_OPEN_CONV, convId)
             putExtra(MainActivity.EXTRA_OPEN_CONV_NAME, from)
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -574,7 +650,9 @@ class AdaForegroundService : Service() {
         peerIdB64: String,
         hasVideo: Boolean,
     ) {
+        if (AdaCoreHolder.isInCleanMode) return
         val callIntent = Intent(this, MainActivity::class.java).apply {
+            putExtra(MainActivity.EXTRA_INTERNAL_AUTH, MainActivity.INTERNAL_INTENT_TOKEN)
             putExtra(MainActivity.EXTRA_OPEN_CALL, true)
             putExtra(MainActivity.EXTRA_CALL_ID,   callIdHex)
             putExtra(MainActivity.EXTRA_CALL_PEER,  peerIdB64)
@@ -597,6 +675,7 @@ class AdaForegroundService : Service() {
         )
 
         val answerIntent = Intent(this, MainActivity::class.java).apply {
+            putExtra(MainActivity.EXTRA_INTERNAL_AUTH, MainActivity.INTERNAL_INTENT_TOKEN)
             putExtra(MainActivity.EXTRA_OPEN_CALL, true)
             putExtra(MainActivity.EXTRA_ANSWER_NOW, true)
             putExtra(MainActivity.EXTRA_CALL_ID,   callIdHex)

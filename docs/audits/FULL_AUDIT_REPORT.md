@@ -1,264 +1,61 @@
-# ПОЛНЫЙ АУДИТ ПРОЕКТА ADA MESSENGER
+# ПОЛНЫЙ ВНУТРЕННИЙ АУДИТ ПРОЕКТА ADA MESSENGER
 
-**Дата**: 13 мая 2026 (обновлено 14 мая 2026)  
-**Версия**: post-M-series + localization + iroh-only / bridge-mailbox baseline  
-**Охват**: Rust core (~12 000 LOC) + Android app (~9 000 LOC Kotlin, 34 файла)
-
----
-
-## РЕЗЮМЕ
-
-| Компонент | Готовность | Качество | Безопасность |
-|-----------|-----------|----------|-------------|
-| **Криптография (Rust)** | 100% | ★★★★★ | ★★★★★ |
-| **Messaging (Rust)** | 98% | ★★★★★ | ★★★★★ |
-| **Network/P2P (Rust)** | 92% | ★★★★☆ | ★★★★☆ |
-| **Storage (Rust)** | 90% | ★★★★☆ | ★★★★★ |
-| **FFI/JNI (Rust)** | 90% | ★★★☆☆ | ★★★★☆ |
-| **Identity (Rust)** | 100% | ★★★★★ | ★★★★★ |
-| **Группы (Rust)** | 85% | ★★★★☆ | ★★★★☆ |
-| **Звонки/Media (Rust + Android WebRTC)** | 65% MVP / group beta | ★★★☆☆ | ★★★☆☆ |
-| **Bridges/DPI (Rust)** | 75-90% по маршрутам | ★★★★☆ | ★★★★☆ |
-| **Тесты (Rust)** | 65% | ★★★★☆ | — |
-| **Android UI** | 95% | ★★★★★ | ★★★★★ |
-| **Android Core** | 95% | ★★★★★ | ★★★★★ |
-| **Android Security** | 97% | ★★★★★ | ★★★★★ |
-
-**Общая взвешенная готовность: ~90%**
+> **Дата ревизии:** Декабрь 2026 (после завершения Этапов 0–6 плана устранения уязвимостей)  
+> **Статус:** Внутренний инженерный аудит разработчиков. **Независимый внешний аудит ещё не проводился** — входной пакет готов в [CRYPTO_SPEC.md](CRYPTO_SPEC.md).  
+> **Охват:** `ada-core` (Rust), `android-app/app` (Android Kotlin/Compose), `android-app/desktopApp` (Windows Compose Multiplatform), `cf-workers/` (Cloudflare Workers), `.github/workflows/` (CI/CD Supply Chain).
 
 ---
 
-## 1. ВЫПОЛНЕННЫЕ ИСПРАВЛЕНИЯ
+## 1. РЕЗЮМЕ ПО ПОДСИСТЕМАМ
 
-### ✅ M-6 — ICE Restart (ИСПРАВЛЕНО)
-- **Проблема**: Отсутствовал `onIceRestartAnswer()` для offerer-стороны + нет explicit `IceRestart: true`.
-- **Файлы**: `WebRTCBridge.kt`, `CallManager.kt`, `AdaCoreViewModel.kt`
-- **Решение**: Добавлен метод `onIceRestartAnswer()`, event routing `IceRestartAnswer`, constraint `IceRestart: true` в `onRenegotiationNeeded`.
-
-### ✅ M-5 — Call State Machine (ИСПРАВЛЕНО)
-- **Проблема**: `state: String` в `ActiveCallInfo` — хрупкие сравнения.
-- **Файлы**: `AdaCoreViewModel.kt`, `CallManager.kt`, `CallScreen.kt`
-- **Решение**: Создан `enum class CallState { Initiating, Ringing, Connecting, Active, Reconnecting, Ended, Failed }` с `fromString()`. Все строки заменены на enum.
-
-### ✅ M-2 — Unstable LazyColumn Lambdas (ИСПРАВЛЕНО)
-- **Проблема**: Inline лямбды `onPlayVoice`, `onStopVoice`, `onLongPress` пересоздавались на каждый item.
-- **Файл**: `ChatScreen.kt`
-- **Решение**: Вынесены в `remember`-стабилизированные `val`-ы на уровне composable.
-
-### ✅ M-1 — Hardcoded Strings (ПОЛНОСТЬЮ ИСПРАВЛЕНО)
-- **Создан**: `res/values/strings.xml` (EN, дефолт) — 200+ строковых ресурсов
-- **Локализации**: `values-ru/` (RU), `values-es/` (ES), `values-fr/` (FR) — 200+ ресурсов каждая
-- **Обновлены**: Все экраны — `CallScreen`, `ChatScreen`, `GroupChatScreen`, `SettingsScreen`, `OnboardingScreen`, `PatternLoginScreen`, `PatternRegistrationScreen`, `PinLoginScreen` → `stringResource(R.string.*)`
-- **Кириллица в коде**: 0 (ноль) вхождений
-- **Добавлен**: Выбор языка в `SettingsScreen` с `AppCompatDelegate.setApplicationLocales()`
-- **Конфиг**: `locales_config.xml` (ru, en, es, fr), `AndroidManifest` → `localeConfig`
+| Компонент | Статус | Замечания по итогам Этапов 0–6 |
+| :--- | :---: | :--- |
+| **Криптография (`ada-core::crypto`)** | ✅ Готово | PQXDH (X25519 + NIST FIPS 203 ML-KEM-768), независимые OS-CSPRNG SPK/PQ-SPK, SPQR Double Ratchet (`MAX_SKIP=256`, глобальный лимит `1024`), AD-привязка, `require_pq`, Safety Numbers v2 (5200 SHA-512), `ADPV v2` + `ADP3` (3-слотовый Plausible Deniability), Windows DPAPI. |
+| **Групповое шифрование и Gossip** | ✅ Готово | `SenderKeys v2` (`ADA-SKM-v2:` Ed25519 + Epoch Rollback Protection) + `iroh-gossip` 0.96.0 (слепые топики + подписанные конверты + Gap-Repair). |
+| **Сеть, IP Shield и Off-Grid Mesh** | ✅ Готово | `iroh` 0.96.1 QUIC, Relay-Only default + двухступенчатый opt-in Direct P2P (Trusted-Only), пользовательские DERP/TURN, `CompactFrame` + подписанные ротируемые маяки `BeaconV2` + ограниченные anti-DoS кэши + ACK-подтверждаемый SQLite DTN. |
+| **Мосты и Anti-DPI** | ✅ Готово | `DpiMorpher v2` / `ada-obfs-v2` (ChaCha20-Poly1305 AEAD + X25519 FS + 60с replay cache + RFC 8446 §5.1 $\le 16\,384$ Б), WS-TLS, HTTP Mailbox, fail-closed `ada-bridge-node`, M-of-N кворумные манифесты. Domain Fronting / Meek остаются canary-маршрутами. |
+| **Хранилище (`storage`)** | ✅ Готово | SQLCipher AES-256-CBC (обязателен в release Android и Desktop) + второй слой XChaCha20-Poly1305 для ratchet + `zeroize`. |
+| **FFI / JNI** | ✅ Готово | Единый `ada_string_free` (с zeroize; дубликат `ada_free_string` удалён), `catch_unwind` на границах, `panic = "unwind"` в `[profile.release]`. |
+| **Звонки / Media** | ✅ 1:1 Ready / Group Beta | 1:1 и mesh-звонки до 6 пиров (Android + Desktop `dev.onvoid.webrtc`), ICE restart, TURN/Relay-Only default (`forceRelay`). Неиспользуемые `opus` и `media/audio.rs` удалены. |
+| **Android & Desktop UX** | ✅ Готово | 4 языка (EN/RU/ES/FR), Safety Numbers v2, `ContactKeyChanged`, Node Onboarding Wizard (Android + Desktop), Windows System Tray / WinRT Toast / DnD / DPAPI. |
+| **CI/CD & Supply Chain** | ✅ Готово | SHA-pinned Actions, version-pinned CLI, SQLCipher (`--features mobile`) + `cf-workers` + Android API 31/34 instrumentation + блокирующий `cargo audit` гейты, fail-closed подпись APK, `SHA256SUMS.txt`, CodeQL, 6 таргетов `libFuzzer`. |
+| **Гигиена кодовой базы** | ✅ Очищено | Удалены мёртвые/сломанные модули и зависимости: `opus`, `image`, `media/audio.rs`, `messaging/router.rs`, `network/sync.rs`, `network/iroh_fallback.rs`, `mesh_handoff.rs`, `bridge/steg.rs`, `metrics.rs`, `src/integration.rs`, `publish-release.yml`, 3 лишних `.so` в `jniLibs/x86_64/`. |
 
 ---
 
-## 2. RUST CORE — ДЕТАЛЬНЫЙ АУДИТ
+## 2. ЗАКРЫТЫЕ КРИТИЧЕСКИЕ И СРЕДНИЕ ЗАМЕЧАНИЯ (ЭТАПЫ 0–6)
 
-### ✅ Крипто — ПОЛНОСТЬЮ ГОТОВО
-- **X3DH**: Signal spec, DH1-DH4, OPK, SPK подпись — **отлично**
-- **Double Ratchet**: Forward secrecy, break-in recovery, MAX_SKIP=256, зероизация — **отлично**
-- **Symmetric**: AES-256-GCM, HKDF-SHA256, random nonce — **отлично**
-- **PreKeys**: SPK ротация (7 дн.), OPK пул (100 штук) — **отлично**
-- **Pattern Auth**: Argon2id (64 MiB, 3 iter) + HKDF — **отлично**
+### Криптография и протокол
+* **Pre-key Forward Secrecy:** X25519 SPK и ML-KEM-768 PQ-SPK переведены с детерминированной деривации на независимую генерацию из `OsRng` с шифрованным хранением в `keys.db` и окном ротации.
+* **Card v4 & X3DH AD-binding:** каноническая подпись `ADA-CARD-BUNDLE-v4:` закрыла подмену `ik_public` и удаление `pq_spk_public`; `ADA-X3DH-AD-v1:` и `ADA-DR-AD-v1:` привязали идентификаторы сторон в AEAD; `require_pq` блокирует downgrade на классический X3DH.
+* **DpiMorpher v2 / `ada-obfs-v2`:** уязвимое XOR-маскирование v1 и ограничение `u16` (64 KiB) заменены на ChaCha20-Poly1305 AEAD с эфемерным X25519 FS handshake и строгими TLS 1.3 записями $\le 16\,384$ Б.
+* **PIN Vault v2 (`ADPV v2` + `ADP3`):** legacy PBKDF2 и 4-значный PIN заменены на адаптивный Argon2id (64–256 MiB, min 6 символов, 5 попыток), 3-слотовый Plausible Deniability контейнер (`ADP3`) и защиту якоря через Android Keystore / Windows DPAPI (`CryptProtectData`).
+* **Sender Keys v2 & Radio Mesh:** добавлена защита от отката эпохи (`Epoch Rollback Protection`), докачка Gap-Repair, подписанные ротируемые маяки `BeaconV2` (без утечки `PeerId` в открытый эфир) и ограниченные anti-DoS кэши.
 
-### ✅ Messaging — ПОЛНОСТЬЮ ГОТОВО
-- **Session Manager**: Per-peer ratchet, X3DH handshake, padded buckets (256B-65KB), rate limiting (5/час)
-- **Message Store**: SQLCipher, pagination, search, delete cascade
-- **Router**: ✅ **ПОЛНАЯ РЕАЛИЗАЦИЯ** (~320 LOC) — 4 режима маршрутизации (Direct/Relay/Local/GroupBroadcast), retry с экспоненциальным backoff (5 попыток, 2^n, cap 300s)
+### Мосты, воркеры и CI/CD
+* **Fail-closed серверы:** удалён хардкод-ключ `[0x01; 32]` из `ada-bridge-node`, запрещены небезопасные манифесты (`insecure=true`, `http://`, `tcp`) в `sign_manifest`, включена строгая проверка подписи и nonce-replay кэш в `cf-workers`.
+* **Supply Chain:** устранены `sed`-интерполяции секретов, тихий fallback `release` APK на debug keystore, `contents: write` на PR-джобах и `continue-on-error: true` на `cargo audit`.
+* **Author-Independence:** удалены все упоминания Firebase Crashlytics, централизованных push-шлюзов автора и встроенного self-updater; добавлены M-of-N кворумные манифесты, Node Onboarding Wizard и [Community Operator Kit](../../operator-kit/README.md).
 
-### ✅ Network — IROH-ONLY BASELINE ГОТОВ
-- **Iroh**: QUIC unicast, content-addressed blobs (BLAKE3)
-- **Relay**: Offline queue (MAX=500/peer, TTL 7 дней), SHA256 integrity, token-based privacy (~200 LOC)
-- **Relay Reputation**: ✅ Scoring system (0–100, ±8/+3, 6h decay to neutral) (~80 LOC)
-- **Presence**: события online/offline построены на iroh connection cache и transport events; это не отдельный universal presence protocol.
-- **Transport ladder**: LocalMesh → IrohLive → Bridge → Mailbox/OfflineQueue; `relay_only` отключает исходящий live iroh для unicast.
-- **DPI Обфускация**: режимы реализованы в коде, но production зрелость различается: WebSocket TLS + mailbox сильнее, obfs4/domain-fronting/meek требуют canary/field validation.
-
-### ✅ Groups — ПРАКТИЧЕСКИ ГОТОВО
-- **GroupManager**: Полный CRUD, член management, key rotation с RwLock<HashMap> (~150 LOC)
-- **Sender Keys**: ✅ **ПОЛНАЯ РЕАЛИЗАЦИЯ** (~280 LOC) — ED25519 подпись + ChaCha20, 1000-msg lookahead buffer, групповой Double Ratchet
-- **Group Types**: GroupRole (Owner/Admin/Member), GroupMember struct, полные типы (~150 LOC)
-- **Групповое шифрование**: ✅ encrypt/decrypt roundtrip работает (подтверждено тестами)
-- ⚠️ **Остаётся**: групповые видеозвонки остаются limited/beta: room metadata + pairwise WebRTC fan-out, без SFU/MCU/media relay.
-
-### ⚠️ Media/Calls — 1:1 READY, GROUP CALLS BETA
-- Call state machine: 6 состояний, 45s ring timeout, ICE candidates (~200 LOC)
-- **SDP генерация**: Реальная структура (Opus 48kHz, VP9/H264 для видео), не placeholder
-- Audio codec config: Opus профили (high_quality/low_bandwidth), FEC/DTX (~150 LOC)
-- WebRTC crate отсутствует в зависимостях
-- **Вердикт**: 1:1 audio/video are implemented through Android native WebRTC with Rust signaling. Group calls are an end-to-end limited/beta MVP using pairwise WebRTC fan-out; production conferencing requires SFU/MCU/media relay or an explicit product cap.
-
-### ✅ Bridges — КОД РЕАЛИЗОВАН, FIELD VALIDATION РАЗДЕЛЕНА ПО МАРШРУТАМ
-- **bridge.rs**: Абстракция (~200 LOC) — 5 протоколов (Obfs4/WS/DomainFront/Meek/TcpDirect), Tor-format parser
-- **obfs4.rs**: ✅ ChaCha20 stream cipher, 64B nonce XOR, frame encryption [len|pad|data] (~220 LOC)
-- **ws_tunnel.rs**: ✅ tokio-tungstenite + rustls 0.22, User-Agent spoofing, background multiplexing + корректная сборка больших WebSocket bridge frames (~190 LOC)
-- **domain_front.rs**: ✅ HTTP CONNECT + Meek POST, TLS SNI spoofing, webpki root store (~200 LOC)
-- **Operational status**: relay_only, WebSocket TLS bridge, mailbox delivery, status JSON and hostile-network tests are functional. obfs4/domain-fronting/meek remain trial/canary routes until validated in real networks; ADA obfs4 is not full Tor obfs4.
-
-### ✅ Дополнительные модули
-- **Transfer**: Adaptive chunking (16KiB-512KiB), blake3 checksums, AES-GCM per-chunk (~300 LOC)
-- **Metrics**: 24 AtomicU64 lock-free counters, atomic snapshot() (~150 LOC)
-- **Mesh Handoff**: Bundle transfer via QR/BLE/NFC, SHA256 + BLAKE3 MAC, 512B chunks (~200 LOC)
+### Ранее закрытые Android-замечания (серии M и A)
+* ✅ M-1 (200+ строк, 4 языка EN/RU/ES/FR), M-2 (стабильные лямбды LazyColumn), M-5 (`CallState` enum), M-6 (ICE restart).
+* ✅ A-1..A-7 (логирование ошибок рингтона, санитизация имён файлов против `../`, монотонный `elapsedRealtime` в lockout, `zeroPatternCells`, `DisposableEffect` для `MediaRecorderHelper`, ProGuard-правила криптографии, протокольные реакции).
 
 ---
 
-## 3. ANDROID APP — ДЕТАЛЬНЫЙ АУДИТ
+## 3. ТЕСТОВОЕ ПОКРЫТИЕ (АКТУАЛЬНОЕ)
 
-### Архитектура: 9/10 ✅
-- ViewModel → Managers (CallManager, TransferManager) → JNI
-- Provider lambdas для DI
-- AdaConfig централизует все константы
-- ForegroundService с wake lock, network callback
-
-### Безопасность: 9.5/10 ✅
-| Критерий | Статус |
-|----------|--------|
-| EncryptedSharedPreferences | ✅ |
-| PBKDF2 600k iter для PIN | ✅ |
-| Android Keystore + BiometricPrompt | ✅ |
-| SQLCipher (pattern-derived key) | ✅ |
-| FLAG_SECURE (антискриншот) | ✅ |
-| usesCleartextTraffic=false | ✅ |
-| Нет WebView (атакуемая поверхность) | ✅ |
-| Exported components = false | ✅ |
-
-### ✅ Найденные проблемы — СТАТУС ИСПРАВЛЕНИЙ
-
-| # | Серьёзность | Проблема | Файл | Статус |
-|---|-------------|----------|------|--------|
-| A-1 | 🟡 MEDIUM | **CallScreen**: catch(Exception) глушит ошибку ringtone без лога | CallScreen.kt | ✅ **ИСПРАВЛЕНО** — добавлен `Log.w` |
-| A-2 | 🟡 MEDIUM | **TransferManager**: fileName не санитизируется (`../` path injection) | TransferManager.kt | ✅ **ИСПРАВЛЕНО** — `File().name` + `canonicalPath` validation |
-| A-3 | 🟡 MEDIUM | **AppLockManager**: System.currentTimeMillis() в lockout | AppLockManager.kt | ✅ **ИСПРАВЛЕНО** — заменено на `SystemClock.elapsedRealtime()` |
-| A-4 | 🟢 LOW | **Pattern cells**: ByteArray не зероизируется | AdaCoreViewModel | ✅ **ИСПРАВЛЕНО** — `zeroPatternCells()` с `.fill(0)` |
-| A-5 | 🟢 LOW | **MediaRecorderHelper**: нет явного dispose | ChatScreen.kt | ✅ **ИСПРАВЛЕНО** — `DisposableEffect` + cancel() |
-| A-6 | 🟢 LOW | **ProGuard**: нет правил для javax.crypto | proguard-rules.pro | ✅ **ИСПРАВЛЕНО** — javax.crypto, security-crypto, tink |
-| A-7 | 🟢 LOW | **Emoji Reactions (V-12)**: ранее были локальным placeholder | AdaCoreViewModel.kt | ✅ **ИСПРАВЛЕНО** — реакции идут через AdaCore -> JNI/FFI -> core protocol |
+Единый источник актуальных цифр и команд воспроизведения — **[TEST_RESULTS.md](TEST_RESULTS.md)**:
+* **Rust (`ada-core`, `--features mobile-dev`):** **251 passed · 0 failed · 2 ignored** (`225` unit + `6` `fuzz_smoke.rs` на 60 000 мутаций + `20` integration/hostile-network).
+* **Cloudflare Workers (`cf-workers/serverless-bridge-worker`):** **33 passed · 0 failed** + синтаксическая проверка `manifest-worker` и `ws-bridge-worker`.
+* **Android & Desktop:** JVM unit-тесты (`:app:testDebugUnitTest`, `:desktopApp:desktopTest`), CI KVM-эмуляторы Android API 31 и API 34 (`:app:connectedDebugAndroidTest`), CI SQLCipher (`--features mobile`).
+* **Фаззинг и статанализ:** 6 таргетов `libFuzzer` ([fuzz.yml](../../.github/workflows/fuzz.yml)) + CodeQL ([codeql.yml](../../.github/workflows/codeql.yml)).
 
 ---
 
-## 4. ФУНКЦИОНАЛЬНАЯ МАТРИЦА
+## 4. ЧТО ОСТАЁТСЯ ВНЕ ЛОКАЛЬНОГО КОНТУРА (ДО PRODUCTION / POST-1.0)
 
-| Функция | Rust Core | Android UI | Статус |
-|---------|-----------|-----------|--------|
-| Регистрация по паттерну | ✅ | ✅ | **Готово** |
-| Вход по паттерну | ✅ | ✅ | **Готово** |
-| Quick-unlock PIN | ✅ | ✅ | **Готово** |
-| Биометрия | — | ✅ | **Готово** |
-| Текстовые сообщения (1:1) | ✅ | ✅ | **Готово** |
-| Текстовые сообщения (группа) | ✅ | ✅ | **Готово** (Sender Keys реализованы) |
-| Передача файлов | ✅ | ✅ | **Готово** |
-| Голосовые сообщения | — | ✅ | **Готово** (запись/воспроизведение на Android) |
-| Аудиозвонки | ✅ signaling | ✅ WebRTC | **Готово** (signaling через ядро) |
-| Видеозвонки | ✅ signaling | ✅ WebRTC | **Готово** (signaling через ядро) |
-| Шаринг экрана | — | ✅ | **Готово** |
-| QR-обмен ключами | ✅ | ✅ | **Готово** |
-| Инкогнито-чат | ✅ | ⚠️ | **Частично** |
-| Уведомления | — | ✅ | **Готово** |
-| Фоновый сервис | — | ✅ | **Готово** |
-| ICE Restart | ✅ signaling | ✅ | **Готово** (M-6) |
-| Ответ на сообщение | ✅ | ✅ | **Готово** |
-| Реакции | ✅ | ✅ | **Готово** |
-| Мосты/DPI | ✅ | ✅ Bridge UI | **Готово по WebSocket TLS/mailbox; obfs4/domain-fronting/meek = canary** |
-| Маршрутизация | ✅ | — | **Готово** (LocalMesh → IrohLive → Bridge → Mailbox/OfflineQueue) |
-| App Lock (Clean PIN) | — | ✅ | **Готово** |
-| App Lock (Kill PIN) | — | ✅ | **Готово** |
-| Discovery | ✅ pkarr DNS / iroh | — | **Готово** |
-| Legacy libp2p DHT/mDNS | — | — | **Удалено после iroh-only миграции** |
-| Relay (offline queue) | ✅ | — | **Готово** |
-| Relay Reputation | ✅ | — | **Готово** (scoring 0–100, decay) |
-| Локализация (4 языка) | — | ✅ | **Готово** (EN/RU/ES/FR) |
-| Mesh Handoff | ✅ | — | **Готово** (QR/BLE/NFC) |
-
----
-
-## 5. ОЦЕНКА ГОТОВНОСТИ К РЕЛИЗУ
-
-### Для Beta-версии (текущее состояние):
-**ГОТОВ к limited beta** — критические функции работают: messaging, 1:1 calls, file transfers, auth, encryption, groups, WebSocket bridge/mailbox. Group calls, local mesh and advanced bridge modes require explicit beta/product limits until device/canary validation is complete.
-
-### До Beta — ВСЁ ВЫПОЛНЕНО:
-1. ~~M-5, M-6 ICE + State Machine~~ ✅ СДЕЛАНО
-2. ~~M-2 LazyColumn performance~~ ✅ СДЕЛАНО
-3. ~~A-2 filename sanitization~~ ✅ СДЕЛАНО
-4. ~~ProGuard правила~~ ✅ СДЕЛАНО
-5. ~~M-1 Hardcoded strings~~ ✅ СДЕЛАНО (200+ ресурсов, 4 языка)
-6. ~~A-1, A-3, A-4, A-5 security fixes~~ ✅ СДЕЛАНО
-
-### Необходимо до Production:
-1. ⚠️ Зафиксировать Android instrumentation runtime-прогоны в CI/device matrix; сейчас в репозитории есть базовые androidTest smoke/navigation tests, но не полноценная UI/device matrix.
-2. ⚠️ Дожать canary/device-matrix валидацию anti-censorship маршрутов и recovery-loop
-3. ⚠️ Групповые видеозвонки (нет SFU, только 1:1 WebRTC)
-
-### Долгосрочные цели:
-- Compose BOM ≥ 2024.09 → PullToRefresh (V-20), AnimatedNavHost (V-24)
-- iOS клиент
-- Desktop клиент
-
----
-
-## 6. ТЕСТОВОЕ ПОКРЫТИЕ
-
-### Rust-тесты — 146 тестов:
-
-| Файл | Тесты | Описание |
-|------|-------|----------|
-| `src/tests.rs` | 18 | AES-GCM (3), HKDF (2), Identity (2), PeerId (1), X3DH (1), Ratchet (2), Session (1), MessageStore (4), Groups (2) |
-| `src/pattern_auth.rs` | 15 | Валидация паттерна, canonical, derive identity, verify, contact card JSON |
-| `tests/integration.rs` | 17 | core start, two nodes, group creation, identity persistence, DM delivery, bidirectional, replay dedup + hostile-network bridge/mailbox scenarios, degraded calls, delayed file transfer catch-up, missing-chunk retransmit |
-| `src/network/relay_reputation.rs` | 6 | decay, bonus/penalty, clamping, uptime, preferred/avoid thresholds |
-| `src/mesh_handoff.rs` | 4 | roundtrip, tamper detection, missing chunks, adaptive chunk size |
-| `src/crypto/ratchet.rs` | 3 | encrypt/decrypt basic, multiple in-order, bidirectional |
-| `src/network/connection_pool.rs` | 3 | backoff doubles, mark connected resets, pool active count |
-| `src/media/audio.rs` | 3 | bitrate degrade on loss, upgrade cooldown, opus buffer frames |
-| `src/crypto/x3dh.rs` | 2 | shared secret matches, with OPK matches |
-| `src/crypto/prekeys.rs` | 2 | initial pool size, consume OPK |
-| `src/transfer.rs` | 2 | chunk size clamps, transfer offer verify |
-| `src/network/iroh_fallback.rs` | 2 | send outcome display, fallback config defaults |
-| `src/bridge/bridge.rs` | 5 | bridge wire parsing, mode-aware host selection, circuit breaker, protocol scoring |
-| `src/bridge/ws_tunnel.rs` | 1 | live insecure websocket tunnel roundtrip + expected Host header |
-| `src/bridge/domain_front.rs` | 2 | local TLS connector pair + domain-front CONNECT byte forwarding |
-| `src/bridge/obfs4.rs` | 3 | obfs4 framing basics + authenticated client/server roundtrip |
-| `src/transport.rs` | 5 | transport policy ladder, capabilities, bridge route mapping |
-| `src/media/call.rs` | 3 | call answer/activate, duplicate invite guard, timeout cleanup |
-| `src/network/sync.rs` | 1 | sync round-trip in-memory |
-| `src/network/relay.rs` | 1 | store and drain |
-| `src/network/dpi.rs` | 1 | padding roundtrip |
-| `src/metrics.rs` | 1 | snapshot reflects increments |
-| `src/network/iroh_transport.rs` | 1 | blob store insert/evict |
-| `src/group/sender_keys.rs` | 1 | sender key group chat |
-| `src/logging.rs` | 1 | init tracing desktop |
-
-### Android-тесты — JVM unit + базовые androidTest:
-| Область | Unit | Integration | E2E |
-|---------|------|-------------|-----|
-| Android JVM unit | ✅ `AdaModelsTest`, `AdaConfigTest`, `ConversationItemTest`, `MeshFrameCodecTest` | — | — |
-| Android Instrumentation | — | ✅ `AppContextSmokeTest`, `MainActivityNavigationTest` | — |
-| Android UI | 🟡 | ⚠️ базовые navigation/smoke paths | 🔴 |
-
-### Непокрытые области (нет тестов):
-- Полноценная Android instrumentation/UI/device matrix в CI
-- Полноценная матрица end-to-end звонков, chunk retransmit и recovery-loop под деградацией сети
-- Групповые видеозвонки / SFU сценарии
-
-**Итого:** точное число тестов не фиксируется в этом отчёте; source of truth — `cargo test --no-default-features --features mobile-dev --lib --tests`, `cargo test --no-default-features --features mobile-dev --test integration`, Gradle JVM unit tests и androidTest вывод.  
-**Рекомендация**: Приоритетно автоматизировать Android instrumentation runtime в CI/device matrix и расширить anti-censorship canary/recovery matrix; hostile-network bridge/mailbox tests уже есть, но production evidence требует регулярных прогонов.
-
----
-
-## ВЕРДИКТ
-
-**Проект находится на стадии ~90% общей готовности.**
-
-- **Ядро (крипто + messaging + network)**: 95% — production quality
-- **Android UI**: 95% — готов к beta, полная локализация (4 языка)
-- **Групповое крипто**: 85% — Sender Keys реализованы, нет группового видео
-- **Media/Calls**: 1:1 calls реализованы через Android WebRTC + Rust signaling; group calls = limited/beta без SFU/MCU
-- **Bridges/DPI**: WebSocket TLS + mailbox/relay_only сильнее всего; obfs4/domain-fronting/meek требуют field validation
-- **Тесты**: покрытие заметно усилено Rust integration/hostile-network и Android JVM/androidTest, но CI/device matrix и расширенный canary matrix всё ещё нужны
-- **Android Security**: 97% — все A-1–A-7 из этого аудита закрыты; основной хвост смещён в ops/test coverage
-
-**Для limited beta:** критические фиксы выполнены, но beta scope должен явно ограничить group calls, local mesh и advanced bridge transports.  
-**Для Production:** нужно расширение тестов, bridge/canary validation, device matrix, group conferencing decision/SFU или жёсткий product cap.
+1. ⚠️ **Независимый внешний аудит безопасности:** проект готов к передаче внешним аудиторам ([CRYPTO_SPEC.md](CRYPTO_SPEC.md)), но сам аудит не проводился.
+2. ⚠️ **Длительный libFuzzer-прогон (100M+ итераций на таргет):** выполняется в Linux CI через `workflow_dispatch` в [`.github/workflows/fuzz.yml`](../../.github/workflows/fuzz.yml) (на Windows локально пройдено 60 000 мутаций через `fuzz_smoke.rs`).
+3. ⚠️ **Полевые стендовые испытания на физических устройствах:** матрица Android 12/14 (Wi-Fi → LTE ICE restart, реальная дальность BLE Coded PHY / Wi-Fi Aware, canary-валидация `domain_fronting`/`meek`).
+4. ⚠️ **Групповые видеозвонки > 6 человек:** сознательное продуктовое ограничение P2P Full-Mesh (`MAX_GROUP_CALL_PARTICIPANTS = 6`); для больших конференций потребуется опциональный комьюнити-SFU.

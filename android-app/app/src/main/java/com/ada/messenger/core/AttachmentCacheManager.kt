@@ -8,55 +8,60 @@ import java.io.File
 import java.util.concurrent.TimeUnit
 
 private const val TAG = "AttachmentCacheManager"
-private const val MAX_CACHE_SIZE_BYTES = 500L * 1024 * 1024 // 500 MB
-private val MAX_AGE_MS = TimeUnit.DAYS.toMillis(30)
 
 object AttachmentCacheManager {
 
     suspend fun cleanupOldAndOversized(context: Context) = withContext(Dispatchers.IO) {
-        val attachmentsDir = File(context.cacheDir, "attachments")
-        if (!attachmentsDir.exists() || !attachmentsDir.isDirectory) return@withContext
-
         try {
+            val appLock = AppLockManager(context.applicationContext)
+            val maxCacheBytes = appLock.cacheSizeMb.toLong().coerceAtLeast(50L) * 1024L * 1024L
+            val maxAgeMs = TimeUnit.DAYS.toMillis(appLock.attachmentAgeDays.toLong().coerceAtLeast(1L))
             val now = System.currentTimeMillis()
+
+            // Stage 2.3: Securely delete any orphaned voice_*.ogg / vidnote_*.mp4 temp recordings > 1 hour old
+            context.cacheDir.listFiles()?.forEach { f ->
+                if (f.isFile && (f.name.startsWith("voice_") || f.name.startsWith("vidnote_"))) {
+                    if (now - f.lastModified() > TimeUnit.HOURS.toMillis(1)) {
+                        SecureWipeManager.secureDelete(f)
+                    }
+                }
+            }
+
+            val attachmentsDir = File(context.cacheDir, "attachments")
+            if (!attachmentsDir.exists() || !attachmentsDir.isDirectory) return@withContext
+
             var totalSize = 0L
             val filesList = mutableListOf<File>()
 
-            // Traverse attachments directory (level 1 is fileId, level 2 is the file)
             attachmentsDir.walkTopDown().filter { it.isFile }.forEach { file ->
                 val age = now - file.lastModified()
-                if (age > MAX_AGE_MS) {
-                    Log.i(TAG, "Deleting old attachment: \${file.name} (age: \${age / 86400000} days)")
-                    file.delete()
+                if (age > maxAgeMs) {
+                    SecureWipeManager.secureDelete(file)
                 } else {
                     filesList.add(file)
                     totalSize += file.length()
                 }
             }
 
-            // Cleanup empty directories
             attachmentsDir.walkBottomUp().filter { it.isDirectory && it != attachmentsDir }.forEach { dir ->
                 if (dir.listFiles()?.isEmpty() == true) {
                     dir.delete()
                 }
             }
 
-            // If total cache size > 500MB, delete oldest files until under 400MB
-            if (totalSize > MAX_CACHE_SIZE_BYTES) {
-                val targetSize = 400L * 1024 * 1024
+            if (totalSize > maxCacheBytes) {
+                val targetSize = (maxCacheBytes * 4L) / 5L
                 filesList.sortBy { it.lastModified() }
-                
                 for (file in filesList) {
                     if (totalSize <= targetSize) break
                     val len = file.length()
-                    if (file.delete()) {
-                        Log.i(TAG, "Evicted attachment to free space: \${file.name}")
+                    if (SecureWipeManager.secureDelete(file)) {
                         totalSize -= len
                     }
                 }
             }
         } catch (e: Exception) {
-            Log.e(TAG, "Error cleaning up attachment cache", e)
+            Log.w(TAG, "Error cleaning up attachment cache: ${e.message}")
         }
     }
 }

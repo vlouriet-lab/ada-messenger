@@ -17,6 +17,7 @@ export const REGISTER_CONTEXT = encoder.encode("ada/bridge-register/v1");
 export const HTTP_PUSH_CONTEXT = encoder.encode("ada/bridge-http-push/v1");
 export const HTTP_PULL_CONTEXT = encoder.encode("ada/bridge-http-pull/v1");
 export const HTTP_ACK_CONTEXT = encoder.encode("ada/bridge-http-ack/v1");
+export const BRIDGE_IDENTITY_PROOF_CONTEXT = encoder.encode("ada/bridge-identity-proof/v1");
 
 /** Auth freshness window; must match `BRIDGE_AUTH_MAX_SKEW_MS` in Rust. */
 export const BRIDGE_AUTH_MAX_SKEW_MS = 5 * 60 * 1000;
@@ -30,9 +31,45 @@ export const DEFAULT_MAILBOX_TTL_MS = 48 * 3600 * 1000;
 export const DEFAULT_RATE_LIMITS = {
   mailboxIp: { capacity: 60, refillTokensPerSec: 10 },
   mailboxPeer: { capacity: 30, refillTokensPerSec: 5 },
+  wsUpgradeIp: { capacity: 20, refillTokensPerSec: 2 },
   wsRegisterIp: { capacity: 12, refillTokensPerSec: 1 },
   wsRegisterPeer: { capacity: 12, refillTokensPerSec: 1 },
+  wsPushPeer: { capacity: 30, refillTokensPerSec: 5 },
+  wsAckPeer: { capacity: 60, refillTokensPerSec: 10 },
 };
+
+/**
+ * Constant-time string comparison for bearer tokens (UTF-8 encoded).
+ * Never short-circuits on byte mismatch.
+ */
+export function constantTimeEqual(a, b) {
+  if (typeof a !== "string" || typeof b !== "string") {
+    return false;
+  }
+  const ab = encoder.encode(a);
+  const bb = encoder.encode(b);
+  const maxLen = Math.max(ab.length, bb.length);
+  let diff = ab.length ^ bb.length;
+  for (let i = 0; i < maxLen; i += 1) {
+    diff |= (ab[i] ?? 0) ^ (bb[i] ?? 0);
+  }
+  return diff === 0;
+}
+
+/**
+ * Deterministic Durable Object shard key derived from a peer's 64-char hex ID.
+ * Uses the first hex byte modulo `shardCount` (default 16 shards).
+ */
+export function shardNameForPeerHex(peerHex, shardCount = 16) {
+  const normalized = (peerHex || "").trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(normalized)) {
+    return "ada-bridge-shard-00";
+  }
+  const count = Math.max(1, Math.min(256, Number(shardCount) || 16));
+  const prefixByte = Number.parseInt(normalized.slice(0, 2), 16);
+  const shardId = (prefixByte % count).toString(16).padStart(2, "0");
+  return `ada-bridge-shard-${shardId}`;
+}
 
 /** Serde discriminant order of `BridgeDeliveryLane` in Rust. */
 const DELIVERY_LANE_DISCRIMINANTS = {
@@ -172,6 +209,19 @@ export function httpAckChallenge(peerId, messageIds, auth) {
   );
 }
 
+/**
+ * Challenge signed by the bridge's Ed25519 identity key to prove ownership
+ * of `bridgeFingerprint` over the client's fresh `auth` nonce + timestamp.
+ * Layout pinned in Rust `ada-core/src/bridge/mailbox.rs::bridge_identity_proof_challenge`.
+ */
+export function bridgeIdentityProofChallenge(bridgeFingerprint, auth) {
+  return concatBytes(
+    BRIDGE_IDENTITY_PROOF_CONTEXT,
+    fromArray(bridgeFingerprint, 32, "bridge_fingerprint"),
+    encodeAuth(auth),
+  );
+}
+
 export function parseFrame(raw) {
   const text = typeof raw === "string" ? raw : decoder.decode(raw);
   const value = JSON.parse(text);
@@ -192,7 +242,7 @@ export function encodeFrame(kind, payload) {
   return encoder.encode(JSON.stringify({ [kind]: payload }));
 }
 
-export function bridgeFingerprintFromHex(hex, { strict = false } = {}) {
+export function bridgeFingerprintFromHex(hex, { strict = true } = {}) {
   const trimmed = (hex || "").trim();
   if (!trimmed || trimmed.length !== 64) {
     if (strict) {
@@ -200,7 +250,11 @@ export function bridgeFingerprintFromHex(hex, { strict = false } = {}) {
     }
     return new Array(32).fill(0);
   }
-  return Array.from(fromHex(trimmed));
+  const bytes = Array.from(fromHex(trimmed));
+  if (strict && bytes.every((b) => b === 0)) {
+    throw new Error("BRIDGE_FINGERPRINT_HEX must not be all-zero");
+  }
+  return bytes;
 }
 
 /**
@@ -232,18 +286,19 @@ export function validateEnvelope(envelope) {
 }
 
 /**
- * Normalise an envelope's expiry to epoch milliseconds.
+ * Normalise and strictly clamp an envelope's expiry to epoch milliseconds.
  *
- * Rust sets `expires_at` in **epoch seconds** (`next_offline_expiry_ts()`), but
- * a zero/absent value means "unspecified" — in that case fall back to the
- * default TTL measured from `created_at_ms`, and if that is absent too, from now.
+ * Rust sets `expires_at` in **epoch seconds**, but an untrusted sender MUST NOT
+ * be able to set an arbitrarily far-future expiry (which would permanently lock
+ * a victim's mailbox at maxQueuePerPeer). Expiry is always clamped to
+ * `<= nowMs + defaultTtlMs`.
  */
 export function envelopeExpiryMs(envelope, nowMs, defaultTtlMs = DEFAULT_MAILBOX_TTL_MS) {
+  const maxExpiryMs = nowMs + defaultTtlMs;
   const expiresAt = Number(envelope?.expires_at || 0);
   if (Number.isFinite(expiresAt) && expiresAt > 0) {
-    return Math.floor(expiresAt * 1000);
+    const requestedMs = Math.floor(expiresAt * 1000);
+    return Math.min(requestedMs, maxExpiryMs);
   }
-  const createdAtMs = Number(envelope?.created_at_ms || 0);
-  const base = Number.isFinite(createdAtMs) && createdAtMs > 0 ? createdAtMs : nowMs;
-  return base + defaultTtlMs;
+  return maxExpiryMs;
 }

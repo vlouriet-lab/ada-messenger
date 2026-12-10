@@ -39,8 +39,8 @@ class AdaConfigTest {
     }
 
     @Test
-    fun `MAX_FILE_SIZE equals 50 GB`() {
-        assertEquals(50_000L * 1024 * 1024, AdaConfig.MAX_FILE_SIZE)
+    fun `MAX_FILE_SIZE equals 1_5 GB hard cap`() {
+        assertEquals(1_536L * 1024 * 1024, AdaConfig.MAX_FILE_SIZE)
     }
 
     @Test

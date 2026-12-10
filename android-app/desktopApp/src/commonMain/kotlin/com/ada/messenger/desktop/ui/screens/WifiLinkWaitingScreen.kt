@@ -56,8 +56,10 @@ fun WifiLinkWaitingScreen(
         if (linkUrl != null) {
             DesktopQrCode(content = linkUrl, size = 280.dp)
             Spacer(Modifier.height(16.dp))
+            // Stage 2.4: Hide secret pairing token & ephemeral key from visible text output
+            val redactedEndpoint = linkUrl.substringBefore('?')
             Text(
-                text = linkUrl,
+                text = "Локальный адрес: $redactedEndpoint (одноразовый токен скрыт в QR)",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,

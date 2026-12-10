@@ -32,14 +32,18 @@ import {
   DEFAULT_MAILBOX_TTL_MS,
   DEFAULT_RATE_LIMITS,
   bridgeFingerprintFromHex,
+  bridgeIdentityProofChallenge,
+  constantTimeEqual,
   encodeFrame,
   fromArray,
   fromByteVector,
+  fromHex,
   httpAckChallenge,
   httpPullChallenge,
   httpPushChallenge,
   parseFrame,
   registerChallenge,
+  shardNameForPeerHex,
   toHex,
   validateEnvelope,
 } from "./protocol.js";
@@ -49,8 +53,10 @@ const MAILBOX_PATHS = new Set(["/mailbox/push", "/mailbox/pull", "/mailbox/ack"]
 const RATE_LIMIT_IDLE_TTL_MS = 15 * 60 * 1000;
 
 const DEFAULT_MAX_QUEUE_PER_PEER = 256;
+const DEFAULT_MAX_TOTAL_QUEUED = 8192;
 const DEFAULT_MAX_PULL_PER_REQUEST = 64;
 const DEFAULT_MAX_LIVE_BATCH = 64;
+const DEFAULT_DO_SHARD_COUNT = 16;
 const MAX_ACK_IDS_PER_REQUEST = 256;
 /**
  * DoS ceiling for a single envelope. Must stay comfortably above the largest
@@ -121,18 +127,62 @@ async function verifyRegister(peerId, signature, auth) {
   return verifySignature(peerId, signature, registerChallenge(peerId, auth));
 }
 
+function shardCountFromEnv(env) {
+  return Math.max(1, Math.min(256, envNumber(env, "DO_SHARD_COUNT", DEFAULT_DO_SHARD_COUNT)));
+}
+
+function peerHexFromHint(request, url) {
+  const headerPeer = (request.headers.get("X-Ada-Peer") || "").trim().toLowerCase();
+  if (/^[0-9a-f]{64}$/.test(headerPeer)) {
+    return headerPeer;
+  }
+  const queryPeer = (url.searchParams.get("peer") || "").trim().toLowerCase();
+  if (/^[0-9a-f]{64}$/.test(queryPeer)) {
+    return queryPeer;
+  }
+  return "";
+}
+
+async function resolveHttpShardName(request, pathname, shardCount) {
+  if (request.method !== "POST") {
+    return "ada-bridge-shard-00";
+  }
+  try {
+    const body = await request.clone().json();
+    if (pathname === "/mailbox/push" && Array.isArray(body?.envelope?.recipient) && body.envelope.recipient.length === 32) {
+      return shardNameForPeerHex(toHex(Uint8Array.from(body.envelope.recipient)), shardCount);
+    }
+    if ((pathname === "/mailbox/pull" || pathname === "/mailbox/ack") && Array.isArray(body?.peer_id) && body.peer_id.length === 32) {
+      return shardNameForPeerHex(toHex(Uint8Array.from(body.peer_id)), shardCount);
+    }
+  } catch {
+    // Fall through to default shard; DO handler will return 400 on malformed JSON.
+  }
+  return "ada-bridge-shard-00";
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+    const shardCount = shardCountFromEnv(env);
 
-    if (
-      url.pathname === "/healthz" ||
-      MAILBOX_PATHS.has(url.pathname) ||
-      url.pathname === "/ops/status"
-    ) {
-      const id = env.ADA_BRIDGE.idFromName("global-ada-bridge");
+    if (url.pathname === "/healthz" || url.pathname === "/ops/status") {
+      const shardParam = (url.searchParams.get("shard") || "").trim().toLowerCase();
+      const shardName = /^[0-9a-f]{2}$/.test(shardParam)
+        ? `ada-bridge-shard-${shardParam}`
+        : "ada-bridge-shard-00";
+      const id = env.ADA_BRIDGE.idFromName(shardName);
       const stub = env.ADA_BRIDGE.get(id);
       return stub.fetch(request);
+    }
+
+    if (MAILBOX_PATHS.has(url.pathname)) {
+      const shardName = await resolveHttpShardName(request, url.pathname, shardCount);
+      const id = env.ADA_BRIDGE.idFromName(shardName);
+      const stub = env.ADA_BRIDGE.get(id);
+      const routedHeaders = new Headers(request.headers);
+      routedHeaders.set("X-Ada-Shard", shardName);
+      return stub.fetch(new Request(request, { headers: routedHeaders }));
     }
 
     if (url.pathname !== bridgePath(env)) {
@@ -147,9 +197,15 @@ export default {
       });
     }
 
-    const id = env.ADA_BRIDGE.idFromName("global-ada-bridge");
+    const peerHint = peerHexFromHint(request, url);
+    const shardName = peerHint
+      ? shardNameForPeerHex(peerHint, shardCount)
+      : "ada-bridge-shard-00";
+    const id = env.ADA_BRIDGE.idFromName(shardName);
     const stub = env.ADA_BRIDGE.get(id);
-    return stub.fetch(request);
+    const routedHeaders = new Headers(request.headers);
+    routedHeaders.set("X-Ada-Shard", shardName);
+    return stub.fetch(new Request(request, { headers: routedHeaders }));
   },
 };
 
@@ -188,14 +244,19 @@ export class AdaBridge extends DurableObject {
 
     this.limits = {
       maxQueuePerPeer: envNumber(env, "MAX_QUEUE_PER_PEER", DEFAULT_MAX_QUEUE_PER_PEER),
+      maxTotalQueued: envNumber(env, "MAX_TOTAL_QUEUED", DEFAULT_MAX_TOTAL_QUEUED),
       maxPullPerRequest: envNumber(env, "MAX_PULL_PER_REQUEST", DEFAULT_MAX_PULL_PER_REQUEST),
       maxLiveBatch: envNumber(env, "MAX_LIVE_BATCH", DEFAULT_MAX_LIVE_BATCH),
       maxWireBytes: envNumber(env, "MAX_WIRE_BYTES", DEFAULT_MAX_WIRE_BYTES),
       mailboxTtlMs: envNumber(env, "MAILBOX_TTL_MS", DEFAULT_MAILBOX_TTL_MS),
     };
+    this.shardCount = shardCountFromEnv(env);
+    this.currentShardName = "ada-bridge-shard-00";
+    this._cachedBridgeIdentity = null;
 
     this.store = new MailboxStore(ctx.storage.sql, {
       maxQueuePerPeer: this.limits.maxQueuePerPeer,
+      maxTotalQueued: this.limits.maxTotalQueued,
       maxPullPerRequest: this.limits.maxPullPerRequest,
       maxWireBytes: this.limits.maxWireBytes,
       mailboxTtlMs: this.limits.mailboxTtlMs,
@@ -239,8 +300,70 @@ export class AdaBridge extends DurableObject {
     }
   }
 
-  bridgeFingerprint() {
-    return bridgeFingerprintFromHex(this.env.BRIDGE_FINGERPRINT_HEX);
+  /**
+   * Fail-closed bridge identity loader.
+   * Prefers `BRIDGE_SIGNING_SEED_HEX` (32-byte Ed25519 seed) so the worker can
+   * cryptographically prove ownership of its fingerprint over each client nonce.
+   * Rejects missing, malformed, or all-zero fingerprints.
+   */
+  async bridgeIdentity() {
+    if (this._cachedBridgeIdentity) {
+      return this._cachedBridgeIdentity;
+    }
+    const seedHex = (this.env?.BRIDGE_SIGNING_SEED_HEX || "").trim();
+    if (seedHex) {
+      if (seedHex.length !== 64) {
+        throw Object.assign(new Error("BRIDGE_SIGNING_SEED_HEX must be 64 hex characters"), {
+          status: 503,
+        });
+      }
+      const seed = fromHex(seedHex);
+      if (seed.every((b) => b === 0)) {
+        throw Object.assign(new Error("BRIDGE_SIGNING_SEED_HEX must not be all-zero"), {
+          status: 503,
+        });
+      }
+      const pubkey = await ed.getPublicKey(seed);
+      const fingerprint = Array.from(pubkey);
+      const expectedHex = (this.env?.BRIDGE_FINGERPRINT_HEX || "").trim();
+      if (expectedHex) {
+        const expected = bridgeFingerprintFromHex(expectedHex, { strict: true });
+        if (toHex(pubkey) !== toHex(Uint8Array.from(expected))) {
+          throw Object.assign(new Error("BRIDGE_FINGERPRINT_HEX does not match BRIDGE_SIGNING_SEED_HEX"), {
+            status: 503,
+          });
+        }
+      }
+      this._cachedBridgeIdentity = { fingerprint, seed };
+      return this._cachedBridgeIdentity;
+    }
+
+    const fpHex = (this.env?.BRIDGE_FINGERPRINT_HEX || "").trim();
+    if (!fpHex) {
+      throw Object.assign(new Error("bridge identity is not configured"), { status: 503 });
+    }
+    try {
+      const fingerprint = bridgeFingerprintFromHex(fpHex, { strict: true });
+      this._cachedBridgeIdentity = { fingerprint, seed: null };
+      return this._cachedBridgeIdentity;
+    } catch (error) {
+      throw Object.assign(new Error(error instanceof Error ? error.message : "invalid bridge fingerprint"), {
+        status: 503,
+      });
+    }
+  }
+
+  async bridgeProofFields(auth) {
+    const { fingerprint, seed } = await this.bridgeIdentity();
+    if (seed && auth) {
+      const challenge = bridgeIdentityProofChallenge(fingerprint, auth);
+      const signature = await ed.sign(challenge, seed);
+      return {
+        bridge_fingerprint: fingerprint,
+        bridge_signature: Array.from(signature),
+      };
+    }
+    return { bridge_fingerprint: fingerprint };
   }
 
   // ── rate limiting ────────────────────────────────────────────────────────
@@ -249,12 +372,15 @@ export class AdaBridge extends DurableObject {
     return {
       mailboxIp: rateLimitSpec(this.env, "MAILBOX_IP_RATE", DEFAULT_RATE_LIMITS.mailboxIp),
       mailboxPeer: rateLimitSpec(this.env, "MAILBOX_PEER_RATE", DEFAULT_RATE_LIMITS.mailboxPeer),
+      wsUpgradeIp: rateLimitSpec(this.env, "WS_UPGRADE_IP_RATE", DEFAULT_RATE_LIMITS.wsUpgradeIp),
       wsRegisterIp: rateLimitSpec(this.env, "WS_REGISTER_IP_RATE", DEFAULT_RATE_LIMITS.wsRegisterIp),
       wsRegisterPeer: rateLimitSpec(
         this.env,
         "WS_REGISTER_PEER_RATE",
         DEFAULT_RATE_LIMITS.wsRegisterPeer,
       ),
+      wsPushPeer: rateLimitSpec(this.env, "WS_PUSH_PEER_RATE", DEFAULT_RATE_LIMITS.wsPushPeer),
+      wsAckPeer: rateLimitSpec(this.env, "WS_ACK_PEER_RATE", DEFAULT_RATE_LIMITS.wsAckPeer),
     };
   }
 
@@ -318,6 +444,21 @@ export class AdaBridge extends DurableObject {
     this.enforceWsRegisterIpRateLimit(clientIpValue);
     const peerHex = toHex(fromArray(peerId, 32, "peer_id"));
     this.enforceWsRegisterPeerRateLimit(peerHex);
+  }
+
+  enforceWsUpgradeIpRateLimit(request) {
+    const specs = this.specs();
+    this.enforceRateLimit(`ws-upgrade:ip:${clientIp(request)}`, specs.wsUpgradeIp);
+  }
+
+  enforceWsPushPeerRateLimit(peerHex) {
+    const specs = this.specs();
+    this.enforceRateLimit(`ws-push:peer:${peerHex}`, specs.wsPushPeer);
+  }
+
+  enforceWsAckPeerRateLimit(peerHex) {
+    const specs = this.specs();
+    this.enforceRateLimit(`ws-ack:peer:${peerHex}`, specs.wsAckPeer);
   }
 
   recordHttpRateLimit() {
@@ -384,8 +525,10 @@ export class AdaBridge extends DurableObject {
       ws.send(encodeFrame("Deliver", { envelope }));
     } catch (error) {
       console.warn("live deliver failed, falling back to mailbox", error);
-      this.livePeers.delete(recipientHex);
-      this.liveInflight.delete(recipientHex);
+      if (this.livePeers.get(recipientHex) === ws) {
+        this.livePeers.delete(recipientHex);
+        this.liveInflight.delete(recipientHex);
+      }
       return false;
     }
     const inflight = this.liveInflight.get(recipientHex) ?? new Set();
@@ -433,16 +576,44 @@ export class AdaBridge extends DurableObject {
     return sent;
   }
 
-  async queueEnvelope(envelope) {
+  async queueEnvelope(envelope, { allowForward = true } = {}) {
     const fields = validateEnvelope(envelope);
     const recipientHex = fields.recipientHex;
+    const targetShard = shardNameForPeerHex(recipientHex, this.shardCount);
+
+    // If a WS sender is connected on another shard, forward to the recipient's shard DO.
+    if (allowForward && this.shardCount > 1 && targetShard !== this.currentShardName && this.env?.ADA_BRIDGE) {
+      const id = this.env.ADA_BRIDGE.idFromName(targetShard);
+      const stub = this.env.ADA_BRIDGE.get(id);
+      const forwarded = await stub.fetch("https://ada-bridge.internal/internal/enqueue", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Ada-Internal-Shard": "1",
+          "X-Ada-Shard": targetShard,
+        },
+        body: JSON.stringify({ envelope }),
+      });
+      const result = await forwarded.json();
+      if (!forwarded.ok) {
+        throw Object.assign(new Error(result?.message || "shard enqueue failed"), {
+          status: forwarded.status,
+        });
+      }
+      return {
+        disposition: result.disposition,
+        queueDepth: result.queue_depth,
+      };
+    }
+
     this.store.evictExpired();
 
     if (!this.store.hasEnvelope(recipientHex, fields.messageIdHex)) {
-      const live = this.isLive(recipientHex);
       const depth = this.store.queueDepth(recipientHex);
-      // A full mailbox must not lock a peer out of *live* delivery.
-      if (depth >= this.limits.maxQueuePerPeer && !live) {
+      const totalDepth = this.store.totalQueued();
+      // Enforce BOTH per-peer and global mailbox quotas unconditionally (even when live)
+      // so an un-acking live socket cannot exhaust Durable Object storage.
+      if (depth >= this.limits.maxQueuePerPeer || totalDepth >= this.limits.maxTotalQueued) {
         this.counters.quota_rejected_total += 1;
         throw Object.assign(new Error("mailbox quota exceeded"), { status: 429 });
       }
@@ -466,6 +637,27 @@ export class AdaBridge extends DurableObject {
 
   async fetch(request) {
     const url = new URL(request.url);
+    const shardHeader = (request.headers.get("X-Ada-Shard") || "").trim();
+    if (shardHeader) {
+      this.currentShardName = shardHeader;
+    }
+
+    if (url.pathname === "/internal/enqueue") {
+      if (request.headers.get("X-Ada-Internal-Shard") !== "1" || request.method !== "POST") {
+        return new Response("Not Found", { status: 404 });
+      }
+      try {
+        const body = await request.json();
+        const { disposition, queueDepth } = await this.queueEnvelope(body.envelope, {
+          allowForward: false,
+        });
+        return responseJson({ disposition, queue_depth: queueDepth });
+      } catch (error) {
+        if (error?.status === 413) this.counters.oversize_rejected_total += 1;
+        return responseJson({ message: sanitizeErrorMessage(error) }, error?.status || 400);
+      }
+    }
+
     if (url.pathname === "/healthz") {
       return responseJson({ ok: true, status: "healthy" });
     }
@@ -479,12 +671,18 @@ export class AdaBridge extends DurableObject {
 
     if (url.pathname === "/ops/status") {
       const authHeader = request.headers.get("Authorization") || "";
-      const queryToken = url.searchParams.get("token") || "";
       const expectedToken = (this.env?.OPS_TOKEN || "").trim();
-      if (!expectedToken || (authHeader !== `Bearer ${expectedToken}` && queryToken !== expectedToken)) {
+      const providedToken = authHeader.startsWith("Bearer ")
+        ? authHeader.slice("Bearer ".length).trim()
+        : "";
+      if (!expectedToken || !providedToken || !constantTimeEqual(providedToken, expectedToken)) {
         return new Response("not found", { status: 404 });
       }
-      return responseJson(await this.statusValue());
+      try {
+        return responseJson(await this.statusValue());
+      } catch (error) {
+        return responseJson({ message: sanitizeErrorMessage(error) }, error?.status || 503);
+      }
     }
 
     if (url.pathname === "/mailbox/push") {
@@ -505,6 +703,15 @@ export class AdaBridge extends DurableObject {
         status: 426,
         headers: { Upgrade: "websocket" },
       });
+    }
+
+    // Fail-closed if bridge identity is misconfigured + rate-limit WebSocket upgrades per IP.
+    try {
+      await this.bridgeIdentity();
+      this.enforceWsUpgradeIpRateLimit(request);
+    } catch (error) {
+      if (error?.rateLimited) this.recordWsRateLimit();
+      return responseJson({ message: sanitizeErrorMessage(error) }, error?.status || 503);
     }
 
     const pair = new WebSocketPair();
@@ -559,6 +766,7 @@ export class AdaBridge extends DurableObject {
   }
 
   async statusValue() {
+    const { fingerprint } = await this.bridgeIdentity();
     const stats = this.store.stats();
     const liveDeliveryTotal = this.counters.live_delivery_total;
     const mailboxEnqueueTotal = this.counters.mailbox_enqueue_total;
@@ -567,7 +775,8 @@ export class AdaBridge extends DurableObject {
       ok: true,
       mode: "serverless-bridge",
       storage: "durable-object-sqlite",
-      bridge_fingerprint: this.bridgeFingerprint(),
+      shard: this.currentShardName,
+      bridge_fingerprint: fingerprint,
       active_sessions: this.sessions.size,
       live_peer_count: this.livePeers.size,
       active_mailbox_peers: stats.activeMailboxPeers,
@@ -575,6 +784,7 @@ export class AdaBridge extends DurableObject {
       max_queue_depth: stats.maxQueueDepth,
       oldest_mailbox_age_ms: stats.oldestMailboxAgeMs,
       max_queue_per_peer: this.limits.maxQueuePerPeer,
+      max_total_queued: this.limits.maxTotalQueued,
       max_pull_per_request: this.limits.maxPullPerRequest,
       max_live_batch: this.limits.maxLiveBatch,
       max_wire_bytes: this.limits.maxWireBytes,
@@ -620,10 +830,11 @@ export class AdaBridge extends DurableObject {
         throw error;
       }
       const { disposition, queueDepth } = await this.queueEnvelope(payload.envelope);
+      const proof = await this.bridgeProofFields(payload.auth);
       return responseJson({
         disposition,
         queue_depth: queueDepth,
-        bridge_fingerprint: this.bridgeFingerprint(),
+        ...proof,
       });
     } catch (error) {
       if (error?.status === 401) this.recordAuthFailure();
@@ -658,9 +869,10 @@ export class AdaBridge extends DurableObject {
         throw error;
       }
       this.store.evictExpired();
+      const proof = await this.bridgeProofFields(payload.auth);
       return responseJson({
         envelopes: this.store.pendingEnvelopes(peerHex, this.limits.maxPullPerRequest),
-        bridge_fingerprint: this.bridgeFingerprint(),
+        ...proof,
       });
     } catch (error) {
       if (error?.status === 401) this.recordAuthFailure();
@@ -703,9 +915,10 @@ export class AdaBridge extends DurableObject {
         // its window topped up through the WebSocket path too.
         this.drainToLive(peerHex);
       }
+      const proof = await this.bridgeProofFields(payload.auth);
       return responseJson({
         remaining: this.store.queueDepth(peerHex),
-        bridge_fingerprint: this.bridgeFingerprint(),
+        ...proof,
       });
     } catch (error) {
       if (error?.status === 401) this.recordAuthFailure();
@@ -780,9 +993,10 @@ export class AdaBridge extends DurableObject {
     }
 
     this.store.evictExpired();
+    const proof = await this.bridgeProofFields(auth);
     ws.send(
       encodeFrame("RegisterOk", {
-        bridge_fingerprint: this.bridgeFingerprint(),
+        ...proof,
         queued_count: this.store.queueDepth(peerHex),
       }),
     );
@@ -797,6 +1011,13 @@ export class AdaBridge extends DurableObject {
     const session = this.sessions.get(ws);
     if (!session?.peerHex) {
       ws.close(1008, "register required");
+      return;
+    }
+    try {
+      this.enforceWsPushPeerRateLimit(session.peerHex);
+    } catch (error) {
+      if (error?.rateLimited) this.recordWsRateLimit();
+      ws.send(encodeFrame("Error", { message: sanitizeErrorMessage(error) }));
       return;
     }
 
@@ -814,7 +1035,7 @@ export class AdaBridge extends DurableObject {
       if (error?.status === 413) this.counters.oversize_rejected_total += 1;
       ws.send(
         encodeFrame("Error", {
-          message: error instanceof Error ? error.message : String(error),
+          message: sanitizeErrorMessage(error),
         }),
       );
     }
@@ -825,6 +1046,13 @@ export class AdaBridge extends DurableObject {
     const session = this.sessions.get(ws);
     if (!session?.peerHex) {
       ws.close(1008, "register required");
+      return;
+    }
+    try {
+      this.enforceWsAckPeerRateLimit(session.peerHex);
+    } catch (error) {
+      if (error?.rateLimited) this.recordWsRateLimit();
+      ws.send(encodeFrame("Error", { message: sanitizeErrorMessage(error) }));
       return;
     }
 
@@ -879,13 +1107,13 @@ export class AdaBridge extends DurableObject {
       }
     } catch (error) {
       const session = this.sessions.get(ws);
-      if (session?.peerHex) {
+      if (session?.peerHex && this.livePeers.get(session.peerHex) === ws) {
         this.liveInflight.delete(session.peerHex);
       }
       try {
         ws.send(
           encodeFrame("Error", {
-            message: error instanceof Error ? error.message : String(error),
+            message: sanitizeErrorMessage(error),
           }),
         );
       } catch {
@@ -901,9 +1129,9 @@ export class AdaBridge extends DurableObject {
         const current = this.livePeers.get(session.peerHex);
         if (current === ws) {
           this.livePeers.delete(session.peerHex);
+          this.liveInflight.delete(session.peerHex);
         }
       }
-      this.liveInflight.delete(session.peerHex);
     }
     this.sessions.delete(ws);
     try {

@@ -139,8 +139,12 @@ fun SnapshotPatternScreen(
                         Spacer(Modifier.height(16.dp))
                         Button(
                             onClick = {
+                                val distinctColors = firstPattern.values.toSet().size
                                 if (firstPattern.size != PATTERN_CUBES) {
                                     localError = "Нужно выбрать ровно $PATTERN_CUBES кубиков"
+                                    shakeError = true
+                                } else if (distinctColors < 3) {
+                                    localError = "Используйте минимум 3 разных цвета для стойкости ключа"
                                     shakeError = true
                                 } else {
                                     localError = null

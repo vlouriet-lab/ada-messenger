@@ -96,6 +96,23 @@ class AdaCore private constructor(private val handle: Long) {
             anchor: ByteArray,
             envelope: ByteArray,
         ): ByteArray?
+        @JvmStatic private external fun nativePinValidateStrength(
+            pin: String,
+            allowLegacy4Digit: Boolean,
+        ): String?
+        @JvmStatic private external fun nativePinVaultSealBundle(
+            realPin: String,
+            cleanPin: String?,
+            killPin: String?,
+            anchor: ByteArray,
+            realCells: ByteArray,
+            isDesktop: Boolean,
+        ): ByteArray?
+        @JvmStatic private external fun nativePinVaultUnsealBundle(
+            pin: String,
+            anchor: ByteArray,
+            bundle: ByteArray,
+        ): String?
 
         /**
          * Validates whether [cells] satisfy new registration complexity rules (>= 3 distinct colors).
@@ -103,6 +120,43 @@ class AdaCore private constructor(private val handle: Long) {
         fun patternValidateRegistration(cells: ByteArray): Boolean {
             if (cells.size != 32) return false
             return nativePatternValidateRegistration(cells) == 0
+        }
+
+        /**
+         * Validate PIN / passphrase strength per Stage 2.1 rules.
+         * Returns JSON `{"valid":bool,"weak_length_warning":bool,"reason":string|null}`.
+         */
+        fun pinValidateStrengthJson(pin: String, allowLegacy4Digit: Boolean = false): String? {
+            if (pin.isEmpty()) return null
+            return nativePinValidateStrength(pin, allowLegacy4Digit)
+        }
+
+        /**
+         * Seal a 3-slot Plausible Deniability ADPV3 bundle (Real + Clean/Dummy + Kill/Dummy)
+         * using device-calibrated Argon2id v2 parameters.
+         */
+        fun pinVaultSealBundle(
+            realPin: String,
+            cleanPin: String?,
+            killPin: String?,
+            protocolAnchor: ByteArray,
+            realCells: ByteArray,
+        ): ByteArray? {
+            if (realPin.isBlank() || protocolAnchor.size != 32 || realCells.size != 32) return null
+            return nativePinVaultSealBundle(realPin, cleanPin, killPin, protocolAnchor, realCells, false)
+        }
+
+        /**
+         * Unseal a 3-slot Plausible Deniability ADPV3 bundle.
+         * Returns JSON `{"role":"real"|"clean"|"kill"|"none","cells_b64":string|null}`.
+         */
+        fun pinVaultUnsealBundleJson(
+            pin: String,
+            protocolAnchor: ByteArray,
+            bundle: ByteArray,
+        ): String? {
+            if (pin.isBlank() || protocolAnchor.size != 32 || bundle.size < 7) return null
+            return nativePinVaultUnsealBundle(pin, protocolAnchor, bundle)
         }
 
         /**
@@ -311,6 +365,10 @@ class AdaCore private constructor(private val handle: Long) {
         requiresAck: Boolean
     ): Array<ByteArray>?
 
+    private external fun nativeMeshRadioSetDtnRelayEnabled(handle: Long, enabled: Boolean): Int
+
+    private external fun nativeMeshRadioListRoutes(handle: Long): String
+
     fun meshRadioProcessFrame(bytes: ByteArray, transportKind: Int, hwAddr: String = "00:00:00:00:00:00", rssiDbm: Int = -70): ByteArray? =
         withHandle { nativeMeshRadioProcessFrame(it, bytes, transportKind, hwAddr, rssiDbm) }
 
@@ -325,6 +383,12 @@ class AdaCore private constructor(private val handle: Long) {
 
     fun meshRadioPrepareFrames(peerB64: String, wireBytes: ByteArray, transportKind: Int = 1, requiresAck: Boolean = true): List<ByteArray> =
         withHandle { nativeMeshRadioPrepareFrames(it, peerB64, wireBytes, transportKind, requiresAck) }?.toList() ?: emptyList()
+
+    fun meshRadioSetDtnRelayEnabled(enabled: Boolean): Boolean =
+        withHandle { nativeMeshRadioSetDtnRelayEnabled(it, enabled) == 0 } ?: false
+
+    fun meshRadioListRoutesJson(): String =
+        withHandle { nativeMeshRadioListRoutes(it) } ?: "[]"
 
     // ── Calls ──────────────────────────────────────────────────────────────
     /** Returns call-id hex string or null on error. */
@@ -434,6 +498,10 @@ class AdaCore private constructor(private val handle: Long) {
     private external fun nativeSetAppBackgroundState(handle: Long, inBackground: Int): Int
     private external fun nativeImportBridgeManifestJson(handle: Long, manifestJson: String, source: String, trustedPublicKeyHex: String): Int
     private external fun nativeImportBridgeManifestUrl(handle: Long, manifestUrl: String, trustedPublicKeyHex: String): Int
+    private external fun nativeListTrustedManifestPublishersJson(handle: Long): String?
+    private external fun nativeAddTrustedManifestPublisher(handle: Long, keyHex: String): Int
+    private external fun nativeRemoveTrustedManifestPublisher(handle: Long, keyHex: String): Int
+    private external fun nativePreviewBridgeManifestJson(handle: Long, manifestJson: String, trustedPublicKeyHex: String): String?
 
     fun addBridge(bridgeLine: String): Boolean = addBridgeDetailed(bridgeLine).success
     fun addBridgeDetailed(bridgeLine: String): BridgeOperationResult =
@@ -480,6 +548,36 @@ class AdaCore private constructor(private val handle: Long) {
             error = if (ok) null else nativeTakeLastErrorMessage(activeHandle),
         )
     } ?: BridgeOperationResult(false)
+
+    fun listTrustedManifestPublishersJson(): String =
+        withHandle { nativeListTrustedManifestPublishersJson(it) } ?: "[]"
+
+    fun addTrustedManifestPublisher(keyHex: String): Boolean =
+        addTrustedManifestPublisherDetailed(keyHex).success
+
+    fun addTrustedManifestPublisherDetailed(keyHex: String): BridgeOperationResult =
+        withHandle { activeHandle ->
+            val ok = nativeAddTrustedManifestPublisher(activeHandle, keyHex) == 0
+            BridgeOperationResult(
+                success = ok,
+                error = if (ok) null else nativeTakeLastErrorMessage(activeHandle),
+            )
+        } ?: BridgeOperationResult(false)
+
+    fun removeTrustedManifestPublisher(keyHex: String): Boolean =
+        removeTrustedManifestPublisherDetailed(keyHex).success
+
+    fun removeTrustedManifestPublisherDetailed(keyHex: String): BridgeOperationResult =
+        withHandle { activeHandle ->
+            val ok = nativeRemoveTrustedManifestPublisher(activeHandle, keyHex) == 0
+            BridgeOperationResult(
+                success = ok,
+                error = if (ok) null else nativeTakeLastErrorMessage(activeHandle),
+            )
+        } ?: BridgeOperationResult(false)
+
+    fun previewBridgeManifestJson(manifestJson: String, trustedPublicKeyHex: String = ""): String? =
+        withHandle { nativePreviewBridgeManifestJson(it, manifestJson, trustedPublicKeyHex) }
 
     // ── Pattern authentication ─────────────────────────────────────────────
     private external fun nativeVerifyPattern(handle: Long, cells: ByteArray): Boolean
@@ -533,11 +631,23 @@ class AdaCore private constructor(private val handle: Long) {
      * @return true on success
      */
     private external fun nativeAddRelayNode(handle: Long, relayUrl: String): Int
+    private external fun nativeRemoveRelayNode(handle: Long, relayUrl: String): Int
+    private external fun nativeListRelayNodesJson(handle: Long): String?
+    private external fun nativeSetUseDefaultRelays(handle: Long, enabled: Int): Int
 
     fun addRelayNode(relayUrl: String): Boolean {
         Log.i(TAG, "addRelayNode: ${relayUrl.take(60)}")
         return withHandle { nativeAddRelayNode(it, relayUrl) == 0 } ?: false
     }
+
+    fun removeRelayNode(relayUrl: String): Boolean =
+        withHandle { nativeRemoveRelayNode(it, relayUrl) == 0 } ?: false
+
+    fun listRelayNodesJson(): String =
+        withHandle { nativeListRelayNodesJson(it) } ?: "{\"custom\":[],\"use_default_n0\":true}"
+
+    fun setUseDefaultRelays(enabled: Boolean): Boolean =
+        withHandle { nativeSetUseDefaultRelays(it, if (enabled) 1 else 0) == 0 } ?: false
 
     // ── Contact Safety & Verification ──────────────────────────────────────
     private external fun nativeGetContactSecurityJson(handle: Long, peerIdB64: String): String?
@@ -546,6 +656,10 @@ class AdaCore private constructor(private val handle: Long) {
     private external fun nativeClearContactVerified(handle: Long, peerIdB64: String): Int
     private external fun nativeSetPeerDirectP2PAllowed(handle: Long, peerIdB64: String, allowed: Boolean): Int
     private external fun nativeIsPeerDirectP2PAllowed(handle: Long, peerIdB64: String): Boolean
+    private external fun nativeSetPeerDirectP2pPolicy(handle: Long, peerIdB64: String, policy: String): Int
+    private external fun nativeGetDirectP2pStatusJson(handle: Long, peerIdB64: String): String?
+    private external fun nativeGrantEphemeralDirectP2p(handle: Long, peerIdB64: String): Int
+    private external fun nativeRevokeEphemeralDirectP2p(handle: Long, peerIdB64: String): Int
     private external fun nativeAcceptContactKeyChange(handle: Long, peerIdB64: String): Int
     private external fun nativeRejectContactKeyChange(handle: Long, peerIdB64: String): Int
 
@@ -566,6 +680,18 @@ class AdaCore private constructor(private val handle: Long) {
 
     fun isPeerDirectP2PAllowed(peerIdB64: String): Boolean =
         withHandle { nativeIsPeerDirectP2PAllowed(it, peerIdB64) } ?: false
+
+    fun setPeerDirectP2pPolicy(peerIdB64: String, policy: String): Boolean =
+        withHandle { nativeSetPeerDirectP2pPolicy(it, peerIdB64, policy) == 0 } ?: false
+
+    fun getDirectP2pStatusJson(peerIdB64: String): String =
+        withHandle { nativeGetDirectP2pStatusJson(it, peerIdB64) } ?: "{}"
+
+    fun grantEphemeralDirectP2p(peerIdB64: String): Boolean =
+        withHandle { nativeGrantEphemeralDirectP2p(it, peerIdB64) == 0 } ?: false
+
+    fun revokeEphemeralDirectP2p(peerIdB64: String): Boolean =
+        withHandle { nativeRevokeEphemeralDirectP2p(it, peerIdB64) == 0 } ?: false
 
     fun acceptContactKeyChange(peerIdB64: String): Boolean =
         withHandle { nativeAcceptContactKeyChange(it, peerIdB64) == 0 } ?: false
@@ -694,6 +820,11 @@ class AdaCore private constructor(private val handle: Long) {
     fun notifyNetworkLost() {
         withHandle { nativeNotifyNetworkLost(it) }
     }
+
+    private external fun nativeCheckpointDatabases(handle: Long): Int
+    /** Flush & truncate SQLite WAL journals before reading databases for Recovery Bundle export. */
+    fun checkpointDatabases(): Boolean =
+        withHandle { nativeCheckpointDatabases(it) == 0 } ?: false
 
     fun close() {
         if (freed.compareAndSet(false, true)) {

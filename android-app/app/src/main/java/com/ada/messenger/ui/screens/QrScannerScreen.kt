@@ -44,6 +44,7 @@ fun QrScannerScreen(
     onResult: (String) -> Unit,
     onClose: () -> Unit,
     promptText: String = "Наведите камеру на QR-код контакта",
+    titleText: String? = null,
 ) {
     val context = LocalContext.current
     var hasCameraPermission by remember {
@@ -68,7 +69,15 @@ fun QrScannerScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text(if (promptText == "Наведите камеру на QR-код контакта") "Сканировать QR контакт" else "Сканировать QR ПК") },
+                title = {
+                    Text(
+                        titleText ?: if (promptText == "Наведите камеру на QR-код контакта") {
+                            "Сканировать QR контакт"
+                        } else {
+                            "Сканировать QR ПК"
+                        }
+                    )
+                },
                 navigationIcon = {
                     IconButton(onClick = {
                         Log.d(TAG, "QrScanner closed by user")

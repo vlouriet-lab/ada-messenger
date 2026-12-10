@@ -86,58 +86,134 @@ pub struct ManifestBridgeEntry {
     pub wire_format: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SignedBridgeManifest {
-    pub payload_json: String,
+/// Maximum allowed clock skew in the future for `issued_at_ms` (5 minutes).
+const MAX_FUTURE_SKEW_MS: u64 = 5 * 60 * 1000;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ManifestSignatureEntry {
+    pub public_key_hex: String,
     pub signature_hex: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SignedBridgeManifest {
+    pub payload_json: String,
+    /// Primary Ed25519 signature (64-byte hex). May be empty when `signatures` carries M-of-N signatures.
+    #[serde(default)]
+    pub signature_hex: String,
+    /// Optional M-of-N community threshold signatures over `payload_json`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signatures: Vec<ManifestSignatureEntry>,
+    /// Optional required signature quorum `M` (>= 1). Defaults to 1 for single-publisher manifests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threshold: Option<u8>,
+}
+
 /// A manifest that passed signature verification, plus the identity of the
-/// operator that published it.
-///
-/// The publisher key is the manifest's *identity*: it stays the same when an
-/// operator republishes an updated manifest, which lets callers refresh one
-/// operator's bridges without discarding the bridges contributed by an
-/// independent operator.
+/// operator(s) that published it.
 #[derive(Clone, Debug)]
 pub struct VerifiedBridgeManifest {
     pub payload: BridgeManifestPayload,
-    /// The trusted Ed25519 public key whose signature verified `payload`.
+    /// Canonical publisher identity: the sole signer for 1-of-1 manifests, or a
+    /// deterministic blake3 digest of the sorted distinct signer keys for M-of-N manifests.
     pub publisher_key: [u8; 32],
+    /// All distinct trusted Ed25519 signer keys that validly signed `payload`.
+    pub signers: Vec<[u8; 32]>,
+    /// Effective quorum threshold satisfied (`>= 1`).
+    pub threshold: u8,
 }
 
 fn default_manifest_bridge_active() -> bool {
     true
 }
 
+fn canonical_quorum_publisher_id(signers: &[[u8; 32]]) -> [u8; 32] {
+    if signers.len() == 1 {
+        return signers[0];
+    }
+    let mut sorted = signers.to_vec();
+    sorted.sort();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"ada-manifest-quorum-v1");
+    for key in &sorted {
+        hasher.update(key);
+    }
+    *hasher.finalize().as_bytes()
+}
+
 impl SignedBridgeManifest {
-    /// Verify that the signature was made by one of the trusted root anchors,
-    /// returning the matching anchor without parsing payload.
-    pub fn verify_signature(&self, trusted_anchors: &[[u8; 32]]) -> Result<[u8; 32]> {
+    /// Collect every distinct trusted anchor key that validly signed `payload_json`.
+    pub fn verify_signatures_all(&self, trusted_anchors: &[[u8; 32]]) -> Result<Vec<[u8; 32]>> {
         if trusted_anchors.is_empty() {
             return Err(ADAError::Bridge(
                 "no trusted manifest anchors configured".into(),
             ));
         }
-
-        let sig_bytes = hex::decode(&self.signature_hex)
-            .map_err(|_| ADAError::Bridge("manifest signature is not valid hex".into()))?;
-        let sig_arr: [u8; 64] = sig_bytes
-            .try_into()
-            .map_err(|_| ADAError::Bridge("manifest signature has invalid length".into()))?;
-        let signature = Signature::from_bytes(&sig_arr);
-
         let payload_bytes = self.payload_json.as_bytes();
-        let mut matching_anchor: Option<[u8; 32]> = None;
-        for anchor_bytes in trusted_anchors {
-            let key = VerifyingKey::from_bytes(anchor_bytes)
-                .map_err(|_| ADAError::Bridge("invalid trusted manifest anchor".into()))?;
-            if key.verify(payload_bytes, &signature).is_ok() {
-                matching_anchor = Some(*anchor_bytes);
-                break;
+        let mut verified_signers: Vec<[u8; 32]> = Vec::new();
+        let mut seen = std::collections::HashSet::<[u8; 32]>::new();
+
+        // 1. Verify legacy primary `signature_hex` (if non-empty) against any trusted anchor.
+        let primary_sig = self.signature_hex.trim();
+        if !primary_sig.is_empty() {
+            let sig_bytes = hex::decode(primary_sig)
+                .map_err(|_| ADAError::Bridge("manifest signature is not valid hex".into()))?;
+            let sig_arr: [u8; 64] = sig_bytes
+                .try_into()
+                .map_err(|_| ADAError::Bridge("manifest signature has invalid length".into()))?;
+            let signature = Signature::from_bytes(&sig_arr);
+            for anchor_bytes in trusted_anchors {
+                let key = VerifyingKey::from_bytes(anchor_bytes)
+                    .map_err(|_| ADAError::Bridge("invalid trusted manifest anchor".into()))?;
+                if key.verify(payload_bytes, &signature).is_ok() {
+                    if seen.insert(*anchor_bytes) {
+                        verified_signers.push(*anchor_bytes);
+                    }
+                    break;
+                }
             }
         }
-        matching_anchor.ok_or(ADAError::InvalidSignature)
+
+        // 2. Verify every entry in `signatures` (M-of-N community threshold signatures).
+        for entry in &self.signatures {
+            let Ok(pk) = decode_32_byte_hex(
+                entry.public_key_hex.trim(),
+                "invalid signer public key",
+                "invalid signer public key length",
+            ) else {
+                continue;
+            };
+            if !trusted_anchors.contains(&pk) || seen.contains(&pk) {
+                continue;
+            }
+            let Ok(sig_bytes) = hex::decode(entry.signature_hex.trim()) else {
+                continue;
+            };
+            let Ok(sig_arr): std::result::Result<[u8; 64], _> = sig_bytes.try_into() else {
+                continue;
+            };
+            let signature = Signature::from_bytes(&sig_arr);
+            let Ok(key) = VerifyingKey::from_bytes(&pk) else {
+                continue;
+            };
+            if key.verify(payload_bytes, &signature).is_ok() && seen.insert(pk) {
+                verified_signers.push(pk);
+            }
+        }
+
+        let required = self.threshold.unwrap_or(1).max(1) as usize;
+        if verified_signers.len() < required {
+            return Err(ADAError::InvalidSignature);
+        }
+        verified_signers.sort();
+        Ok(verified_signers)
+    }
+
+    /// Verify that the signature(s) meet the manifest's threshold against `trusted_anchors`,
+    /// returning the canonical publisher key.
+    pub fn verify_signature(&self, trusted_anchors: &[[u8; 32]]) -> Result<[u8; 32]> {
+        let signers = self.verify_signatures_all(trusted_anchors)?;
+        Ok(canonical_quorum_publisher_id(&signers))
     }
 
     /// Parse and validate the manifest payload independently from signature verification.
@@ -153,17 +229,33 @@ impl SignedBridgeManifest {
         self.parse_payload()
     }
 
-    /// Verify the signature and report which trusted key signed the manifest.
+    /// Verify the signature(s) with an optional caller-enforced minimum quorum `min_quorum`.
+    pub fn verify_with_quorum(
+        &self,
+        trusted_anchors: &[[u8; 32]],
+        min_quorum: u8,
+    ) -> Result<VerifiedBridgeManifest> {
+        let signers = self.verify_signatures_all(trusted_anchors)?;
+        let effective_threshold = self.threshold.unwrap_or(1).max(min_quorum).max(1);
+        if signers.len() < effective_threshold as usize {
+            return Err(ADAError::InvalidSignature);
+        }
+        let payload = self.parse_payload()?;
+        let publisher_key = canonical_quorum_publisher_id(&signers);
+        Ok(VerifiedBridgeManifest {
+            payload,
+            publisher_key,
+            signers,
+            threshold: effective_threshold,
+        })
+    }
+
+    /// Verify the signature(s) and report which trusted key(s) signed the manifest.
     pub fn verify_with_publisher(
         &self,
         trusted_anchors: &[[u8; 32]],
     ) -> Result<VerifiedBridgeManifest> {
-        let publisher_key = self.verify_signature(trusted_anchors)?;
-        let payload = self.parse_payload()?;
-        Ok(VerifiedBridgeManifest {
-            payload,
-            publisher_key,
-        })
+        self.verify_with_quorum(trusted_anchors, 1)
     }
 }
 
@@ -205,6 +297,55 @@ impl BridgeManifestPayload {
         Ok(())
     }
 
+    /// Verify manifest freshness against `now_ms` (TTL expiry and future skew).
+    pub fn check_ttl(&self, now_ms: u64) -> Result<()> {
+        let expires_at_ms = self
+            .issued_at_ms
+            .saturating_add(self.ttl_secs.saturating_mul(1000));
+        if now_ms > expires_at_ms {
+            return Err(ADAError::Bridge(format!(
+                "manifest expired (issued_at_ms={}, ttl_secs={}, now_ms={})",
+                self.issued_at_ms, self.ttl_secs, now_ms
+            )));
+        }
+        if self.issued_at_ms > now_ms.saturating_add(MAX_FUTURE_SKEW_MS) {
+            return Err(ADAError::Bridge(format!(
+                "manifest issued_at_ms {} is too far in the future (now_ms={})",
+                self.issued_at_ms, now_ms
+            )));
+        }
+        Ok(())
+    }
+
+    /// Strict production lint used by `sign_manifest` and release runtimes:
+    /// forbids `insecure: true`, `http://` URLs, and cleartext `tcp`/`tcp_direct`.
+    pub fn validate_strict_production(&self) -> Result<()> {
+        self.validate()?;
+        for entry in &self.bridges {
+            if entry.insecure {
+                return Err(ADAError::Bridge(format!(
+                    "production manifest bridge '{}' must not set insecure=true",
+                    entry.id
+                )));
+            }
+            if matches!(entry.protocol.trim(), "tcp" | "tcp_direct") {
+                return Err(ADAError::Bridge(format!(
+                    "production manifest bridge '{}' must not use cleartext protocol '{}'",
+                    entry.id, entry.protocol
+                )));
+            }
+            if let Some(ref url) = entry.front_url {
+                if !url.trim().starts_with("https://") {
+                    return Err(ADAError::Bridge(format!(
+                        "production manifest bridge '{}' front_url must use https://",
+                        entry.id
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn to_signed(&self, signing_key: &SigningKey) -> Result<SignedBridgeManifest> {
         self.validate()?;
         let payload_json = serde_json::to_string(self).map_err(ADAError::Json)?;
@@ -212,6 +353,49 @@ impl BridgeManifestPayload {
         Ok(SignedBridgeManifest {
             payload_json,
             signature_hex: hex::encode(signature.to_bytes()),
+            signatures: Vec::new(),
+            threshold: None,
+        })
+    }
+
+    /// Sign this manifest with an M-of-N community quorum (`threshold >= 1`, `signing_keys.len() >= threshold`).
+    pub fn to_signed_threshold(
+        &self,
+        signing_keys: &[&SigningKey],
+        threshold: u8,
+    ) -> Result<SignedBridgeManifest> {
+        self.validate()?;
+        if threshold == 0 || signing_keys.len() < threshold as usize {
+            return Err(ADAError::Bridge(
+                "threshold manifest requires at least M signing keys (M >= 1)".into(),
+            ));
+        }
+        let payload_json = serde_json::to_string(self).map_err(ADAError::Json)?;
+        let payload_bytes = payload_json.as_bytes();
+        let mut signatures = Vec::with_capacity(signing_keys.len());
+        let mut seen = std::collections::HashSet::<[u8; 32]>::new();
+        for key in signing_keys {
+            let pk = key.verifying_key().to_bytes();
+            if !seen.insert(pk) {
+                continue;
+            }
+            let sig = key.sign(payload_bytes);
+            signatures.push(ManifestSignatureEntry {
+                public_key_hex: hex::encode(pk),
+                signature_hex: hex::encode(sig.to_bytes()),
+            });
+        }
+        if signatures.len() < threshold as usize {
+            return Err(ADAError::Bridge(
+                "threshold manifest requires at least M distinct signing keys".into(),
+            ));
+        }
+        let primary_sig = signatures[0].signature_hex.clone();
+        Ok(SignedBridgeManifest {
+            payload_json,
+            signature_hex: primary_sig,
+            signatures,
+            threshold: Some(threshold),
         })
     }
 }
@@ -556,5 +740,53 @@ mod tests {
         let err = entry.validate().expect_err("zero fingerprint should fail");
 
         assert!(matches!(err, ADAError::Bridge(message) if message.contains("fingerprint")));
+    }
+
+    #[test]
+    fn threshold_m_of_n_manifest_verifies_quorum_and_blocks_duplicate_signer() {
+        let k1 = SigningKey::from_bytes(&[1u8; 32]);
+        let k2 = SigningKey::from_bytes(&[2u8; 32]);
+        let k3 = SigningKey::from_bytes(&[3u8; 32]);
+        let anchors = vec![
+            k1.verifying_key().to_bytes(),
+            k2.verifying_key().to_bytes(),
+            k3.verifying_key().to_bytes(),
+        ];
+
+        // 2-of-3 signed by k1 + k2 passes!
+        let payload = sample_payload();
+        let manifest = payload
+            .to_signed_threshold(&[&k1, &k2], 2)
+            .expect("2-of-3 sign");
+        let verified = manifest
+            .verify_with_publisher(&anchors)
+            .expect("2-of-3 verify");
+        assert_eq!(verified.threshold, 2);
+        assert_eq!(verified.signers.len(), 2);
+
+        // If k2 is revoked (only k1 + k3 trusted), 2-of-3 MUST FAIL!
+        let reduced_anchors = vec![k1.verifying_key().to_bytes(), k3.verifying_key().to_bytes()];
+        assert!(manifest.verify_with_publisher(&reduced_anchors).is_err());
+
+        // Duplicate signature from k1 twice MUST NOT satisfy threshold=2!
+        let mut dup = manifest.clone();
+        dup.signatures = vec![
+            dup.signatures[0].clone(),
+            dup.signatures[0].clone(),
+        ];
+        assert!(dup.verify_with_publisher(&anchors).is_err());
+    }
+
+    #[test]
+    fn manifest_ttl_and_strict_production_lint() {
+        let mut payload = sample_payload();
+        payload.issued_at_ms = 1_000_000;
+        payload.ttl_secs = 60;
+        assert!(payload.check_ttl(1_030_000).is_ok());
+        assert!(payload.check_ttl(1_060_001).is_err()); // expired
+        assert!(payload.check_ttl(100_000).is_err()); // too far in the future
+
+        payload.bridges[0].insecure = true;
+        assert!(payload.validate_strict_production().is_err());
     }
 }

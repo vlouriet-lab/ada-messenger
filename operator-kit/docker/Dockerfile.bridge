@@ -1,0 +1,40 @@
+# Multi-stage reproducible Docker build for `ada-bridge-node`
+# Build context: repository root (`d:\QUADA` / project root)
+
+FROM rust:1.86-bookworm AS builder
+
+WORKDIR /src
+
+# Cache dependency layer cleanly
+COPY ada-core/Cargo.toml ada-core/Cargo.lock ada-core/build.rs ./ada-core/
+COPY ada-core/proto ./ada-core/proto
+COPY ada-core/src ./ada-core/src
+
+ENV RUSTFLAGS="--remap-path-prefix=/src=/ada-src"
+
+RUN cargo build \
+    --manifest-path /src/ada-core/Cargo.toml \
+    --release \
+    --no-default-features \
+    --features proto,bundled-sqlite \
+    --bin ada-bridge-node
+
+FROM debian:bookworm-slim AS runtime
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --create-home --shell /usr/sbin/nologin ada
+
+COPY --from=builder /src/ada-core/target/release/ada-bridge-node /usr/local/bin/ada-bridge-node
+
+USER ada
+WORKDIR /home/ada
+
+EXPOSE 8787 4443
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:8787/healthz || exit 1
+
+ENTRYPOINT ["/usr/local/bin/ada-bridge-node"]
+CMD ["0.0.0.0:8787"]

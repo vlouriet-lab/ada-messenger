@@ -1,42 +1,7 @@
 package com.ada.messenger.ui.screens
 
-import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.automirrored.filled.Chat
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Group
-import androidx.compose.material.icons.filled.QrCode
-import androidx.compose.material.icons.filled.QrCodeScanner
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Security
-import androidx.compose.material.icons.filled.Share
-import androidx.compose.material.icons.filled.Call
-import androidx.compose.material.icons.filled.ChatBubble
-import androidx.compose.material.icons.filled.VerifiedUser
-import androidx.compose.material.icons.outlined.Settings
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.scale
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import android.content.Intent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -44,26 +9,63 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
-import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Chat
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.ChatBubble
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material.icons.outlined.Call
+import androidx.compose.material.icons.outlined.ChatBubbleOutline
+import androidx.compose.material.icons.outlined.Forum
+import androidx.compose.material.icons.outlined.GroupAdd
+import androidx.compose.material.icons.outlined.QrCode2
+import androidx.compose.material.icons.outlined.QrCodeScanner
+import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
 import com.ada.messenger.R
 import com.ada.messenger.core.AdaCoreViewModel
+import com.ada.messenger.core.AdaCoreViewModel.ConnectionLevel
 import com.ada.messenger.core.ConversationItem
+import com.ada.messenger.ui.components.ConnectionStatusBar
 import com.ada.messenger.ui.components.GroupAvatar
 import com.ada.messenger.ui.components.OwnAvatar
 import com.ada.messenger.ui.components.PeerAvatar
 import com.ada.messenger.ui.components.QrCodeImage
 import com.ada.messenger.ui.theme.AdaBrandingStyle
+import com.ada.messenger.ui.theme.adaColors
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
-import com.ada.messenger.core.CallLogEntry
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -85,47 +87,43 @@ fun MainScreen(
     val isCleanMode by viewModel.isCleanMode.collectAsState()
     val onlinePeers by viewModel.onlinePeers.collectAsState()
     val verifiedContacts by viewModel.verifiedContacts.collectAsState()
-    var showAddDialog   by remember { mutableStateOf(false) }
-    var showMyQrDialog  by remember { mutableStateOf(false) }
+    val connectionLevel by viewModel.connectionLevel.collectAsState()
+    val lastTransportOutcome by viewModel.lastTransportOutcome.collectAsState()
+    var showAddDialog by remember { mutableStateOf(false) }
+    var showMyQrDialog by remember { mutableStateOf(false) }
     var showCreateGroupDialog by remember { mutableStateOf(false) }
-    var convToDelete    by remember { mutableStateOf<ConversationItem?>(null) }
+    var convToDelete by remember { mutableStateOf<ConversationItem?>(null) }
 
-    // V-22: Search bar state
     var searchQuery by remember { mutableStateOf("") }
     var searchActive by remember { mutableStateOf(false) }
     val filteredConversations = remember(conversations, searchResults, searchQuery) {
         if (searchQuery.isBlank()) conversations else searchResults
     }
 
-    // V-27: FAB expand animation
     var fabExpanded by remember { mutableStateOf(false) }
     val haptic = LocalHapticFeedback.current
+    val ada = MaterialTheme.adaColors
 
-    // V-40: Skeleton loading state — show shimmer only during initial data fetch
     var isLoading by remember { mutableStateOf(conversations.isEmpty()) }
     LaunchedEffect(Unit) {
         if (conversations.isEmpty()) {
-            // Wait until we get a non-empty list OR 4 seconds have passed (data might genuinely be empty)
             val deadline = System.currentTimeMillis() + 4_000L
             while (conversations.isEmpty() && System.currentTimeMillis() < deadline) {
-                kotlinx.coroutines.delay(100L)
+                delay(100L)
             }
             isLoading = false
         }
     }
 
-    // Refresh whenever we enter this screen
     LaunchedEffect(Unit) { viewModel.refreshConversations() }
 
     LaunchedEffect(searchQuery) {
         viewModel.searchConversations(searchQuery)
     }
 
-    // Track which bottom tab is active
     var selectedTab by remember { mutableStateOf(MainTab.CHATS) }
     val callHistory by viewModel.callHistory.collectAsState()
 
-    // Auto-refresh: conversations every 3s while on Chats tab; refresh call history once on Calls tab
     LaunchedEffect(selectedTab) {
         when (selectedTab) {
             MainTab.CHATS -> while (true) {
@@ -137,286 +135,401 @@ fun MainScreen(
     }
 
     Scaffold(
-        containerColor = Color.Transparent,
+        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
-            TopAppBar(
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = Color.Transparent,
-                    scrolledContainerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
-                    titleContentColor = MaterialTheme.colorScheme.onBackground,
-                    actionIconContentColor = MaterialTheme.colorScheme.onBackground,
-                ),
-                title = {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Icon(
-                            painter = painterResource(id = R.drawable.ic_ada_logo),
-                            contentDescription = null,
-                            modifier = Modifier.size(22.dp),
-                            tint = MaterialTheme.colorScheme.primary,
-                        )
-                        Text(
-                            text = "ADA",
-                            style = AdaBrandingStyle,
-                        )
-                    }
-                },
-                actions = {
-                    // V-22: Search toggle
-                    IconButton(onClick = { searchActive = !searchActive; if (!searchActive) searchQuery = "" }) {
-                        Icon(
-                            if (searchActive) Icons.Default.Close else Icons.Default.Search,
-                            contentDescription = stringResource(R.string.cd_search),
-                        )
-                    }
-                    // Show own contact as QR
-                    IconButton(onClick = { showMyQrDialog = true }) {
-                        Icon(Icons.Default.QrCode, contentDescription = stringResource(R.string.cd_my_qr))
-                    }
-                    IconButton(onClick = onOpenBridge) {
-                        Icon(Icons.Default.Security, contentDescription = "Bridge settings")
-                    }
-                }
-            )
+            Column {
+                TopAppBar(
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = MaterialTheme.colorScheme.background,
+                        scrolledContainerColor = MaterialTheme.colorScheme.surface,
+                        titleContentColor = MaterialTheme.colorScheme.onBackground,
+                        actionIconContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                    ),
+                    title = {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(9.dp),
+                        ) {
+                            Icon(
+                                painter = painterResource(id = R.drawable.ic_ada_logo),
+                                contentDescription = null,
+                                modifier = Modifier.size(21.dp),
+                                tint = MaterialTheme.colorScheme.primary,
+                            )
+                            Text(
+                                text = "ADA",
+                                style = AdaBrandingStyle,
+                                color = MaterialTheme.colorScheme.onBackground,
+                            )
+                            val dotColor = when (connectionLevel) {
+                                ConnectionLevel.GREEN -> ada.onlineDot
+                                ConnectionLevel.YELLOW, ConnectionLevel.ORANGE -> ada.statusWarnDot
+                                ConnectionLevel.RED -> ada.statusErrorDot
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(dotColor),
+                            )
+                        }
+                    },
+                    actions = {
+                        IconButton(onClick = {
+                            searchActive = !searchActive
+                            if (!searchActive) searchQuery = ""
+                        }) {
+                            Icon(
+                                imageVector = if (searchActive) Icons.Default.Close else Icons.Outlined.Search,
+                                contentDescription = stringResource(R.string.cd_search),
+                            )
+                        }
+                        IconButton(onClick = { showMyQrDialog = true }) {
+                            Icon(
+                                imageVector = Icons.Outlined.QrCode2,
+                                contentDescription = stringResource(R.string.cd_my_qr),
+                            )
+                        }
+                        IconButton(onClick = onOpenBridge) {
+                            Icon(
+                                imageVector = Icons.Outlined.Shield,
+                                contentDescription = "Bridge settings",
+                            )
+                        }
+                    },
+                )
+                HorizontalDivider(thickness = 1.dp, color = ada.hairline)
+            }
         },
-        // V-26: Bottom navigation bar
         bottomBar = {
-            val bottomNavItemColors = NavigationBarItemDefaults.colors(
-                selectedIconColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                selectedTextColor = MaterialTheme.colorScheme.onBackground,
-                indicatorColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.62f),
-                unselectedIconColor = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.72f),
-                unselectedTextColor = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.72f),
-            )
-            NavigationBar(
-                containerColor = Color.Transparent,
-                tonalElevation = 0.dp,
-            ) {
-                NavigationBarItem(
-                    selected = selectedTab == MainTab.CHATS,
-                    onClick = { selectedTab = MainTab.CHATS },
-                    icon = { Icon(Icons.Default.ChatBubble, contentDescription = null) },
-                    label = { Text(stringResource(R.string.nav_chats), maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis) },
-                    alwaysShowLabel = false,
-                    colors = bottomNavItemColors,
+            Column {
+                HorizontalDivider(thickness = 1.dp, color = ada.hairline)
+                val bottomNavItemColors = NavigationBarItemDefaults.colors(
+                    selectedIconColor = MaterialTheme.colorScheme.primary,
+                    selectedTextColor = MaterialTheme.colorScheme.onBackground,
+                    indicatorColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
+                    unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                    unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                NavigationBarItem(
-                    selected = selectedTab == MainTab.CALLS,
-                    onClick = { selectedTab = MainTab.CALLS; viewModel.refreshCallHistory() },
-                    icon = { Icon(Icons.Default.Call, contentDescription = null) },
-                    label = { Text(stringResource(R.string.nav_calls), maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis) },
-                    alwaysShowLabel = false,
-                    colors = bottomNavItemColors,
-                )
-                NavigationBarItem(
-                    selected = false,
-                    onClick = onOpenSettings,
-                    icon = { Icon(Icons.Outlined.Settings, contentDescription = null) },
-                    label = { Text(stringResource(R.string.settings_title), maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis) },
-                    alwaysShowLabel = false,
-                    colors = bottomNavItemColors,
-                )
+                NavigationBar(
+                    containerColor = ada.navSurface,
+                    tonalElevation = 0.dp,
+                ) {
+                    NavigationBarItem(
+                        selected = selectedTab == MainTab.CHATS,
+                        onClick = { selectedTab = MainTab.CHATS },
+                        icon = {
+                            Icon(
+                                imageVector = if (selectedTab == MainTab.CHATS) Icons.Filled.ChatBubble else Icons.Outlined.ChatBubbleOutline,
+                                contentDescription = null,
+                            )
+                        },
+                        label = {
+                            Text(
+                                text = stringResource(R.string.nav_chats),
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        },
+                        alwaysShowLabel = true,
+                        colors = bottomNavItemColors,
+                    )
+                    NavigationBarItem(
+                        selected = selectedTab == MainTab.CALLS,
+                        onClick = {
+                            selectedTab = MainTab.CALLS
+                            viewModel.refreshCallHistory()
+                        },
+                        icon = {
+                            Icon(
+                                imageVector = if (selectedTab == MainTab.CALLS) Icons.Filled.Call else Icons.Outlined.Call,
+                                contentDescription = null,
+                            )
+                        },
+                        label = {
+                            Text(
+                                text = stringResource(R.string.nav_calls),
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        },
+                        alwaysShowLabel = true,
+                        colors = bottomNavItemColors,
+                    )
+                    NavigationBarItem(
+                        selected = false,
+                        onClick = onOpenSettings,
+                        icon = {
+                            Icon(
+                                imageVector = Icons.Outlined.Settings,
+                                contentDescription = null,
+                            )
+                        },
+                        label = {
+                            Text(
+                                text = stringResource(R.string.settings_title),
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        },
+                        alwaysShowLabel = true,
+                        colors = bottomNavItemColors,
+                    )
+                }
             }
         },
         floatingActionButton = {
-            // V-27: Expandable FAB — only on Chats tab
             if (selectedTab == MainTab.CHATS) {
                 Column(horizontalAlignment = Alignment.End) {
-                AnimatedVisibility(
-                    visible = fabExpanded,
-                    enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
-                    exit = slideOutVertically(targetOffsetY = { it }) + fadeOut(),
-                ) {
-                    Column(
-                        horizontalAlignment = Alignment.End,
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.padding(bottom = 12.dp),
+                    AnimatedVisibility(
+                        visible = fabExpanded,
+                        enter = slideInVertically(initialOffsetY = { it / 2 }) + fadeIn(tween(180)),
+                        exit = slideOutVertically(targetOffsetY = { it / 2 }) + fadeOut(tween(150)),
                     ) {
-                        SmallFloatingActionButton(
-                            onClick = {
-                                fabExpanded = false
-                                onOpenQrScanner()
-                            },
+                        Column(
+                            horizontalAlignment = Alignment.End,
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.padding(bottom = 12.dp),
                         ) {
-                            Icon(Icons.Default.QrCodeScanner, contentDescription = stringResource(R.string.cd_scan_qr))
-                        }
-                        SmallFloatingActionButton(
-                            onClick = {
-                                fabExpanded = false
-                                showCreateGroupDialog = true
-                            },
-                        ) {
-                            Icon(Icons.Default.Group, contentDescription = stringResource(R.string.cd_new_group))
-                        }
-                        SmallFloatingActionButton(
-                            onClick = {
-                                fabExpanded = false
-                                showAddDialog = true
-                            },
-                        ) {
-                            Icon(Icons.AutoMirrored.Filled.Chat, contentDescription = stringResource(R.string.cd_new_chat))
+                            FabMenuAction(
+                                icon = Icons.Outlined.QrCodeScanner,
+                                label = stringResource(R.string.cd_scan_qr),
+                                onClick = {
+                                    fabExpanded = false
+                                    onOpenQrScanner()
+                                },
+                            )
+                            FabMenuAction(
+                                icon = Icons.Outlined.GroupAdd,
+                                label = stringResource(R.string.cd_new_group),
+                                onClick = {
+                                    fabExpanded = false
+                                    showCreateGroupDialog = true
+                                },
+                            )
+                            FabMenuAction(
+                                icon = Icons.AutoMirrored.Outlined.Chat,
+                                label = stringResource(R.string.cd_new_chat),
+                                onClick = {
+                                    fabExpanded = false
+                                    showAddDialog = true
+                                },
+                            )
                         }
                     }
+                    FloatingActionButton(
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            fabExpanded = !fabExpanded
+                        },
+                        shape = RoundedCornerShape(16.dp),
+                        containerColor = MaterialTheme.colorScheme.primary,
+                        contentColor = MaterialTheme.colorScheme.onPrimary,
+                        elevation = FloatingActionButtonDefaults.elevation(
+                            defaultElevation = 2.dp,
+                            pressedElevation = 4.dp,
+                        ),
+                    ) {
+                        Icon(
+                            imageVector = if (fabExpanded) Icons.Default.Close else Icons.Default.Add,
+                            contentDescription = stringResource(R.string.cd_new_chat),
+                        )
+                    }
                 }
-                FloatingActionButton(onClick = {
-                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    fabExpanded = !fabExpanded
-                }) {
-                    Icon(
-                        if (fabExpanded) Icons.Default.Close else Icons.Default.Add,
-                        contentDescription = "New Chat",
-                    )
-                }
-            }
             }
         },
     ) { padding ->
-        Column(modifier = Modifier.padding(padding)) {
-            // ── Connection health bar (all tabs) ─────────────────────────
-            val connectionLevel by viewModel.connectionLevel.collectAsState()
-            val lastTransportOutcome by viewModel.lastTransportOutcome.collectAsState()
-            com.ada.messenger.ui.components.ConnectionStatusBar(
+        Column(modifier = Modifier.padding(padding).fillMaxSize()) {
+            ConnectionStatusBar(
                 level = connectionLevel,
                 lastOutcome = lastTransportOutcome,
             )
-            // ──────────────────────────────────────────────────────────────
+
             if (selectedTab == MainTab.CALLS) {
                 CallsTabContent(history = callHistory, modifier = Modifier.fillMaxSize())
             } else {
-            // V-22: Search bar
-            AnimatedVisibility(visible = searchActive) {
-                OutlinedTextField(
-                    value = searchQuery,
-                    onValueChange = { searchQuery = it },
-                    placeholder = { Text(stringResource(R.string.search_chats_hint)) },
-                    singleLine = true,
-                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-                    trailingIcon = {
-                        if (searchQuery.isNotEmpty()) {
-                            IconButton(onClick = { searchQuery = "" }) {
-                                Icon(Icons.Default.Close, contentDescription = stringResource(R.string.button_clear))
+                AnimatedVisibility(visible = searchActive) {
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        placeholder = {
+                            Text(
+                                text = stringResource(R.string.search_chats_hint),
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                        },
+                        singleLine = true,
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Outlined.Search,
+                                contentDescription = null,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        },
+                        trailingIcon = {
+                            if (searchQuery.isNotEmpty()) {
+                                IconButton(onClick = { searchQuery = "" }) {
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = stringResource(R.string.button_clear),
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedContainerColor = ada.cardSurface,
+                            unfocusedContainerColor = ada.cardSurface,
+                            focusedBorderColor = MaterialTheme.colorScheme.primary,
+                            unfocusedBorderColor = ada.hairline,
+                        ),
+                    )
+                }
+
+                if (isLoading && filteredConversations.isEmpty() && searchQuery.isBlank()) {
+                    ShimmerConversationList()
+                } else if (filteredConversations.isEmpty() && searchQuery.isBlank()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(horizontal = 32.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(20.dp),
+                                color = ada.cardSurface,
+                                border = BorderStroke(1.dp, ada.hairline),
+                                modifier = Modifier.size(68.dp),
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Forum,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(28.dp),
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = stringResource(R.string.main_no_chats),
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onBackground,
+                                textAlign = TextAlign.Center,
+                            )
+                            Text(
+                                text = stringResource(R.string.main_no_chats_hint),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center,
+                            )
+                            Spacer(Modifier.height(6.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Button(
+                                    onClick = { showAddDialog = true },
+                                    shape = RoundedCornerShape(12.dp),
+                                    contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Outlined.Chat,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(stringResource(R.string.cd_new_chat))
+                                }
+                                OutlinedButton(
+                                    onClick = onOpenQrScanner,
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = BorderStroke(1.dp, ada.hairline),
+                                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.QrCodeScanner,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("QR")
+                                }
                             }
                         }
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 4.dp),
-                    shape = RoundedCornerShape(24.dp),
-                )
-            }
-
-            if (isLoading && filteredConversations.isEmpty() && searchQuery.isBlank()) {
-                // V-40: Skeleton shimmer loading
-                ShimmerConversationList()
-            } else if (filteredConversations.isEmpty() && searchQuery.isBlank()) {
-                // V-37: Animated empty state
-                Box(
-                    modifier = Modifier.fillMaxSize(),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    val infiniteTransition = rememberInfiniteTransition(label = "emptyState")
-                    val bounceOffset by infiniteTransition.animateFloat(
-                        initialValue = 0f,
-                        targetValue = -12f,
-                        animationSpec = infiniteRepeatable(
-                            animation = tween(800, easing = FastOutSlowInEasing),
-                            repeatMode = RepeatMode.Reverse,
-                        ),
-                        label = "bounce",
-                    )
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(
-                            text = "💬",
-                            fontSize = 56.sp,
-                            modifier = Modifier.offset(y = bounceOffset.dp),
-                        )
-                        Spacer(Modifier.height(12.dp))
-                        Text(
-                            text = stringResource(R.string.main_no_chats),
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            text = stringResource(R.string.main_no_chats_hint),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                        )
                     }
-                }
-            } else {
-                // V-20: Wrap in Box for potential future pull-to-refresh
-                Box(modifier = Modifier.fillMaxSize()) {
-                    LazyColumn(
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        items(filteredConversations, key = { it.id }) { conv ->
-                            // V-28: Conversation row appear animation
-                            val rowAlpha = remember { androidx.compose.animation.core.Animatable(0f) }
-                            val rowOffsetY = remember { androidx.compose.animation.core.Animatable(24f) }
-                            LaunchedEffect(Unit) {
-                                launch { rowAlpha.animateTo(1f, tween(300)) }
-                                launch { rowOffsetY.animateTo(0f, tween(300, easing = FastOutSlowInEasing)) }
-                            }
-                            // V-21: Swipe-to-archive (delete)
-                            val dismissState = rememberSwipeToDismissBoxState(
-                                confirmValueChange = { value ->
-                                    if (value != SwipeToDismissBoxValue.Settled) {
-                                        convToDelete = conv
-                                    }
-                                    false // don't auto-dismiss, show dialog instead
-                                },
-                            )
-                            SwipeToDismissBox(
-                                state = dismissState,
-                                modifier = Modifier
-                                    .animateItemPlacement(tween(300))
-                                    .graphicsLayer {
-                                        alpha = rowAlpha.value
-                                        translationY = rowOffsetY.value
-                                    },
-                                backgroundContent = {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxSize()
-                                            .background(
-                                                MaterialTheme.colorScheme.errorContainer,
-                                                RoundedCornerShape(16.dp),
-                                            )
-                                            .padding(horizontal = 20.dp),
-                                        contentAlignment = Alignment.CenterEnd,
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Filled.Delete,
-                                            contentDescription = null,
-                                            tint = MaterialTheme.colorScheme.onErrorContainer,
-                                        )
-                                    }
-                                },
-                                enableDismissFromStartToEnd = false,
-                            ) {
-                                ConversationRow(
-                                    conv = conv,
-                                    isOnline = conv.peerIdB64?.let { peerId -> (peerId in onlinePeers).takeIf { it } },
-                                    isVerified = conv.peerIdB64?.let { it in verifiedContacts } ?: false,
-                                    onClick = {
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        onChatSelected(conv.id, conv.displayName.ifBlank { conv.id })
-                                    },
-                                    onLongClick = {
-                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        convToDelete = conv
+                } else {
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        LazyColumn(
+                            contentPadding = PaddingValues(vertical = 4.dp),
+                        ) {
+                            items(filteredConversations, key = { it.id }) { conv ->
+                                val dismissState = rememberSwipeToDismissBoxState(
+                                    confirmValueChange = { value ->
+                                        if (value != SwipeToDismissBoxValue.Settled) {
+                                            convToDelete = conv
+                                        }
+                                        false
                                     },
                                 )
+                                SwipeToDismissBox(
+                                    state = dismissState,
+                                    modifier = Modifier.animateItemPlacement(tween(220)),
+                                    backgroundContent = {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .background(MaterialTheme.colorScheme.errorContainer)
+                                                .padding(horizontal = 24.dp),
+                                            contentAlignment = Alignment.CenterEnd,
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Filled.Delete,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.onErrorContainer,
+                                            )
+                                        }
+                                    },
+                                    enableDismissFromStartToEnd = false,
+                                ) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .background(MaterialTheme.colorScheme.background),
+                                    ) {
+                                        ConversationRow(
+                                            conv = conv,
+                                            isOnline = conv.peerIdB64?.let { peerId -> (peerId in onlinePeers).takeIf { it } },
+                                            isVerified = conv.peerIdB64?.let { it in verifiedContacts } ?: false,
+                                            onClick = {
+                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                onChatSelected(conv.id, conv.displayName.ifBlank { conv.id })
+                                            },
+                                            onLongClick = {
+                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                convToDelete = conv
+                                            },
+                                        )
+                                        HorizontalDivider(
+                                            modifier = Modifier.padding(start = 78.dp, end = 16.dp),
+                                            thickness = 0.5.dp,
+                                            color = ada.hairline,
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
-    } // end Chats tab else branch
         }
     }
 
@@ -426,9 +539,9 @@ fun MainScreen(
     if (showAddDialog) {
         NewChatDialog(
             onDismiss = { showAddDialog = false },
-            onScanQr   = { showAddDialog = false; onOpenQrScanner() },
+            onScanQr = { showAddDialog = false; onOpenQrScanner() },
             onCreateGroup = { showAddDialog = false; showCreateGroupDialog = true },
-            onConfirm  = { rawContact ->
+            onConfirm = { rawContact ->
                 if (isCleanMode) {
                     errorCleanMode
                 } else if (viewModel.importContactFromText(rawContact)) {
@@ -437,7 +550,7 @@ fun MainScreen(
                 } else {
                     errorInvalidLink
                 }
-            }
+            },
         )
     }
 
@@ -490,6 +603,40 @@ fun MainScreen(
     }
 }
 
+@Composable
+private fun FabMenuAction(
+    icon: ImageVector,
+    label: String,
+    onClick: () -> Unit,
+) {
+    val ada = MaterialTheme.adaColors
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(14.dp),
+        color = ada.cardSurface,
+        border = BorderStroke(1.dp, ada.hairline),
+        shadowElevation = 2.dp,
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(19.dp),
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+        }
+    }
+}
+
 // ── My QR dialog ───────────────────────────────────────────────────────────────
 
 @Composable
@@ -510,22 +657,30 @@ private fun MyQrDialog(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                OwnAvatar(index = avatarIndex, size = 64.dp)
+                OwnAvatar(index = avatarIndex, size = 60.dp)
                 if (contactJson != null) {
-                    QrCodeImage(
-                        content = contactJson,
-                        size = 240.dp,
-                        modifier = Modifier.align(Alignment.CenterHorizontally),
-                    )
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = Color.White,
+                        border = BorderStroke(1.dp, MaterialTheme.adaColors.hairline),
+                    ) {
+                        Box(modifier = Modifier.padding(12.dp)) {
+                            QrCodeImage(
+                                content = contactJson,
+                                size = 216.dp,
+                            )
+                        }
+                    }
                     Text(
                         text = displayName,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
                     )
                     Text(
                         text = stringResource(R.string.dialog_my_contact_desc),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
                     )
                     if (contactLink != null) {
                         val shareTitle = stringResource(R.string.dialog_share_contact_chooser)
@@ -537,9 +692,10 @@ private fun MyQrDialog(
                                 }
                                 context.startActivity(Intent.createChooser(intent, shareTitle))
                             },
+                            shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Icon(Icons.Outlined.Share, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(8.dp))
                             Text(stringResource(R.string.dialog_share_contact_link))
                         }
@@ -566,120 +722,104 @@ private fun ConversationRow(
     onClick: () -> Unit,
     onLongClick: () -> Unit,
 ) {
-    // V-18: Card-style conversation rows — elevated, rounded
-    ElevatedCard(
-        shape = RoundedCornerShape(16.dp),
-        elevation = CardDefaults.elevatedCardElevation(defaultElevation = 2.dp),
+    val ada = MaterialTheme.adaColors
+    Row(
         modifier = Modifier
             .fillMaxWidth()
-            .combinedClickable(onClick = onClick, onLongClick = onLongClick),
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        if (conv.isGroup) {
+            GroupAvatar(size = 50.dp)
+        } else {
+            PeerAvatar(
+                peerId = conv.peerIdB64 ?: conv.id,
+                displayName = conv.displayName,
+                size = 50.dp,
+                isOnline = isOnline,
+            )
+        }
+
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
         ) {
-            // Avatar
-            if (conv.isGroup) {
-                GroupAvatar(size = 48.dp)
-            } else {
-                PeerAvatar(
-                    peerId = conv.peerIdB64 ?: conv.id,
-                    displayName = conv.displayName,
-                    size = 48.dp,
-                    isOnline = isOnline,
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f, fill = false),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Text(
+                        text = conv.displayName.ifBlank { conv.id.take(12) + "…" },
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = if (conv.unreadCount > 0) FontWeight.Bold else FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onBackground,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (isVerified) {
+                        Icon(
+                            imageVector = Icons.Filled.VerifiedUser,
+                            contentDescription = "Verified",
+                            tint = ada.verifiedBadge,
+                            modifier = Modifier.size(15.dp),
+                        )
+                    }
+                }
+                Text(
+                    text = formatTime(conv.lastActivityMs),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (conv.unreadCount > 0)
+                        MaterialTheme.colorScheme.primary
+                    else
+                        MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(start = 8.dp),
                 )
             }
 
-            // Main content
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                // Name + time row
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Row(
-                        modifier = Modifier.weight(1f, fill = false),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                val displayText = conversationPreviewText(conv)
+                Text(
+                    text = displayText,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (conv.unreadCount > 0)
+                        MaterialTheme.colorScheme.onBackground.copy(alpha = 0.88f)
+                    else
+                        MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+
+                if (conv.unreadCount > 0) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .padding(start = 10.dp)
+                            .defaultMinSize(minWidth = 20.dp, minHeight = 20.dp)
+                            .background(
+                                color = MaterialTheme.colorScheme.primary,
+                                shape = RoundedCornerShape(50),
+                            )
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
                     ) {
                         Text(
-                            text = conv.displayName.ifBlank { conv.id.take(12) + "…" },
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = if (conv.unreadCount > 0) FontWeight.Bold else FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false),
+                            text = if (conv.unreadCount > 99) "99+" else conv.unreadCount.toString(),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onPrimary,
+                            fontWeight = FontWeight.SemiBold,
                         )
-                        if (isVerified) {
-                            Icon(
-                                imageVector = Icons.Filled.VerifiedUser,
-                                contentDescription = "Verified",
-                                tint = Color(0xFF66BB6A),
-                                modifier = Modifier.size(15.dp),
-                            )
-                        }
-                    }
-                    Text(
-                        text = formatTime(conv.lastActivityMs),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (conv.unreadCount > 0)
-                            MaterialTheme.colorScheme.primary
-                        else
-                            MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(start = 8.dp),
-                    )
-                }
-
-                // Preview + unread badge row
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    val displayText = conversationPreviewText(conv)
-                    Text(
-                        text = displayText,
-                        modifier = Modifier.weight(1f),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = if (conv.unreadCount > 0)
-                            MaterialTheme.colorScheme.onSurface.copy(alpha = 0.85f)
-                        else
-                            MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-
-                    // V-19: Unread count pill badge
-                    if (conv.unreadCount > 0) {
-                        val pulse = rememberInfiniteTransition(label = "badge_pulse")
-                        val scale by pulse.animateFloat(
-                            initialValue = 1f,
-                            targetValue = 1.12f,
-                            animationSpec = infiniteRepeatable(tween(700), RepeatMode.Reverse),
-                            label = "badge_scale",
-                        )
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .scale(scale)
-                                .padding(start = 8.dp)
-                                .defaultMinSize(minWidth = 20.dp, minHeight = 20.dp)
-                                .background(
-                                    color = MaterialTheme.colorScheme.primary,
-                                    shape = RoundedCornerShape(50),
-                                )
-                                .padding(horizontal = 6.dp, vertical = 2.dp),
-                        ) {
-                            Text(
-                                text = if (conv.unreadCount > 99) "99+" else conv.unreadCount.toString(),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onPrimary,
-                                fontWeight = FontWeight.Bold,
-                            )
-                        }
                     }
                 }
             }
@@ -716,14 +856,16 @@ private fun NewChatDialog(
                     supportingText = {
                         Text(validationError ?: stringResource(R.string.dialog_new_chat_hint))
                     },
+                    shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth(),
                 )
                 OutlinedButton(
                     onClick = onScanQr,
+                    shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Icon(
-                        imageVector = Icons.Default.QrCodeScanner,
+                        imageVector = Icons.Outlined.QrCodeScanner,
                         contentDescription = null,
                         modifier = Modifier.size(18.dp),
                     )
@@ -732,10 +874,11 @@ private fun NewChatDialog(
                 }
                 OutlinedButton(
                     onClick = onCreateGroup,
+                    shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Icon(
-                        imageVector = Icons.Default.Add,
+                        imageVector = Icons.Outlined.GroupAdd,
                         contentDescription = null,
                         modifier = Modifier.size(18.dp),
                     )
@@ -773,6 +916,7 @@ private fun CreateGroupDialog(
                 onValueChange = { groupName = it },
                 label = { Text("Название группы") },
                 singleLine = true,
+                shape = RoundedCornerShape(12.dp),
                 modifier = Modifier.fillMaxWidth(),
             )
         },
@@ -836,61 +980,58 @@ private fun formatTime(ms: Long): String {
     }
 }
 
-// V-40: Skeleton shimmer loading placeholder
 @Composable
 private fun ShimmerConversationList() {
+    val ada = MaterialTheme.adaColors
     val shimmerTransition = rememberInfiniteTransition(label = "shimmer")
     val shimmerAlpha by shimmerTransition.animateFloat(
-        initialValue = 0.3f,
-        targetValue = 0.7f,
+        initialValue = 0.25f,
+        targetValue = 0.55f,
         animationSpec = infiniteRepeatable(
-            animation = tween(800),
+            animation = tween(900),
             repeatMode = RepeatMode.Reverse,
         ),
         label = "shimmerAlpha",
     )
-    LazyColumn(
-        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
+    LazyColumn(contentPadding = PaddingValues(vertical = 4.dp)) {
         items(6) {
-            ElevatedCard(
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
                 Row(
-                    modifier = Modifier.padding(16.dp),
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    // Circle avatar placeholder
                     Surface(
-                        shape = MaterialTheme.shapes.extraLarge,
+                        shape = CircleShape,
                         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = shimmerAlpha),
-                        modifier = Modifier.size(42.dp),
+                        modifier = Modifier.size(50.dp),
                     ) {}
-                    Column(modifier = Modifier.weight(1f)) {
-                        // Name placeholder
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
                         Surface(
-                            shape = RoundedCornerShape(4.dp),
+                            shape = RoundedCornerShape(6.dp),
                             color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = shimmerAlpha),
                             modifier = Modifier
                                 .height(14.dp)
-                                .fillMaxWidth(0.5f),
+                                .fillMaxWidth(0.45f),
                         ) {}
-                        Spacer(Modifier.height(6.dp))
-                        // Message placeholder
                         Surface(
-                            shape = RoundedCornerShape(4.dp),
+                            shape = RoundedCornerShape(6.dp),
                             color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = shimmerAlpha * 0.7f),
                             modifier = Modifier
-                                .height(10.dp)
-                                .fillMaxWidth(0.8f),
+                                .height(11.dp)
+                                .fillMaxWidth(0.75f),
                         ) {}
                     }
                 }
+                HorizontalDivider(
+                    modifier = Modifier.padding(start = 78.dp, end = 16.dp),
+                    thickness = 0.5.dp,
+                    color = ada.hairline,
+                )
             }
         }
     }
 }
-

@@ -58,12 +58,12 @@ object AdaConfig {
     // ── Messaging limits ─────────────────────────────────────────────────
     /** Max text length before Rust rejects (64 KB); UI enforces a lower limit. */
     const val MAX_TEXT_LENGTH = 60_000
-    /** Max file size for attachments (1.5 GB limit to avoid JVM out of memory before streaming refactor). */
-    const val MAX_FILE_SIZE = 50_000L * 1024 * 1024
+    /** Max file size for attachments (1.5 GB hard cap). */
+    const val MAX_FILE_SIZE = 1_536L * 1024 * 1024
     /** Max group size enforced by Rust sender-keys. */
     const val MAX_GROUP_SIZE = 16
-    /** Max group size for video calls (bandwidth-limited). */
-    const val MAX_VIDEO_CALL_GROUP_SIZE = 8
+    /** Max group size for voice/video mesh calls (unified 2x3 grid limit). */
+    const val MAX_VIDEO_CALL_GROUP_SIZE = 6
 
     // ── Timeouts ─────────────────────────────────────────────────────────
     /** Ring timeout for unanswered outgoing calls (ms). */

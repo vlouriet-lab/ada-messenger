@@ -1,76 +1,66 @@
-# CI-пайплайн: сборка Windows-инсталлятора ADA Messenger.
+# CI-пайплайн: сборка и проверка Windows-инсталлятора ADA Messenger.
 #
-# Использует фичу `desktop` (Cargo) — JNI для Compose Desktop без android_logger,
-# который компилируется только для Android и ломает сборку на Windows.
-#
-# Срабатывает при пуше в main, при теге v* и вручную (workflow_dispatch).
-# Инсталлятор публикуется в артефактах; при теге — прикрепляется к релизу.
+# Минимальные права (contents: read) для всех push/PR-триггеров.
+# Публикация релизов выполняется исключительно через gated-пайплайн release.yml.
 
 name: Build Windows Installer
 
 on:
   push:
     branches: [main]
-    tags: ['v*']
   pull_request:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build-windows:
-    name: Сборка Windows-инсталлятора
+    name: Сборка и тесты Windows Desktop
     runs-on: windows-latest
-    permissions:
-      contents: write
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Установка детерминированных флагов сборки
+        shell: pwsh
+        run: |
+          $epoch = (git log -1 --pretty=%ct).Trim()
+          echo "SOURCE_DATE_EPOCH=$epoch" >> $env:GITHUB_ENV
+          echo "RUSTFLAGS=--remap-path-prefix=$($env:GITHUB_WORKSPACE)=/ada-src" >> $env:GITHUB_ENV
 
       - name: Установка JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           java-version: '17'
           distribution: temurin
 
       - name: Установка Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: ada-core
 
-      - name: Установка NSIS
-        run: choco install nsis -y
+      - name: Установка NSIS (зафиксированная версия)
+        run: choco install nsis --version=3.10 --yes
 
-      # audiopus_sys пытается собрать Opus через CMake, но CMake 4.x (VS 2026)
-      # несовместим со старым cmake_minimum_required(VERSION 2.8) в исходниках Opus.
-      # Решение: собираем Opus через vcpkg заранее и указываем путь через LIBOPUS_LIB_DIR.
-      # audiopus_sys при наличии LIBOPUS_LIB_DIR полностью пропускает CMake.
-      - name: Установка Opus через vcpkg (fix CMake 4.x)
+      - name: Unit-тесты Desktop
+        working-directory: android-app
         shell: pwsh
-        run: |
-          vcpkg install opus:x64-windows-static
-          $opusLib = "C:\vcpkg\installed\x64-windows-static"
-          echo "LIBOPUS_LIB_DIR=$opusLib" >> $env:GITHUB_ENV
-          echo "OPUS_STATIC=1" >> $env:GITHUB_ENV
+        run: ./gradlew :desktopApp:desktopTest -x :desktopApp:buildDesktopAdaCore --console=plain --no-daemon
 
       - name: Сборка инсталлятора (без подписи)
         shell: pwsh
         run: ./build-installer-windows.ps1 -SkipSigning
 
-      - name: Загрузка инсталлятора как артефакт
-        uses: actions/upload-artifact@v4
+      - name: Загрузка инсталлятора и SHA256SUMS.txt как артефакт
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ada-messenger-windows-installer
-          path: releases/*.exe
+          path: |
+            releases/*.exe
+            releases/SHA256SUMS.txt
           if-no-files-found: error
-
-      # При теге — прикрепляем инсталлятор к GitHub Release автоматически.
-      - name: Прикрепление инсталлятора к релизу
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: releases/*.exe
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
+          retention-days: 14

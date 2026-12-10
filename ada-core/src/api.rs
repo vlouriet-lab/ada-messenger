@@ -12,7 +12,7 @@ use crate::{
     bridge::{
         mailbox::{
             fresh_bridge_auth, http_ack_challenge, http_pull_challenge, http_push_challenge,
-            recv_frame, register_challenge, send_frame, verify_bridge_fingerprint,
+            recv_frame, register_challenge, send_frame, verify_bridge_identity,
             BridgeDeliveryLane, BridgeEnvelope, BridgeFrame, BridgePushDisposition, HttpAckRequest,
             HttpAckResponse, HttpPullRequest, HttpPullResponse, HttpPushRequest, HttpPushResponse,
         },
@@ -61,6 +61,10 @@ const SYNC_REQUEST_COOLDOWN_MS: u64 = 15_000;
 const SYNC_KNOWN_IDS_MAX: usize = 256;
 /// Max missing messages included in one sync response.
 const SYNC_MESSAGES_PER_RESPONSE_MAX: usize = 128;
+/// Max consecutive paginated `has_more` sync rounds per peer (prevents infinite sync loops).
+const SYNC_MAX_CONSECUTIVE_ROUNDS: u32 = 16;
+/// Max chunk indices serviced per single `ChunkRequest` message.
+const CHUNK_REQUEST_MAX_INDICES: usize = 64;
 /// Max window scanned locally when building sync diff.
 const SYNC_MESSAGES_SCAN_WINDOW: usize = SYNC_MESSAGES_PER_RESPONSE_MAX * 4;
 /// Timeout budget for quick iroh attempt before switching to bridge path.
@@ -70,7 +74,83 @@ const BRIDGE_HTTP_MAILBOX_TIMEOUT_SECS: u64 = 15;
 ///
 /// Manifests are fetched from every configured operator in one pass, so a single
 /// black-holed operator URL must not be able to stall the manifests that follow it.
-const BRIDGE_MANIFEST_FETCH_TIMEOUT_SECS: u64 = 20;
+/// KV key: JSON array of revoked built-in / user manifest publisher keys (hex).
+const REVOKED_MANIFEST_KEYS_KV: &str = "config/revoked_manifest_keys_json";
+/// Hard response size cap for HTTP/HTTPS bridge manifest fetches (512 KiB).
+const MAX_MANIFEST_RESPONSE_BYTES: usize = 512 * 1024;
+/// Per-request HTTP timeout for user-initiated manifest URL imports (12 s).
+const MANIFEST_IMPORT_TIMEOUT_SECS: u64 = 12;
+
+fn validate_manifest_fetch_url(url: &str) -> Result<reqwest::Url> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 {
+        return Err(ADAError::Bridge("manifest URL length out of bounds".into()));
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| ADAError::Bridge(format!("invalid manifest URL: {}", e)))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ADAError::Bridge(
+            "manifest URL must not contain embedded credentials".into(),
+        ));
+    }
+    #[cfg(test)]
+    if parsed.scheme() == "http"
+        && matches!(parsed.host_str(), Some("127.0.0.1") | Some("localhost"))
+    {
+        return Ok(parsed);
+    }
+    if parsed.scheme() != "https" {
+        return Err(ADAError::Bridge(format!(
+            "manifest URL must use https:// (got '{}')",
+            parsed.scheme()
+        )));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| ADAError::Bridge("manifest URL missing host".into()))?;
+    let bare = host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    if bare.parse::<std::net::IpAddr>().is_ok()
+        || !bare.contains('.')
+        || bare == "localhost"
+        || bare.ends_with(".localhost")
+        || bare.ends_with(".local")
+        || bare.ends_with(".internal")
+        || bare.ends_with(".home.arpa")
+        || bare.ends_with(".lan")
+    {
+        return Err(ADAError::Bridge(format!(
+            "manifest URL host '{}' is forbidden (SSRF protection)",
+            host
+        )));
+    }
+    Ok(parsed)
+}
+
+async fn read_bounded_http_text(mut response: reqwest::Response, max_bytes: usize) -> Result<String> {
+    if let Some(len) = response.content_length() {
+        if len as usize > max_bytes {
+            return Err(ADAError::Bridge(format!(
+                "manifest response too large ({} > {} bytes)",
+                len, max_bytes
+            )));
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| ADAError::Bridge(format!("manifest body read: {}", e)))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(ADAError::Bridge(format!(
+                "manifest response exceeded {} byte limit",
+                max_bytes
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf).map_err(|e| ADAError::Bridge(format!("manifest UTF-8: {}", e)))
+}
 
 fn spawn_background_task<F>(task_name: &'static str, future: F)
 where
@@ -159,6 +239,20 @@ pub enum ADAEvent {
         has_video: bool,
         state: crate::media::call::CallState,
         answer_sdp: Option<String>,
+    },
+    /// Explicit call failure event (signaling failure, ring/ICE timeout, transport error)
+    CallFailed {
+        call_id: CallId,
+        peer: PeerId,
+        has_video: bool,
+        reason: String,
+    },
+    /// Explicit call unavailable event (route cannot carry realtime media, e.g. mailbox-only / relay-only without live bridge)
+    CallUnavailable {
+        peer: PeerId,
+        has_video: bool,
+        reason: String,
+        detail: String,
     },
     /// File transfer event
     TransferEvent(TransferEvent),
@@ -291,11 +385,32 @@ const LINKED_IDENTITY_KV_KEY: &str = "ada/linked_identity.v1";
 const DEVICE_LINK_KEY_KV: &str = "ada/device_link_key.v1";
 /// KV key for the HTTP sync server URL of the linked device.
 const LINKED_DEVICE_SYNC_URL_KV: &str = "ada/linked_device_sync_url.v1";
-/// Magic prefix prepended to every sync push payload before AEAD encryption.
-const SYNC_MAGIC: &[u8] = b"ADASYN\x01";
-/// KV key prefix for idempotency/replay protection markers.
-/// Full key: `ada/sync_seen/<message_id>`.  Value is always `b"1"`.
+/// Magic prefix prepended to every sync push payload and bound as AEAD AAD (v2).
+const SYNC_MAGIC_V2: &[u8] = b"ADASYN\x02";
+/// KV key prefix for idempotency/replay protection markers (8B LE unix-sec timestamp).
 const SYNC_SEEN_KV_PREFIX: &str = "ada/sync_seen/";
+const SYNC_SEEN_RETENTION_SECS: i64 = 24 * 3600;
+
+fn derive_sync_subkey(master: &[u8; 32], info: &[u8]) -> zeroize::Zeroizing<[u8; 32]> {
+    let hk = hkdf::Hkdf::<sha2::Sha256>::new(None, master);
+    let mut out = zeroize::Zeroizing::new([0u8; 32]);
+    hk.expand(info, &mut *out)
+        .expect("HKDF-SHA256 32B expand is infallible");
+    out
+}
+
+fn ct_eq_str(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let max_len = ab.len().max(bb.len());
+    let mut diff = ab.len() ^ bb.len();
+    for i in 0..max_len {
+        let x = ab.get(i).copied().unwrap_or(0);
+        let y = bb.get(i).copied().unwrap_or(0);
+        diff |= (x ^ y) as usize;
+    }
+    std::hint::black_box(diff) == 0
+}
 
 /// The main ADA Core instance
 pub struct ADACore {
@@ -329,9 +444,18 @@ pub struct ADACore {
     media_proxies: parking_lot::RwLock<
         std::collections::HashMap<PeerId, Arc<crate::media::webrtc_proxy::WebRtcProxy>>,
     >,
+    /// Per-peer SDP ICE credentials cached so `WebRtcProxy` authenticates the local
+    /// libwebrtc UDP socket via RFC 5389 STUN `MESSAGE-INTEGRITY`.
+    media_ice_creds: parking_lot::RwLock<
+        std::collections::HashMap<[u8; 32], crate::media::webrtc_proxy::IceCredentials>,
+    >,
 
     /// Set of actively connected local Mesh peers
     active_mesh_peers: parking_lot::RwLock<std::collections::HashSet<PeerId>>,
+
+    /// Ephemeral Direct P2P (Circuit B) session grants keyed by real peer id bytes.
+    /// Never persisted: a restart always returns to relay-only.
+    direct_p2p_grants: parking_lot::RwLock<std::collections::HashMap<[u8; 32], DirectP2pSessionGrant>>,
 
     /// Off-grid multi-radio mesh engine (BLE Coded PHY, Wi-Fi Aware NAN, 5G Sidelink).
     mesh_radio_router: Arc<crate::network::mesh_radio::MeshRadioRouter>,
@@ -442,6 +566,8 @@ pub struct ADACore {
     /// Optional sync cursor per peer for paginated backlog catch-up.
     sync_peer_cursor_before_ts:
         parking_lot::RwLock<std::collections::HashMap<[u8; 32], Option<u64>>>,
+    /// Consecutive `has_more` sync rounds per peer (bounded by `SYNC_MAX_CONSECUTIVE_ROUNDS`).
+    sync_peer_rounds: parking_lot::RwLock<std::collections::HashMap<[u8; 32], u32>>,
     /// Number of sync rounds initiated or responded to.
     sync_rounds_total: std::sync::atomic::AtomicU64,
     /// Number of missing messages applied from sync responses.
@@ -524,10 +650,14 @@ struct ContactKeyRecord {
     /// The safety number the user compared at `verified_at_ms` (digits only).
     #[serde(default)]
     verified_safety_number: Option<String>,
-    /// Explicit flag whether direct P2P (IP-level hole punching) is allowed.
-    /// By default `false` (Relay-Only) until the contact is marked as verified/trusted.
+    /// Legacy boolean kept ONLY for on-disk JSON compatibility. It is never read as
+    /// a permission any more (`Verified` ≠ `Direct IP`); see `direct_p2p_policy`.
     #[serde(default)]
     pub direct_p2p_allowed: bool,
+    /// Per-contact Direct P2P policy (Anti-Deanon IP Shield v2).
+    /// Default `Never`: the contact never learns our IP.
+    #[serde(default)]
+    pub direct_p2p_policy: DirectP2pPolicy,
     /// A replacement bundle that arrived but has not been accepted by the user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending: Option<PublicBundle>,
@@ -542,8 +672,120 @@ impl ContactKeyRecord {
             verified_at_ms: None,
             verified_safety_number: None,
             direct_p2p_allowed: false,
+            direct_p2p_policy: DirectP2pPolicy::Never,
             pending: None,
         }
+    }
+
+    /// Policy actually in force: `AlwaysForMediaAndFiles` is only honoured while the
+    /// contact is verified and no key change is pending.
+    fn effective_direct_policy(&self) -> DirectP2pPolicy {
+        match self.direct_p2p_policy {
+            DirectP2pPolicy::AlwaysForMediaAndFiles
+                if self.verified_at_ms.is_none() || self.pending.is_some() =>
+            {
+                DirectP2pPolicy::Never
+            }
+            DirectP2pPolicy::AskPerSession | DirectP2pPolicy::AlwaysForMediaAndFiles
+                if self.pending.is_some() =>
+            {
+                DirectP2pPolicy::Never
+            }
+            other => other,
+        }
+    }
+}
+
+/// Per-contact Direct P2P (real-IP) policy.
+///
+/// Text DMs, protocol messages, gossip and background sync NEVER use direct paths
+/// regardless of this policy — it only governs interactive calls and large files
+/// through the lazily-created Circuit B.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DirectP2pPolicy {
+    /// IP always hidden (default).
+    #[default]
+    Never,
+    /// A temporary grant per call / file session, revoked when the session ends.
+    AskPerSession,
+    /// Automatic for calls and large files; only allowed for verified contacts.
+    AlwaysForMediaAndFiles,
+}
+
+impl DirectP2pPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Never => "never",
+            Self::AskPerSession => "ask_per_session",
+            Self::AlwaysForMediaAndFiles => "always_for_media_and_files",
+        }
+    }
+
+    pub fn from_str_key(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "never" => Some(Self::Never),
+            "ask_per_session" | "ask" => Some(Self::AskPerSession),
+            "always_for_media_and_files" | "always" => Some(Self::AlwaysForMediaAndFiles),
+            _ => None,
+        }
+    }
+}
+
+/// Maximum lifetime of one ephemeral Direct P2P grant.
+const DIRECT_P2P_GRANT_TTL: std::time::Duration = std::time::Duration::from_secs(2 * 60 * 60);
+/// KV key: JSON array of user/community custom DERP relay URLs.
+const CUSTOM_RELAYS_KV: &str = "config/custom_relay_urls_json";
+/// KV key: `"0"`/`"1"` — keep default n0 relays alongside the custom ones.
+const USE_DEFAULT_RELAYS_KV: &str = "config/use_default_n0_relays";
+/// Legacy single-relay key (pre Shield v2); migrated into `CUSTOM_RELAYS_KV`.
+const LEGACY_RELAY_NODE_KV: &str = "config/relay_node_url";
+
+/// Ephemeral, in-memory, per-peer Direct P2P session grant (never persisted).
+#[derive(Clone, Debug)]
+struct DirectP2pSessionGrant {
+    session_id: [u8; 16],
+    local_consented: bool,
+    remote_consented: bool,
+    remote_node_id: Option<[u8; 32]>,
+    remote_relay_url: Option<String>,
+    authorized: bool,
+    expires_at: std::time::Instant,
+}
+
+impl DirectP2pSessionGrant {
+    fn new() -> Self {
+        let mut session_id = [0u8; 16];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut session_id);
+        Self {
+            session_id,
+            local_consented: false,
+            remote_consented: false,
+            remote_node_id: None,
+            remote_relay_url: None,
+            authorized: false,
+            expires_at: std::time::Instant::now() + DIRECT_P2P_GRANT_TTL,
+        }
+    }
+}
+
+/// Decide whether an ICE candidate line may cross the wire or be handed to WebRTC.
+///
+/// All media goes through the local authenticated Iroh proxy (`127.0.0.1`), so real
+/// `host` / `srflx` / `prflx` / mDNS candidates are never needed — and each one would
+/// leak an IP address. Only loopback and `typ relay` candidates are allowed.
+fn ice_candidate_is_ip_safe(candidate: &str) -> bool {
+    let tokens: Vec<&str> = candidate.split_whitespace().collect();
+    // candidate:<foundation> <component> <proto> <priority> <ip> <port> typ <type> ...
+    if tokens.len() < 8 || tokens[6] != "typ" {
+        return false;
+    }
+    if tokens[7].eq_ignore_ascii_case("relay") {
+        return true;
+    }
+    match tokens[4].trim_matches(|c| c == '[' || c == ']').parse::<std::net::IpAddr>() {
+        Ok(ip) => ip.is_loopback(),
+        Err(_) => false,
     }
 }
 
@@ -710,6 +952,10 @@ impl ADACore {
         pattern: &crate::pattern_auth::PatternKey,
         display_name: &str,
     ) -> Result<Arc<Self>> {
+        // Stage 2.1: Enforce minimum 3 distinct colours on every new account registration.
+        if crate::pattern_auth::is_new_registration_dir(&config.storage.data_dir) {
+            pattern.validate_registration()?;
+        }
         let keys = crate::pattern_auth::derive_all_from_pattern(
             pattern,
             display_name,
@@ -742,6 +988,8 @@ impl ADACore {
         snapshot_json: &str,
         pattern: &crate::pattern_auth::PatternKey,
     ) -> Result<Arc<Self>> {
+        // Stage 2.1: Enforce minimum 3 distinct colours when setting desktop pattern from snapshot.
+        pattern.validate_registration()?;
         let snapshot: DeviceSnapshot =
             serde_json::from_str(snapshot_json).map_err(ADAError::Json)?;
         if snapshot.version != 1 {
@@ -822,9 +1070,25 @@ impl ADACore {
         let core =
             Self::with_identity_and_kv(config, identity, kv, Some(&keys.db_key)).await?;
 
+        // Stage 2.4: Populate authoritative MessageStore (`messages.db`) from snapshot too.
+        let names_by_peer: std::collections::HashMap<String, String> = snapshot
+            .peer_bundles
+            .iter()
+            .map(|b| (b.peer_id.to_base64(), b.display_name.clone()))
+            .collect();
+        for msg in &snapshot.recent_messages {
+            let name = names_by_peer
+                .get(&msg.peer_id)
+                .map(|s| s.as_str())
+                .unwrap_or(&msg.peer_id);
+            let _ = core
+                .messages
+                .upsert_synced_chat_message(msg, &core.identity.peer_id, name);
+        }
+
         tracing::info!(
             "[snapshot] created desktop core from snapshot: peer_id={}",
-            peer_id
+            crate::logging::redact_id(&peer_id.to_base64())
         );
         Ok(core)
     }
@@ -905,7 +1169,10 @@ impl ADACore {
             }
         }
 
-        let groups = Arc::new(GroupManager::new(identity.clone()));
+        let groups = Arc::new(GroupManager::new_with_storage(
+            identity.clone(),
+            id_store.clone(),
+        ));
 
         let stun = config.network.stun_servers.clone();
         let turn = config
@@ -922,10 +1189,14 @@ impl ADACore {
 
         let (transfer_mgr, transfer_rx) = TransferManager::new();
 
-        let prekeys = Arc::new(RwLock::new(PreKeyManager::new(&identity.signing_key)));
+        let prekeys = Arc::new(RwLock::new(PreKeyManager::load_or_init(
+            &identity,
+            id_store.clone(),
+        )?));
 
         let bridges = Arc::new(RwLock::new({
             let mut mgr = BridgeManager::new();
+            mgr.set_local_peer_id(&identity.peer_id.0);
             for bridge in &config.bridge.bridges {
                 let _ = mgr.add_bridge_line(bridge);
             }
@@ -958,6 +1229,11 @@ impl ADACore {
         let connection_profile_init = config.network.connection_profile;
         let data_dir = config.storage.data_dir.clone();
         let local_peer_id = identity.peer_id.0;
+        let known_mesh_peers: Vec<[u8; 32]> = id_store
+            .list_peer_bundles()
+            .into_iter()
+            .map(|b| b.peer_id.0)
+            .collect();
         let core = Arc::new(ADACore {
             identity,
             config,
@@ -969,16 +1245,25 @@ impl ADACore {
             id_store,
             bridges,
             prekeys,
-            relay_mgr: Arc::new(RelayManager::with_storage(std::path::PathBuf::from(
-                format!("{}/offline_queue.bin", data_dir),
-            ))),
+            relay_mgr: Arc::new(RelayManager::with_kv(
+                kv.clone(),
+                Some(std::path::PathBuf::from(format!(
+                    "{}/offline_queue.bin",
+                    data_dir
+                ))),
+            )),
             delivery_tokens: parking_lot::RwLock::new(std::collections::HashMap::new()),
             ephemeral_aliases: parking_lot::RwLock::new(std::collections::HashMap::new()),
             media_proxies: parking_lot::RwLock::new(std::collections::HashMap::new()),
+            media_ice_creds: parking_lot::RwLock::new(std::collections::HashMap::new()),
             active_mesh_peers: parking_lot::RwLock::new(std::collections::HashSet::new()),
+            direct_p2p_grants: parking_lot::RwLock::new(std::collections::HashMap::new()),
             mesh_radio_router: {
                 let r = Arc::new(crate::network::mesh_radio::MeshRadioRouter::new(local_peer_id));
                 r.set_persistent_store(kv);
+                for peer_bytes in known_mesh_peers {
+                    r.register_known_peer(peer_bytes);
+                }
                 r
             },
             group_call_rooms_by_session: parking_lot::RwLock::new(std::collections::HashMap::new()),
@@ -1019,6 +1304,7 @@ impl ADACore {
             contact_warmup_inflight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             sync_last_request_ms: parking_lot::RwLock::new(std::collections::HashMap::new()),
             sync_peer_cursor_before_ts: parking_lot::RwLock::new(std::collections::HashMap::new()),
+            sync_peer_rounds: parking_lot::RwLock::new(std::collections::HashMap::new()),
             sync_rounds_total: std::sync::atomic::AtomicU64::new(0),
             sync_messages_applied_total: std::sync::atomic::AtomicU64::new(0),
             sync_duplicates_skipped_total: std::sync::atomic::AtomicU64::new(0),
@@ -1120,49 +1406,40 @@ impl ADACore {
             self.config.network.mdns,
             known_contacts.len()
         );
-        let (transport, mut iroh_rx) =
-            IrohTransport::start(secret_key.clone(), self.config.network.mdns).await?;
+        // Anti-Deanon IP Shield v2: Circuit A is relay-only (no IP sockets, no mDNS,
+        // no direct paths). User/community DERP relays come from config + KV.
+        let custom_relays = self.load_custom_relay_urls();
+        let use_default_n0 = self.load_use_default_n0_relays();
+        let global_relay_only = self.relay_only_enabled();
+        let (transport, mut iroh_rx) = IrohTransport::start_with_options(
+            secret_key.clone(),
+            crate::network::iroh_transport::IrohStartOptions {
+                enable_mdns: false,
+                custom_relay_urls: custom_relays.clone(),
+                use_default_n0_relays: use_default_n0,
+                relay_only_circuit_a: true,
+                global_relay_only,
+            },
+        )
+        .await?;
         tracing::info!(
-            "[startup] start_iroh_endpoint: transport ready for peer_id={} in {:?}",
+            "[startup] start_iroh_endpoint: transport ready for peer_id={} in {:?} custom_relays={} default_n0={}",
             self.identity.peer_id,
-            start_started_at.elapsed()
+            start_started_at.elapsed(),
+            custom_relays.len(),
+            use_default_n0
         );
         for bundle in known_contacts {
-            let is_trusted = self
-                .contact_key_record(&bundle.peer_id)
-                .map(|r| r.direct_p2p_allowed || r.verified_at_ms.is_some())
-                .unwrap_or(false);
-            if is_trusted {
-                transport.set_peer_direct_allowed(&bundle.peer_id.0, true).await;
-            }
+            // Note: no peer is ever pre-authorised for direct IP paths at startup;
+            // Direct P2P exists only as an ephemeral, mutually consented session grant.
             if let Some(relay_url) = bundle.relay_url.as_deref() {
                 if let Err(error) = transport.add_peer_relay(&bundle.peer_id.0, relay_url) {
                     tracing::debug!(
-                        "saved relay hint preload failed for {}: {}",
+                        "saved relay hint ignored for {}: {}",
                         bundle.peer_id,
                         error
                     );
                 }
-            }
-        }
-        // Restore custom relay node configured via add_relay_node(), applying it
-        // as a routing hint for all known peers so connections prefer that relay.
-        if let Some(custom_relay_bytes) = self.id_store.kv().get("config/relay_node_url") {
-            if let Ok(custom_relay_url) = std::str::from_utf8(&custom_relay_bytes) {
-                let mut applied = 0usize;
-                for bundle in self.id_store.list_peer_bundles() {
-                    if transport
-                        .add_peer_relay(&bundle.peer_id.0, custom_relay_url)
-                        .is_ok()
-                    {
-                        applied += 1;
-                    }
-                }
-                tracing::info!(
-                    "[startup] custom relay '{}' applied as hint for {} peer(s)",
-                    custom_relay_url,
-                    applied
-                );
             }
         }
         let transport_arc = Arc::new(transport);
@@ -1176,6 +1453,12 @@ impl ADACore {
             self.identity.clone(),
             gossip_tx,
         ));
+        {
+            let groups_for_validator = self.groups.clone();
+            gossip_service.set_membership_validator(Arc::new(move |gid, sender| {
+                groups_for_validator.is_member(gid, &PeerId(*sender))
+            }));
+        }
         *self.gossip.write().await = Some(gossip_service.clone());
 
         let weak_gossip = Arc::downgrade(self);
@@ -1228,6 +1511,7 @@ impl ADACore {
         }
         self.iroh_consecutive_failures
             .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.bridges.write().await.invalidate_health_cache();
         // Kick the bridge listener retry cycle immediately instead of waiting for its timer.
         self.mark_connection_recovering();
     }
@@ -1518,10 +1802,13 @@ impl ADACore {
                     Ok(BridgeFrame::RegisterOk {
                         bridge_fingerprint,
                         queued_count,
+                        bridge_signature,
                     }) => {
-                        if let Err(error) = verify_bridge_fingerprint(
+                        if let Err(error) = verify_bridge_identity(
                             &connected.bridge.fingerprint,
                             &bridge_fingerprint,
+                            &register_auth,
+                            bridge_signature.as_deref(),
                         ) {
                             core.bridge_listener_connected
                                 .store(false, std::sync::atomic::Ordering::Release);
@@ -1795,12 +2082,7 @@ impl ADACore {
                     if !core.running.load(std::sync::atomic::Ordering::SeqCst) {
                         break;
                     }
-                    core.call_mgr.check_timeouts().await;
-                    let timed_out = core.call_mgr.check_timeouts().await;
-                    if timed_out > 0 {
-                        core.calls_failed_total
-                            .fetch_add(timed_out as u64, std::sync::atomic::Ordering::Relaxed);
-                    }
+                    core.process_call_timeouts().await;
                 } else {
                     break;
                 }
@@ -1995,22 +2277,23 @@ impl ADACore {
         let mut recent_messages: Vec<crate::storage::ChatMessage> = Vec::new();
         for bundle in &peer_bundles {
             let peer_id_b64 = bundle.peer_id.to_base64();
-            match self.id_store.kv().load_chat_messages(&peer_id_b64, 1000) {
-                Ok(msgs) => {
-                    // Strip inline media blobs before serialisation — they can be
-                    // up to 256 KiB each and would make the snapshot JSON huge.
-                    // The desktop will show metadata (name/size/mime) without the
-                    // raw bytes; blobs can be re-transferred via a dedicated sync.
-                    let stripped = msgs.into_iter().map(|mut m| {
+            // Stage 2.4: Export from authoritative MessageStore (`messages.db`) first,
+            // merging any legacy-only `keys.db.chat_messages` entries not yet present.
+            let mut seen_ids = std::collections::HashSet::new();
+            let store_msgs = self
+                .messages
+                .export_direct_chat_messages(&bundle.peer_id, &self.identity.peer_id, 1000);
+            for m in store_msgs {
+                seen_ids.insert(m.message_id.clone());
+                recent_messages.push(m);
+            }
+            if let Ok(legacy_msgs) = self.id_store.kv().load_chat_messages(&peer_id_b64, 1000) {
+                for mut m in legacy_msgs {
+                    if seen_ids.insert(m.message_id.clone()) {
                         m.media_blob = None;
-                        m
-                    });
-                    recent_messages.extend(stripped);
+                        recent_messages.push(m);
+                    }
                 }
-                Err(e) => tracing::warn!(
-                    "[snapshot] export: load messages failed for {}: {e}",
-                    peer_id_b64
-                ),
             }
         }
 
@@ -2075,9 +2358,10 @@ impl ADACore {
                     bundle.peer_id
                 );
             } else {
-                // Also register the conversation in the in-memory message store.
+                // Also register the conversation in the in-memory message store and radio mesh.
                 let conv = ConversationId::Direct(bundle.peer_id.clone());
                 self.messages.upsert_conversation(&conv, &bundle.display_name);
+                self.mesh_radio_router.register_known_peer(bundle.peer_id.0);
             }
         }
 
@@ -2110,10 +2394,22 @@ impl ADACore {
             }
         }
 
+        let names_by_peer: std::collections::HashMap<String, String> = snapshot
+            .peer_bundles
+            .iter()
+            .map(|b| (b.peer_id.to_base64(), b.display_name.clone()))
+            .collect();
         for msg in &snapshot.recent_messages {
+            let name = names_by_peer
+                .get(&msg.peer_id)
+                .map(|s| s.as_str())
+                .unwrap_or(&msg.peer_id);
+            let _ = self
+                .messages
+                .upsert_synced_chat_message(msg, &self.identity.peer_id, name);
             if let Err(e) = self.id_store.kv().upsert_chat_message(msg) {
                 tracing::warn!(
-                    "[snapshot] import: failed to upsert message {}: {e}",
+                    "[snapshot] import: failed to upsert legacy message {}: {e}",
                     msg.message_id
                 );
             }
@@ -2129,16 +2425,25 @@ impl ADACore {
         Ok(())
     }
 
-    // ─── Device Sync Channel ─────────────────────────────────────────────────
+    /// Flush WAL journals into `keys.db` and `messages.db` before Recovery Bundle export.
+    pub fn checkpoint_databases(&self) -> Result<()> {
+        self.id_store.kv().checkpoint_truncate()?;
+        self.messages.checkpoint_truncate()?;
+        Ok(())
+    }
 
-    /// Returns the hex-encoded 32-byte link key for the device sync channel,
-    /// or `None` if this device is not paired with another device yet.
+    // ─── Device Sync Channel (Stage 2.4: HKDF subkeys + CT auth + AAD) ───────
+
+    /// Returns the hex-encoded 32-byte HKDF-derived HTTP Bearer auth subkey
+    /// (`ada/sync/auth-v1`) — NEVER exposes the raw AEAD encryption key over HTTP headers.
     pub fn get_link_key_hex(&self) -> Option<String> {
-        self.id_store
+        let master: [u8; 32] = self
+            .id_store
             .kv()
             .get(DEVICE_LINK_KEY_KV)
-            .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
-            .map(|k| hex::encode(k))
+            .and_then(|b| b.as_slice().try_into().ok())?;
+        let auth_subkey = derive_sync_subkey(&master, b"ada/sync/auth-v1");
+        Some(hex::encode(&*auth_subkey))
     }
 
     /// Persist the HTTP sync URL of the linked device (e.g. desktop sync server).
@@ -2148,7 +2453,7 @@ impl ADACore {
             .id_store
             .kv()
             .set(LINKED_DEVICE_SYNC_URL_KV, url.as_bytes().to_vec());
-        tracing::info!("[sync] linked device sync URL stored: {}", url);
+        tracing::info!("[sync] linked device sync URL stored");
     }
 
     /// Returns the stored sync URL of the linked device, if any.
@@ -2161,59 +2466,60 @@ impl ADACore {
 
     /// Decrypt and apply an incoming sync push payload.
     ///
-    /// Called by the desktop sync server when a push arrives from the phone.
-    /// `encrypted_payload` is the raw bytes received over the network:
-    /// `SYNC_MAGIC (7 B) | nonce (24 B) | XChaCha20-Poly1305 ciphertext`.
-    ///
-    /// On success the decrypted [`crate::storage::ChatMessage`] is stored in
-    /// the local DB and a [`ADAEvent::MessageReceived`] event is emitted.
+    /// Wire format (v2): `SYNC_MAGIC_V2 (7 B) | nonce (24 B) | XChaCha20-Poly1305(msg, AAD=SYNC_MAGIC_V2)`.
+    /// Auth Bearer token is verified against `HKDF(master, "ada/sync/auth-v1")` in constant time;
+    /// AEAD decryption uses the distinct `HKDF(master, "ada/sync/aead-v1")` key.
     pub async fn handle_sync_push(&self, link_key_hex: &str, encrypted_payload: &[u8]) -> Result<()> {
-        use chacha20poly1305::{aead::Aead, KeyInit, XChaCha20Poly1305, XNonce};
+        use chacha20poly1305::{
+            aead::{Aead, Payload},
+            KeyInit, XChaCha20Poly1305, XNonce,
+        };
 
-        // 1. Load the locally stored link key — this is the source of truth.
-        //    Using the stored key (rather than the caller-supplied hex) for AEAD
-        //    prevents this function from being used as a decryption oracle with
-        //    an arbitrary attacker-controlled key.
         let stored_key_bytes = self
             .id_store
             .kv()
             .get(DEVICE_LINK_KEY_KV)
             .ok_or_else(|| ADAError::Crypto("sync: no link key configured on this device".into()))?;
-        let stored_key: [u8; 32] = stored_key_bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| ADAError::Crypto("sync: stored link key has wrong length".into()))?;
+        let master_key: zeroize::Zeroizing<[u8; 32]> = zeroize::Zeroizing::new(
+            stored_key_bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| ADAError::Crypto("sync: stored link key has wrong length".into()))?,
+        );
 
-        // 2. Verify the Bearer token matches our stored key before doing any
-        //    cryptographic work.  Both must be 64 lower-hex chars.
-        let stored_key_hex = hex::encode(&stored_key);
-        if stored_key_hex != link_key_hex {
-            return Err(ADAError::Crypto("sync: link_key mismatch".into()));
+        let expected_auth_key = derive_sync_subkey(&master_key, b"ada/sync/auth-v1");
+        let expected_auth_hex = zeroize::Zeroizing::new(hex::encode(&*expected_auth_key));
+        if !ct_eq_str(expected_auth_hex.as_str(), link_key_hex.trim()) {
+            return Err(ADAError::Crypto("sync: auth token mismatch".into()));
         }
 
-        // 3. Validate magic prefix.
-        if !encrypted_payload.starts_with(SYNC_MAGIC) {
-            return Err(ADAError::Crypto("sync: missing magic prefix".into()));
+        if !encrypted_payload.starts_with(SYNC_MAGIC_V2) {
+            return Err(ADAError::Crypto("sync: missing v2 magic prefix".into()));
         }
-        let rest = &encrypted_payload[SYNC_MAGIC.len()..];
-        if rest.len() < 24 {
+        let rest = &encrypted_payload[SYNC_MAGIC_V2.len()..];
+        if rest.len() < 24 + 16 {
             return Err(ADAError::Crypto("sync: payload too short".into()));
         }
         let (nonce_bytes, ciphertext) = rest.split_at(24);
         let nonce = XNonce::from_slice(nonce_bytes);
 
-        // 4. AEAD decrypt with the *stored* key (not the caller-supplied one).
-        let cipher = XChaCha20Poly1305::new((&stored_key).into());
+        let aead_key = derive_sync_subkey(&master_key, b"ada/sync/aead-v1");
+        let cipher = XChaCha20Poly1305::new((&*aead_key).into());
         let plaintext = cipher
-            .decrypt(nonce, ciphertext)
-            .map_err(|_| ADAError::Crypto("sync: AEAD decrypt failed (tampered or replayed?)".into()))?;
+            .decrypt(
+                nonce,
+                Payload {
+                    msg: ciphertext,
+                    aad: SYNC_MAGIC_V2,
+                },
+            )
+            .map_err(|_| {
+                ADAError::Crypto("sync: AEAD decrypt failed (tampered or replayed?)".into())
+            })?;
 
         let msg: crate::storage::ChatMessage =
             serde_json::from_slice(&plaintext).map_err(ADAError::Json)?;
 
-        // 5. Timestamp validation: reject messages older than 5 minutes or more
-        //    than 60 seconds in the future (clock-drift tolerance).
-        //    This bounds the replay window even if nonces happen to collide.
         let now_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
@@ -2226,17 +2532,12 @@ impl ADACore {
             )));
         }
 
-        // 6. Idempotency / replay guard: skip if this message_id was already
-        //    processed.  The seen-flag is written only after a successful store,
-        //    so a crash mid-flight will re-process on the next push (safe because
-        //    upsert_chat_message is idempotent).
         let seen_key = format!("{}{}", SYNC_SEEN_KV_PREFIX, msg.message_id);
         if self.id_store.kv().get(&seen_key).is_some() {
-            tracing::debug!("[sync] message {} already processed, skipping", msg.message_id);
+            tracing::debug!("[sync] duplicate message skipped");
             return Ok(());
         }
 
-        // Look up the contact's display name for the conversation entry.
         let peer_id = crate::identity::PeerId::from_base64(&msg.peer_id)
             .map_err(|e| ADAError::Unknown(format!("sync: bad peer_id: {e}")))?;
         let display_name = self
@@ -2245,14 +2546,14 @@ impl ADACore {
             .map(|b| b.display_name.clone())
             .unwrap_or_else(|| msg.peer_id.clone());
 
-        let conv = ConversationId::Direct(peer_id.clone());
-        self.messages.upsert_conversation(&conv, &display_name);
-
+        // Stage 2.4: Authoritative MessageStore LWW merge (plus legacy KV upsert)
+        let _ = self
+            .messages
+            .upsert_synced_chat_message(&msg, &self.identity.peer_id, &display_name);
         if let Err(e) = self.id_store.kv().upsert_chat_message(&msg) {
-            tracing::warn!("[sync] handle_sync_push: store failed: {e}");
+            tracing::warn!("[sync] handle_sync_push: legacy kv upsert failed: {e}");
         }
 
-        // Build a minimal Message to emit the MessageReceived event.
         use crate::messaging::types::{Message, MessageKind, MessageStatus};
         let id_bytes = hex::decode(&msg.message_id)
             .ok()
@@ -2294,37 +2595,50 @@ impl ADACore {
             .send(ADAEvent::MessageReceived(emitted))
             .await;
 
-        // 7. Mark this message as seen to prevent future replays.
-        let _ = self.id_store.kv().set(&seen_key, b"1".to_vec());
+        // Store 8-byte LE Unix timestamp so run_maintenance can prune stale markers after 24h.
+        let _ = self
+            .id_store
+            .kv()
+            .set(&seen_key, now_secs.to_le_bytes().to_vec());
 
         tracing::debug!(
-            "[sync] handle_sync_push: applied message {} peer={}",
-            msg.message_id,
-            msg.peer_id
+            "[sync] handle_sync_push: applied msg for peer={}",
+            crate::logging::redact_id(&msg.peer_id)
         );
         Ok(())
     }
 
-    /// Encrypt a [`crate::storage::ChatMessage`] with the link key and return
-    /// the wire bytes `SYNC_MAGIC | nonce | ciphertext` ready to POST.
-    /// Returns `None` if this device has no link key configured.
+    /// Encrypt a [`crate::storage::ChatMessage`] with the HKDF-derived AEAD subkey
+    /// (`ada/sync/aead-v1`) and `SYNC_MAGIC_V2` as AAD.
     pub fn seal_sync_push(&self, msg: &crate::storage::ChatMessage) -> Option<Vec<u8>> {
-        use chacha20poly1305::{aead::Aead, KeyInit, XChaCha20Poly1305, XNonce};
+        use chacha20poly1305::{
+            aead::{Aead, Payload},
+            KeyInit, XChaCha20Poly1305, XNonce,
+        };
         use rand::Rng;
 
         let key_bytes = self.id_store.kv().get(DEVICE_LINK_KEY_KV)?;
-        let key: [u8; 32] = key_bytes.as_slice().try_into().ok()?;
+        let master: zeroize::Zeroizing<[u8; 32]> =
+            zeroize::Zeroizing::new(key_bytes.as_slice().try_into().ok()?);
+        let aead_key = derive_sync_subkey(&master, b"ada/sync/aead-v1");
 
         let plaintext = serde_json::to_vec(msg).ok()?;
-
         let nonce_bytes: [u8; 24] = rand::rngs::OsRng.gen();
         let nonce = XNonce::from_slice(&nonce_bytes);
 
-        let cipher = XChaCha20Poly1305::new((&key).into());
-        let ciphertext = cipher.encrypt(nonce, plaintext.as_slice()).ok()?;
+        let cipher = XChaCha20Poly1305::new((&*aead_key).into());
+        let ciphertext = cipher
+            .encrypt(
+                nonce,
+                Payload {
+                    msg: plaintext.as_slice(),
+                    aad: SYNC_MAGIC_V2,
+                },
+            )
+            .ok()?;
 
-        let mut out = Vec::with_capacity(SYNC_MAGIC.len() + 24 + ciphertext.len());
-        out.extend_from_slice(SYNC_MAGIC);
+        let mut out = Vec::with_capacity(SYNC_MAGIC_V2.len() + 24 + ciphertext.len());
+        out.extend_from_slice(SYNC_MAGIC_V2);
         out.extend_from_slice(&nonce_bytes);
         out.extend_from_slice(&ciphertext);
         Some(out)
@@ -2381,11 +2695,7 @@ impl ADACore {
         let id = msg.id;
 
         let plaintext = bincode::serialize(&msg).map_err(ADAError::Serialization)?;
-        let bundle = self.id_store.load_peer_bundle(peer)?;
-        let bundle_ref = bundle.as_ref().map(|b| b.to_prekey_bundle());
-        let wire = self
-            .sessions
-            .encrypt_to(peer, &plaintext, bundle_ref.as_ref(), &peer.0)?;
+        let wire = self.encrypt_dm_wire(peer, &plaintext)?;
         let conv = ConversationId::Direct(peer.clone());
         self.messages.save_hidden_message(&conv, msg)?;
 
@@ -2434,12 +2744,7 @@ impl ADACore {
 
         let plaintext = bincode::serialize(&msg).map_err(ADAError::Serialization)?;
 
-        let bundle = self.id_store.load_peer_bundle(peer)?;
-        let bundle_ref = bundle.as_ref().map(|b| b.to_prekey_bundle());
-
-        let wire = self
-            .sessions
-            .encrypt_to(peer, &plaintext, bundle_ref.as_ref(), &peer.0)?;
+        let wire = self.encrypt_dm_wire(peer, &plaintext)?;
 
         let conv = ConversationId::Direct(peer.clone());
         self.messages.save_message_with_unread(&conv, msg, false)?;
@@ -2466,12 +2771,7 @@ impl ADACore {
 
         let plaintext = bincode::serialize(&msg).map_err(ADAError::Serialization)?;
 
-        let bundle = self.id_store.load_peer_bundle(peer)?;
-        let bundle_ref = bundle.as_ref().map(|b| b.to_prekey_bundle());
-
-        let wire = self
-            .sessions
-            .encrypt_to(peer, &plaintext, bundle_ref.as_ref(), &peer.0)?;
+        let wire = self.encrypt_dm_wire(peer, &plaintext)?;
 
         let conv = ConversationId::Direct(peer.clone());
         self.messages.save_message_with_unread(&conv, msg, false)?;
@@ -2498,11 +2798,7 @@ impl ADACore {
         let id = msg.id;
 
         let plaintext = bincode::serialize(&msg).map_err(ADAError::Serialization)?;
-        let bundle = self.id_store.load_peer_bundle(peer)?;
-        let bundle_ref = bundle.as_ref().map(|b| b.to_prekey_bundle());
-        let wire = self
-            .sessions
-            .encrypt_to(peer, &plaintext, bundle_ref.as_ref(), &peer.0)?;
+        let wire = self.encrypt_dm_wire(peer, &plaintext)?;
         let conv = ConversationId::Direct(peer.clone());
         self.messages.save_message_with_unread(&conv, msg, false)?;
         let wire_bytes =
@@ -2529,11 +2825,7 @@ impl ADACore {
         let id = msg.id;
 
         let plaintext = bincode::serialize(&msg).map_err(ADAError::Serialization)?;
-        let bundle = self.id_store.load_peer_bundle(peer)?;
-        let bundle_ref = bundle.as_ref().map(|b| b.to_prekey_bundle());
-        let wire = self
-            .sessions
-            .encrypt_to(peer, &plaintext, bundle_ref.as_ref(), &peer.0)?;
+        let wire = self.encrypt_dm_wire(peer, &plaintext)?;
         let conv = ConversationId::Direct(peer.clone());
         self.messages.save_message_with_unread(&conv, msg, false)?;
         let wire_bytes =
@@ -2702,6 +2994,27 @@ impl ADACore {
         self.send_group_message(msg).await
     }
 
+    /// Encrypt a serialized DM `Message` for `peer`, automatically using the
+    /// per-contact incognito X25519 IK if an incognito chat was created for `peer`.
+    fn encrypt_dm_wire(&self, peer: &PeerId, plaintext: &[u8]) -> Result<EncryptedWire> {
+        let bundle = self.id_store.load_peer_bundle(peer)?;
+        let bundle_ref = bundle.as_ref().map(|b| b.to_prekey_bundle());
+        let kv_key = format!("incognito/ik/{}", peer.to_base64());
+        let sender_ik_override = self.id_store.kv().get(&kv_key).and_then(|mut bytes| {
+            let arr: std::result::Result<[u8; 32], _> = bytes.as_slice().try_into();
+            use zeroize::Zeroize;
+            bytes.zeroize();
+            arr.ok().map(x25519_dalek::StaticSecret::from)
+        });
+        self.sessions.encrypt_to_with_ik(
+            peer,
+            plaintext,
+            bundle_ref.as_ref(),
+            &peer.0,
+            sender_ik_override.as_ref(),
+        )
+    }
+
     /// Send a message to a specific peer
     /// Sign, encrypt, and store `msg` locally, returning the peer and
     /// the serialised wire bytes ready for transport.  Does NOT transmit —
@@ -2718,12 +3031,7 @@ impl ADACore {
 
         let plaintext = bincode::serialize(&msg).map_err(ADAError::Serialization)?;
 
-        let bundle = self.id_store.load_peer_bundle(&peer)?;
-        let bundle_ref = bundle.as_ref().map(|b| b.to_prekey_bundle());
-
-        let wire = self
-            .sessions
-            .encrypt_to(&peer, &plaintext, bundle_ref.as_ref(), &peer.0)?;
+        let wire = self.encrypt_dm_wire(&peer, &plaintext)?;
 
         let conv = ConversationId::Direct(peer.clone());
         // Only persist user-visible message kinds. Call signalling (Answer, Candidate,
@@ -3065,7 +3373,26 @@ impl ADACore {
         urls
     }
 
+    fn revoked_manifest_public_keys(&self) -> Vec<[u8; 32]> {
+        self.id_store
+            .kv()
+            .get(REVOKED_MANIFEST_KEYS_KV)
+            .and_then(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|hex_key| Self::parse_manifest_public_key_hex(&hex_key))
+            .collect()
+    }
+
+    fn save_revoked_manifest_public_keys(&self, keys: &[[u8; 32]]) -> Result<()> {
+        let encoded: Vec<String> = keys.iter().map(hex::encode).collect();
+        let bytes = serde_json::to_vec(&encoded).map_err(ADAError::Json)?;
+        self.id_store.kv().set(REVOKED_MANIFEST_KEYS_KV, bytes)?;
+        Ok(())
+    }
+
     fn trusted_manifest_public_keys(&self) -> Vec<[u8; 32]> {
+        let revoked = self.revoked_manifest_public_keys();
         let mut keys = Vec::new();
         for key in self
             .config
@@ -3074,16 +3401,175 @@ impl ADACore {
             .iter()
             .filter_map(|hex_key| Self::parse_manifest_public_key_hex(hex_key))
         {
-            if !keys.contains(&key) {
+            if !revoked.contains(&key) && !keys.contains(&key) {
                 keys.push(key);
             }
         }
         for key in self.persisted_manifest_public_keys() {
-            if !keys.contains(&key) {
+            if !revoked.contains(&key) && !keys.contains(&key) {
                 keys.push(key);
             }
         }
         keys
+    }
+
+    /// Author-Independence: list every active trusted manifest publisher key (builtin + user-added),
+    /// with active bridge count and revocability — zero un-revocable author keys.
+    pub fn list_trusted_manifest_publishers_json(&self) -> String {
+        let revoked = self.revoked_manifest_public_keys();
+        let builtin_keys: Vec<[u8; 32]> = self
+            .config
+            .bridge
+            .manifest_public_keys
+            .iter()
+            .filter_map(|h| Self::parse_manifest_public_key_hex(h))
+            .collect();
+        let manifests = self.bridge_manifests.read();
+        let entries: Vec<serde_json::Value> = self
+            .trusted_manifest_public_keys()
+            .into_iter()
+            .map(|key| {
+                let key_hex = hex::encode(key);
+                let bridge_count = manifests
+                    .get(&key_hex)
+                    .map(|m| m.payload.bridges.len())
+                    .unwrap_or(0);
+                let fingerprint = format!(
+                    "{}:{}",
+                    &key_hex[..8.min(key_hex.len())],
+                    &key_hex[key_hex.len().saturating_sub(8)..]
+                );
+                serde_json::json!({
+                    "public_key_hex": key_hex,
+                    "fingerprint": fingerprint,
+                    "builtin": builtin_keys.contains(&key),
+                    "bridge_count": bridge_count,
+                    "revocable": true,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "publishers": entries,
+            "revoked_count": revoked.len(),
+        })
+        .to_string()
+    }
+
+    /// Explicitly add (or re-trust) a manifest publisher public key (32-byte hex).
+    pub fn add_trusted_manifest_publisher(&self, key_hex: &str) -> Result<()> {
+        let key = Self::parse_manifest_public_key_hex(key_hex)
+            .ok_or_else(|| ADAError::Bridge("manifest public key must be 32-byte hex".into()))?;
+        let mut revoked = self.revoked_manifest_public_keys();
+        if revoked.contains(&key) {
+            revoked.retain(|k| k != &key);
+            self.save_revoked_manifest_public_keys(&revoked)?;
+        }
+        self.persist_manifest_public_key(key)?;
+        tracing::info!("[manifest] trusted publisher added: {}", hex::encode(key));
+        Ok(())
+    }
+
+    /// Revoke/remove ANY manifest publisher key (including compiled-in defaults) and
+    /// immediately drop its bridges from the active bridge pool and disk cache.
+    pub async fn remove_trusted_manifest_publisher(&self, key_hex: &str) -> Result<()> {
+        let key = Self::parse_manifest_public_key_hex(key_hex)
+            .ok_or_else(|| ADAError::Bridge("manifest public key must be 32-byte hex".into()))?;
+        let canonical_hex = hex::encode(key);
+
+        // 1. Remove from persisted user keys file.
+        let remaining_persisted: Vec<String> = self
+            .persisted_manifest_public_keys()
+            .into_iter()
+            .filter(|k| k != &key)
+            .map(hex::encode)
+            .collect();
+        let path = self.bridge_manifest_trusted_keys_path();
+        if path.exists() || !remaining_persisted.is_empty() {
+            std::fs::create_dir_all(&self.config.storage.data_dir)?;
+            std::fs::write(
+                path,
+                serde_json::to_string_pretty(&remaining_persisted).map_err(ADAError::Json)?,
+            )?;
+        }
+
+        // 2. If present in compiled/config builtin keys, add to revoked list so it stays revoked.
+        let is_builtin = self
+            .config
+            .bridge
+            .manifest_public_keys
+            .iter()
+            .filter_map(|h| Self::parse_manifest_public_key_hex(h))
+            .any(|k| k == key);
+        if is_builtin {
+            let mut revoked = self.revoked_manifest_public_keys();
+            if !revoked.contains(&key) {
+                revoked.push(key);
+                self.save_revoked_manifest_public_keys(&revoked)?;
+            }
+        }
+
+        // 3. Drop any applied manifest keyed by this publisher (or whose quorum no longer holds).
+        let remaining_trusted = self.trusted_manifest_public_keys();
+        {
+            let mut manifests = self.bridge_manifests.write();
+            manifests.remove(&canonical_hex);
+            manifests.retain(|_, applied| {
+                applied
+                    .signed
+                    .verify_with_publisher(&remaining_trusted)
+                    .is_ok()
+            });
+        }
+        self.rebuild_manifest_bridges().await?;
+        self.persist_bridge_manifest_cache();
+        tracing::info!("[manifest] revoked publisher key {}", canonical_hex);
+        Ok(())
+    }
+
+    /// Parse a candidate signed manifest JSON for an explicit user confirmation screen
+    /// WITHOUT importing it or trusting any new key.
+    pub fn preview_bridge_manifest_json(&self, manifest_json: &str) -> Result<String> {
+        let signed: SignedBridgeManifest = serde_json::from_str(manifest_json)?;
+        let payload = signed.parse_payload()?;
+        let now_ms = unix_now_ms();
+        let expired = payload.check_ttl(now_ms).is_err();
+        let trusted_keys = self.trusted_manifest_public_keys();
+        let verified_opt = signed.verify_with_publisher(&trusted_keys).ok();
+        let signer_keys: Vec<String> = if !signed.signatures.is_empty() {
+            signed
+                .signatures
+                .iter()
+                .map(|s| s.public_key_hex.to_ascii_lowercase())
+                .collect()
+        } else if let Some(ref v) = verified_opt {
+            v.signers.iter().map(hex::encode).collect()
+        } else {
+            Vec::new()
+        };
+        let bridges: Vec<serde_json::Value> = payload
+            .bridges
+            .iter()
+            .map(|b| {
+                serde_json::json!({
+                    "id": b.id,
+                    "address": b.address,
+                    "port": b.port,
+                    "protocol": b.protocol,
+                    "insecure": b.insecure,
+                })
+            })
+            .collect();
+        Ok(serde_json::json!({
+            "version": payload.version,
+            "issued_at_ms": payload.issued_at_ms,
+            "ttl_secs": payload.ttl_secs,
+            "expired": expired,
+            "threshold": signed.threshold.unwrap_or(1),
+            "already_trusted": verified_opt.is_some(),
+            "signer_keys": signer_keys,
+            "bridges": bridges,
+        })
+        .to_string())
     }
 
     fn combined_trusted_manifest_public_keys(&self, extra_key: Option<[u8; 32]>) -> Vec<[u8; 32]> {
@@ -3104,6 +3590,12 @@ impl ADACore {
         source: &str,
         persist_cache: bool,
     ) -> Result<()> {
+        // Step 1.2: Always enforce TTL freshness before applying any manifest (import or fetch).
+        payload.check_ttl(unix_now_ms())?;
+        // In release builds, strictly forbid insecure=true / cleartext bridge declarations.
+        #[cfg(not(debug_assertions))]
+        payload.validate_strict_production()?;
+
         let publisher_hex = hex::encode(publisher_key);
         {
             let mut manifests = self.bridge_manifests.write();
@@ -3181,6 +3673,7 @@ impl ADACore {
                 .collect()
         };
         if signed_documents.is_empty() {
+            let _ = std::fs::remove_file(self.bridge_manifest_cache_path());
             return;
         }
 
@@ -3294,11 +3787,9 @@ impl ADACore {
         let client = reqwest::Client::builder()
             .use_rustls_tls()
             .timeout(std::time::Duration::from_secs(
-                BRIDGE_MANIFEST_FETCH_TIMEOUT_SECS,
+                MANIFEST_IMPORT_TIMEOUT_SECS,
             ))
-            .connect_timeout(std::time::Duration::from_secs(
-                BRIDGE_MANIFEST_FETCH_TIMEOUT_SECS,
-            ))
+            .connect_timeout(std::time::Duration::from_secs(10))
             .build()
             .map_err(|e| ADAError::Bridge(format!("manifest client: {}", e)))?;
 
@@ -3404,22 +3895,20 @@ impl ADACore {
         }
     }
 
-    /// GET one manifest URL and parse it as a signed manifest document.
+    /// GET one manifest URL and parse it as a signed manifest document (bounded to 512 KiB).
     async fn get_signed_manifest(
         client: &reqwest::Client,
         url: &str,
     ) -> Result<SignedBridgeManifest> {
+        let parsed = validate_manifest_fetch_url(url)?;
         let response = client
-            .get(url)
+            .get(parsed)
             .send()
             .await
             .map_err(|e| ADAError::Bridge(format!("manifest fetch {}: {}", url, e)))?
             .error_for_status()
             .map_err(|e| ADAError::Bridge(format!("manifest status: {}", e)))?;
-        let text = response
-            .text()
-            .await
-            .map_err(|e| ADAError::Bridge(format!("manifest body: {}", e)))?;
+        let text = read_bounded_http_text(response, MAX_MANIFEST_RESPONSE_BYTES).await?;
         serde_json::from_str::<SignedBridgeManifest>(&text).map_err(ADAError::Json)
     }
 
@@ -3471,22 +3960,22 @@ impl ADACore {
         url: &str,
         trusted_public_key_hex: Option<&str>,
     ) -> Result<()> {
+        let parsed_url = validate_manifest_fetch_url(url)?;
         let client = reqwest::Client::builder()
             .use_rustls_tls()
+            .timeout(std::time::Duration::from_secs(MANIFEST_IMPORT_TIMEOUT_SECS))
+            .connect_timeout(std::time::Duration::from_secs(10))
             .build()
             .map_err(|e| ADAError::Bridge(format!("manifest client: {}", e)))?;
 
         let response = client
-            .get(url)
+            .get(parsed_url)
             .send()
             .await
-            .map_err(|e| ADAError::Bridge(format!("manifest fetch {}: {}", url, e)))?;
-        let body = response
+            .map_err(|e| ADAError::Bridge(format!("manifest fetch {}: {}", url, e)))?
             .error_for_status()
-            .map_err(|e| ADAError::Bridge(format!("manifest status: {}", e)))?
-            .text()
-            .await
-            .map_err(|e| ADAError::Bridge(format!("manifest body: {}", e)))?;
+            .map_err(|e| ADAError::Bridge(format!("manifest status: {}", e)))?;
+        let body = read_bounded_http_text(response, MAX_MANIFEST_RESPONSE_BYTES).await?;
 
         self.import_bridge_manifest_json(&body, url, trusted_public_key_hex)
             .await?;
@@ -3644,9 +4133,16 @@ impl ADACore {
 
         match recv_frame(&mut connected.connection, wire_format).await? {
             BridgeFrame::RegisterOk {
-                bridge_fingerprint, ..
+                bridge_fingerprint,
+                bridge_signature,
+                ..
             } => {
-                verify_bridge_fingerprint(&connected.bridge.fingerprint, &bridge_fingerprint)?;
+                verify_bridge_identity(
+                    &connected.bridge.fingerprint,
+                    &bridge_fingerprint,
+                    &register_auth,
+                    bridge_signature.as_deref(),
+                )?;
             }
             BridgeFrame::Error { message } => {
                 return Err(ADAError::Bridge(message));
@@ -3781,7 +4277,12 @@ impl ADACore {
                 let bridge_fingerprint = response.bridge_fingerprint.ok_or_else(|| {
                     ADAError::Bridge("http mailbox response missing bridge fingerprint".into())
                 })?;
-                verify_bridge_fingerprint(&bridge.fingerprint, &bridge_fingerprint)?;
+                verify_bridge_identity(
+                    &bridge.fingerprint,
+                    &bridge_fingerprint,
+                    &auth,
+                    response.bridge_signature.as_deref(),
+                )?;
                 let live_delivery =
                     matches!(response.disposition, BridgePushDisposition::LiveBridge);
                 if require_live_delivery && !live_delivery {
@@ -3875,7 +4376,12 @@ impl ADACore {
         let bridge_fingerprint = response.bridge_fingerprint.ok_or_else(|| {
             ADAError::Bridge("http mailbox pull response missing bridge fingerprint".into())
         })?;
-        verify_bridge_fingerprint(&bridge.fingerprint, &bridge_fingerprint)?;
+        verify_bridge_identity(
+            &bridge.fingerprint,
+            &bridge_fingerprint,
+            &auth,
+            response.bridge_signature.as_deref(),
+        )?;
 
         let pulled_count = response.envelopes.len() as u32;
         self.set_bridge_mailbox_depth(pulled_count);
@@ -3939,7 +4445,12 @@ impl ADACore {
         let bridge_fingerprint = response.bridge_fingerprint.ok_or_else(|| {
             ADAError::Bridge("http mailbox ack response missing bridge fingerprint".into())
         })?;
-        verify_bridge_fingerprint(&bridge.fingerprint, &bridge_fingerprint)?;
+        verify_bridge_identity(
+            &bridge.fingerprint,
+            &bridge_fingerprint,
+            &auth,
+            response.bridge_signature.as_deref(),
+        )?;
         Ok(response.remaining)
     }
 
@@ -4043,6 +4554,16 @@ impl ADACore {
                 RouteAttempt::LocalOfflineQueue => {
                     let queue_depth =
                         self.queue_offline_message(peer, message_id, wire_bytes.clone())?;
+                    // Stage 4: Also persist into off-grid DTN Store-and-Forward queue (24h TTL)
+                    // so when the contact comes into local radio range (BeaconV2), the bundle
+                    // is delivered over BLE/Wi-Fi Aware/LAN Mesh and purged upon link-layer ACK.
+                    let dtn_msg_id = u16::from_be_bytes([message_id[0], message_id[1]]);
+                    self.mesh_radio_router.enqueue_dtn(
+                        peer.0,
+                        dtn_msg_id,
+                        bytes::Bytes::from(wire_bytes.clone()),
+                        std::time::Duration::from_secs(24 * 3600),
+                    );
                     return Ok(RoutedTransportOutcome::new(
                         message_id,
                         TransportRoute::OfflineQueue,
@@ -4289,17 +4810,99 @@ impl ADACore {
     }
 
     async fn apply_sync_response_from_peer(&self, peer: &PeerId, messages: Vec<Message>) -> usize {
+        use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+        const MAX_TEXT_BYTES: usize = 64 * 1024;
+
         let mut inserted = 0usize;
         let mut duplicates = 0usize;
         let conv = ConversationId::Direct(peer.clone());
 
-        for mut synced in messages {
+        if messages.len() > SYNC_MESSAGES_PER_RESPONSE_MAX {
+            tracing::warn!(
+                "sync response from {} exceeds max batch size ({} > {}) — truncating",
+                peer,
+                messages.len(),
+                SYNC_MESSAGES_PER_RESPONSE_MAX
+            );
+        }
+
+        for mut synced in messages.into_iter().take(SYNC_MESSAGES_PER_RESPONSE_MAX) {
             if self.messages.get_message_by_id(&synced.id).is_some() {
                 duplicates = duplicates.saturating_add(1);
                 continue;
             }
 
+            // 1. Direct conversation only — reject group messages smuggled via DM SyncResponse.
+            if synced.group_id.is_some() {
+                tracing::warn!("sync: rejecting group message smuggled in DM SyncResponse from {}", peer);
+                continue;
+            }
+
+            // 2. Ownership binding: message must belong strictly to (self <-> peer).
+            let from_peer_to_me =
+                synced.sender == *peer && synced.recipient.as_ref() == Some(&self.identity.peer_id);
+            let from_me_to_peer =
+                synced.sender == self.identity.peer_id && synced.recipient.as_ref() == Some(peer);
+            if !from_peer_to_me && !from_me_to_peer {
+                tracing::warn!(
+                    "sync: rejecting message with unauthorized sender/recipient from {}",
+                    peer
+                );
+                continue;
+            }
+
+            // 3. Restrict to safe syncable message kinds + enforce text payload size limits.
+            let kind_allowed = match &synced.kind {
+                MessageKind::Text(s) => s.len() <= MAX_TEXT_BYTES,
+                MessageKind::Edit { new_text, .. } => new_text.len() <= MAX_TEXT_BYTES,
+                MessageKind::Reaction { emoji, .. } => emoji.len() <= 64,
+                MessageKind::File { .. } | MessageKind::BlobRef { .. } => true,
+                MessageKind::Call(crate::messaging::types::CallEvent::Invite { .. }) => true,
+                _ => false,
+            };
+            if !kind_allowed {
+                tracing::warn!("sync: rejecting disallowed or oversized message kind from {}", peer);
+                continue;
+            }
+
+            // 4. Unconditional Ed25519 signature verification against `synced.sender`.
+            let sig_ok = (|| -> bool {
+                let Ok(vk) = VerifyingKey::from_bytes(&synced.sender.0) else {
+                    return false;
+                };
+                let Ok(sig_bytes): std::result::Result<[u8; 64], _> =
+                    synced.signature.as_slice().try_into()
+                else {
+                    return false;
+                };
+                let sig = Signature::from_bytes(&sig_bytes);
+                vk.verify(&synced.bytes_to_sign(), &sig).is_ok()
+            })();
+            if !sig_ok {
+                tracing::warn!(
+                    "sync: rejecting forged/unsigned message {} claimed from {} in SyncResponse from {}",
+                    hex::encode(synced.id),
+                    synced.sender,
+                    peer
+                );
+                continue;
+            }
+
+            // 5. For Edit messages, verify that `synced.sender` is the original author of `target_msg_id`.
             if let MessageKind::Edit { target_msg_id, .. } = &synced.kind {
+                let author_matches = self
+                    .messages
+                    .get_message_by_id(target_msg_id)
+                    .map(|target| target.sender == synced.sender)
+                    .unwrap_or(false);
+                if !author_matches {
+                    tracing::warn!(
+                        "sync: rejecting unauthorized Edit for target {} from {} in SyncResponse",
+                        hex::encode(target_msg_id),
+                        synced.sender
+                    );
+                    continue;
+                }
                 if self
                     .messages
                     .save_hidden_message(&conv, synced.clone())
@@ -4392,17 +4995,20 @@ impl ADACore {
 
         let mut broadcasted_via_gossip = false;
         if let Some(gossip) = self.gossip.read().await.as_ref() {
-            if gossip.is_subscribed(&group_id).await {
+            let seq = gossip.next_sequence(&group_id);
+            gossip.record_sent_chat(&group_id, seq, wire_bytes.clone());
+            if gossip.is_subscribed(&group_id).await && gossip.neighbor_count(&group_id).await > 0 {
                 let payload = crate::network::gossip::GossipPayload::ChatMessage {
                     ciphertext: wire_bytes.clone(),
-                    sequence_number: 0,
+                    sequence_number: seq,
                 };
                 match gossip.broadcast(&group_id, payload).await {
                     Ok(()) => {
                         broadcasted_via_gossip = true;
                         tracing::debug!(
-                            "Group message {} broadcasted via iroh-gossip for group {}",
+                            "Group message {} (seq={}) broadcasted via iroh-gossip for group {}",
                             hex::encode(id),
+                            seq,
                             hex::encode(group_id)
                         );
                     }
@@ -4417,13 +5023,17 @@ impl ADACore {
             }
         }
 
-        if !broadcasted_via_gossip {
-            for member_peer in &members {
-                if member_peer == &self.identity.peer_id {
-                    continue;
-                }
-                self.deliver_wire(member_peer, id, wire_bytes.clone()).await;
+        // Always fan out via unicast/offline queue to members who are not confirmed online
+        // (or to all members if gossip had 0 connected neighbors / failed).
+        let online_snapshot = self.online_peers.read().clone();
+        for member_peer in &members {
+            if member_peer == &self.identity.peer_id {
+                continue;
             }
+            if broadcasted_via_gossip && online_snapshot.contains(&member_peer.0) {
+                continue;
+            }
+            self.deliver_wire(member_peer, id, wire_bytes.clone()).await;
         }
 
         Ok(id)
@@ -4451,24 +5061,105 @@ impl ADACore {
 
     /// Dispatches verified gossip envelopes received from the overlay.
     async fn handle_gossip_envelope(&self, envelope: crate::network::gossip::GossipEnvelope) {
+        let sender_peer = PeerId(envelope.sender_peer_id);
+        if !self.groups.is_member(&envelope.group_id, &sender_peer) {
+            tracing::warn!(
+                "gossip: dropping envelope for group {} from non-member {}",
+                hex::encode(envelope.group_id),
+                sender_peer
+            );
+            return;
+        }
+
         match envelope.payload {
-            crate::network::gossip::GossipPayload::ChatMessage { ciphertext, .. } => {
+            crate::network::gossip::GossipPayload::ChatMessage {
+                ciphertext,
+                sequence_number,
+            } => {
+                if let Some(gossip) = self.gossip.read().await.as_ref() {
+                    if let Some((from_seq, to_seq)) = gossip.observe_incoming_seq(
+                        &envelope.group_id,
+                        &envelope.sender_peer_id,
+                        sequence_number,
+                    ) {
+                        tracing::debug!(
+                            "gossip gap detected for group {} sender {} missing [{}..={}]",
+                            hex::encode(envelope.group_id),
+                            sender_peer,
+                            from_seq,
+                            to_seq
+                        );
+                        let _ = gossip
+                            .broadcast(
+                                &envelope.group_id,
+                                crate::network::gossip::GossipPayload::GapRepairRequest {
+                                    target_sender: envelope.sender_peer_id,
+                                    from_seq,
+                                    to_seq,
+                                },
+                            )
+                            .await;
+                    }
+                }
                 if let Ok(wire_env) = bincode::deserialize::<WireEnvelope>(&ciphertext) {
                     if let WireEnvelope::Group(skm) = wire_env {
                         self.receive_group_wire(envelope.sender_peer_id, skm).await;
                     }
                 }
             }
-            crate::network::gossip::GossipPayload::SenderKeyDistribution { sender_key_bytes, .. } => {
-                if let Ok(dist) = bincode::deserialize::<crate::group::sender_keys::SenderKeyDistribution>(&sender_key_bytes) {
-                    let _ = self.groups.install_peer_key(envelope.group_id, dist);
+            crate::network::gossip::GossipPayload::GapRepairRequest {
+                target_sender,
+                from_seq,
+                to_seq,
+            } => {
+                if target_sender == self.identity.peer_id.0 {
+                    if let Some(gossip) = self.gossip.read().await.as_ref() {
+                        let messages = gossip.collect_gap_repair(&envelope.group_id, from_seq, to_seq);
+                        if !messages.is_empty() {
+                            let _ = gossip
+                                .broadcast(
+                                    &envelope.group_id,
+                                    crate::network::gossip::GossipPayload::GapRepairResponse {
+                                        origin_sender: self.identity.peer_id.0,
+                                        messages,
+                                    },
+                                )
+                                .await;
+                        }
+                    }
                 }
             }
+            crate::network::gossip::GossipPayload::GapRepairResponse {
+                origin_sender,
+                messages,
+            } => {
+                let origin_peer = PeerId(origin_sender);
+                if !self.groups.is_member(&envelope.group_id, &origin_peer) {
+                    return;
+                }
+                for (_seq, ciphertext) in messages
+                    .into_iter()
+                    .take(crate::network::gossip::GOSSIP_GAP_REPAIR_MAX_BATCH)
+                {
+                    if let Ok(WireEnvelope::Group(skm)) =
+                        bincode::deserialize::<WireEnvelope>(&ciphertext)
+                    {
+                        self.receive_group_wire(origin_sender, skm).await;
+                    }
+                }
+            }
+            crate::network::gossip::GossipPayload::SenderKeyDistribution { .. } => {
+                tracing::warn!(
+                    "gossip: rejecting forbidden cleartext SenderKeyDistribution in group {} from {}",
+                    hex::encode(envelope.group_id),
+                    sender_peer
+                );
+            }
             crate::network::gossip::GossipPayload::CallSignal(signal) => {
-                self.handle_group_call_signal(envelope.group_id, envelope.sender_peer_id, signal).await;
+                self.handle_group_call_signal(envelope.group_id, envelope.sender_peer_id, signal)
+                    .await;
             }
             crate::network::gossip::GossipPayload::Presence { status } => {
-                let peer_id = PeerId(envelope.sender_peer_id);
                 tracing::debug!(
                     "Gossip presence for peer {} in group {}: status {}",
                     hex::encode(envelope.sender_peer_id),
@@ -4478,12 +5169,12 @@ impl ADACore {
                 if status == 1 {
                     let changed = self.online_peers.write().insert(envelope.sender_peer_id);
                     if changed {
-                        let _ = self.event_tx.send(ADAEvent::PeerOnline(peer_id)).await;
+                        let _ = self.event_tx.send(ADAEvent::PeerOnline(sender_peer)).await;
                     }
                 } else if status == 0 {
                     let changed = self.online_peers.write().remove(&envelope.sender_peer_id);
                     if changed {
-                        let _ = self.event_tx.send(ADAEvent::PeerOffline(peer_id)).await;
+                        let _ = self.event_tx.send(ADAEvent::PeerOffline(sender_peer)).await;
                     }
                 }
             }
@@ -4491,17 +5182,26 @@ impl ADACore {
     }
 
     /// Handles call signaling messages disseminated via gossip.
+    ///
+    /// Security: SDP Offers, Answers, and ICE candidates contain IP/port/DTLS
+    /// metadata and MUST travel strictly over pairwise E2EE DMs (`CallEvent`),
+    /// never over cleartext gossip broadcast.
     async fn handle_group_call_signal(
         &self,
-        _group_id: [u8; 16],
+        group_id: [u8; 16],
         sender: [u8; 32],
         signal: crate::network::gossip::GroupCallSignal,
     ) {
         use crate::network::gossip::GroupCallSignal;
+        let sender_peer = PeerId(sender);
+        if !self.groups.is_member(&group_id, &sender_peer) {
+            return;
+        }
         match signal {
             GroupCallSignal::JoinRequest { call_id } => {
                 if let Some(room) = self.get_group_call_room_for_call(call_id) {
-                    if room.participants.len() >= crate::network::gossip::MAX_GROUP_CALL_PARTICIPANTS {
+                    if room.participants.len() >= crate::network::gossip::MAX_GROUP_CALL_PARTICIPANTS
+                    {
                         tracing::warn!(
                             "Group call {} reached maximum participants limit (6). Rejecting join from {}",
                             hex::encode(call_id),
@@ -4516,79 +5216,20 @@ impl ADACore {
                     hex::encode(call_id)
                 );
             }
-            GroupCallSignal::Offer { call_id, target_peer_id, sdp } => {
-                if target_peer_id == self.identity.peer_id.0 {
-                    tracing::info!("[call] Received group call offer from {}", hex::encode(sender));
-                    let (has_video, room) = self
-                        .get_group_call_room_for_call(call_id)
-                        .map(|r| (r.has_video, Some(r)))
-                        .unwrap_or((false, None));
-                    let from = PeerId(sender);
-                    self.calls_received_total
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let _ = self
-                        .event_tx
-                        .send(ADAEvent::IncomingCall {
-                            call_id,
-                            from,
-                            has_video,
-                            offer_sdp: sdp,
-                            room,
-                        })
-                        .await;
-                }
+            GroupCallSignal::Offer { .. }
+            | GroupCallSignal::Answer { .. }
+            | GroupCallSignal::IceCandidate { .. } => {
+                tracing::warn!(
+                    "gossip: rejecting cleartext SDP/ICE group call signal from {} — use pairwise E2EE DM CallEvent",
+                    hex::encode(sender)
+                );
             }
-            GroupCallSignal::Answer { call_id, target_peer_id, sdp } => {
-                if target_peer_id == self.identity.peer_id.0 {
-                    tracing::info!("[call] Received group call answer from {}", hex::encode(sender));
-                    if let Err(e) = self.call_mgr.set_remote_sdp(call_id, sdp.clone()).await {
-                        tracing::warn!("set_remote_sdp failed: {}", e);
-                    } else {
-                        let (has_video, peer) = self
-                            .call_mgr
-                            .active_calls_info()
-                            .await
-                            .into_iter()
-                            .find(|(id, ..)| *id == call_id)
-                            .map(|(_, p, hv, _, _)| (hv, p))
-                            .unwrap_or((false, PeerId(sender)));
-                        let state = crate::media::call::CallState::Active {
-                            started_at: std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_secs(),
-                            has_video,
-                        };
-                        self.calls_connected_total
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let _ = self
-                            .event_tx
-                            .send(ADAEvent::CallStateChanged {
-                                call_id,
-                                peer,
-                                has_video,
-                                state,
-                                answer_sdp: Some(sdp),
-                            })
-                            .await;
-                    }
-                }
-            }
-            GroupCallSignal::IceCandidate { call_id, target_peer_id, candidate, sdp_mid, sdp_mline_index } => {
-                if target_peer_id == self.identity.peer_id.0 {
-                    let _ = self
-                        .event_tx
-                        .send(ADAEvent::IceCandidate {
-                            call_id,
-                            peer: PeerId(sender),
-                            candidate,
-                            sdp_mid,
-                            sdp_mline_index,
-                        })
-                        .await;
-                }
-            }
-            GroupCallSignal::MediaState { call_id, audio_muted, video_muted, screenshare } => {
+            GroupCallSignal::MediaState {
+                call_id,
+                audio_muted,
+                video_muted,
+                screenshare,
+            } => {
                 tracing::debug!(
                     "Group call media state update for peer {} in call {}: audio_muted={}, video_muted={}, screenshare={}",
                     hex::encode(sender),
@@ -4599,6 +5240,20 @@ impl ADACore {
                 );
             }
             GroupCallSignal::Leave { call_id } => {
+                // Only emit CallStateChanged if the sender belongs to this group call room or peer call.
+                let is_room_participant = self
+                    .get_group_call_room_for_call(call_id)
+                    .map(|r| r.group_id == group_id && r.participants.contains(&sender_peer))
+                    .unwrap_or(false);
+                let is_direct_call_peer = self.call_mgr.verify_call_peer(call_id, &sender_peer).await;
+                if !is_room_participant && !is_direct_call_peer {
+                    tracing::warn!(
+                        "gossip: dropping unauthorized GroupCallSignal::Leave for call {} from {}",
+                        hex::encode(call_id),
+                        sender_peer
+                    );
+                    return;
+                }
                 tracing::info!(
                     "Peer {} left group call {}",
                     hex::encode(sender),
@@ -4612,7 +5267,7 @@ impl ADACore {
                     .event_tx
                     .send(ADAEvent::CallStateChanged {
                         call_id,
-                        peer: PeerId(sender),
+                        peer: sender_peer,
                         has_video: false,
                         state: ended_state,
                         answer_sdp: None,
@@ -4625,78 +5280,123 @@ impl ADACore {
 
     /// Process an incoming encrypted wire message (called by network layer)
     pub async fn receive_encrypted_wire(&self, wire: EncryptedWire) -> Result<()> {
-        let mut prekeys = self.prekeys.write().await;
+        if wire.recipient != self.identity.peer_id {
+            return Err(ADAError::Message(
+                "EncryptedWire recipient does not match local identity".into(),
+            ));
+        }
 
         // C-2 fix: if the sender targeted one of our incognito ephemeral IKs
         // (wire.target_ik_public is set and matches an entry in ephemeral_aliases),
-        // look up the corresponding ephemeral secret and pass it to decrypt_from
+        // look up the corresponding ephemeral secret and pass it to decrypt_from_validated
         // so the X3DH shared secret matches what the sender computed.
         let ik_override: Option<x25519_dalek::StaticSecret> =
             wire.target_ik_public.and_then(|target| {
                 let aliases = self.ephemeral_aliases.read();
-                if aliases.contains_key(&target) {
-                    // Load the secret from KV (keyed by the PeerId of the sender session
-                    // we opened incognito for — but we only have target pub here, so
-                    // iterate over aliases to find which peer it maps to).
-                    // The ephemeral secret is stored under "incognito/ik/<peer_b64>" where
-                    // peer_b64 is the conversation's Direct peer.
-                    let conv = aliases.get(&target)?;
-                    let peer_b64 = match conv {
-                        crate::messaging::store::ConversationId::Direct(p) => p.to_base64(),
-                        _ => return None,
-                    };
-                    let kv_key = format!("incognito/ik/{}", peer_b64);
-                    let bytes = self.id_store.kv().get(&kv_key)?;
-                    let arr: [u8; 32] = bytes.try_into().ok()?;
-                    Some(x25519_dalek::StaticSecret::from(arr))
-                } else {
-                    None
-                }
+                let conv = aliases.get(&target)?;
+                let peer_b64 = match conv {
+                    crate::messaging::store::ConversationId::Direct(p) => p.to_base64(),
+                    _ => return None,
+                };
+                let kv_key = format!("incognito/ik/{}", peer_b64);
+                let mut bytes = self.id_store.kv().get(&kv_key)?;
+                let arr: std::result::Result<[u8; 32], _> = bytes.as_slice().try_into();
+                use zeroize::Zeroize;
+                bytes.zeroize();
+                arr.ok().map(x25519_dalek::StaticSecret::from)
             });
 
-        let plaintext = self
-            .sessions
-            .decrypt_from(&wire, &mut prekeys, ik_override.as_ref())?;
+        // Look up sender bundle & pinned IK record before transactional decrypt.
+        let sender_bundle = self.id_store.load_peer_bundle(&wire.sender)?;
+        let expected_sender_ik: Option<[u8; 32]> = self
+            .contact_key_record(&wire.sender)
+            .and_then(|rec| hex::decode(&rec.ik_hex).ok())
+            .and_then(|bytes| bytes.try_into().ok());
+        let require_pq = self.sessions.is_session_pq(&wire.sender)
+            || sender_bundle
+                .as_ref()
+                .map(|b| b.pq_spk_public.is_some())
+                .unwrap_or(false);
 
-        let msg: Message = bincode::deserialize(&plaintext)
-            .map_err(|e| ADAError::Message(format!("Deserialize: {}", e)))?;
+        let local_peer_id = self.identity.peer_id.clone();
+        let expected_wire_sender = wire.sender.clone();
+        let msg: Message = {
+            let mut prekeys = self.prekeys.write().await;
+            let policy = crate::messaging::session::DecryptPolicy {
+                ik_override: ik_override.as_ref(),
+                expected_sender_ik,
+                require_pq,
+            };
+            self.sessions
+                .decrypt_from_validated(&wire, &mut prekeys, policy, |plaintext| {
+                    let msg: Message = bincode::deserialize(plaintext)
+                        .map_err(|e| ADAError::Message(format!("Deserialize: {}", e)))?;
 
-        // ── Validate timestamp: reject messages claiming to be far in the
-        //    past/future to prevent replay attacks and sorting exploits.
-        {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            // Accept relay-delivered offline messages for as long as the queue retains
-            // them, plus a small grace window for device clock skew / retry jitter.
-            let min_ts = now.saturating_sub(
-                crate::network::relay::OFFLINE_MESSAGE_TTL_SECS + MESSAGE_TIMESTAMP_PAST_GRACE_SECS,
-            );
-            let max_ts = now.saturating_add(MESSAGE_TIMESTAMP_FUTURE_SKEW_SECS);
-            if msg.timestamp < min_ts || msg.timestamp > max_ts {
-                return Err(ADAError::Message(format!(
-                    "Message timestamp out of acceptable range: {}",
-                    msg.timestamp
-                )));
-            }
-        }
+                    // ── Strict wire/inner sender & recipient binding ──
+                    // Prevents a malicious peer from signing a valid Message with
+                    // their own key and smuggling it inside another peer's DM lane
+                    // (or spoofing a different recipient/group_id).
+                    if msg.sender != expected_wire_sender {
+                        return Err(ADAError::InvalidSignature);
+                    }
+                    if msg.recipient.as_ref() != Some(&local_peer_id) {
+                        return Err(ADAError::Message(
+                            "DM message recipient does not match local identity".into(),
+                        ));
+                    }
+                    if msg.group_id.is_some() {
+                        return Err(ADAError::Message(
+                            "Group message rejected on DM wire lane".into(),
+                        ));
+                    }
 
-        // ── Validate message-kind payload sizes to prevent OOM.
-        const MAX_TEXT_BYTES: usize = 64 * 1024; // 64 KiB
-        if let MessageKind::Text(ref s) = msg.kind {
-            if s.len() > MAX_TEXT_BYTES {
-                return Err(ADAError::Message(
-                    "Text message exceeds maximum allowed size".into(),
-                ));
-            }
-        }
+                    // ── Validate timestamp window ──
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    let min_ts = now.saturating_sub(
+                        crate::network::relay::OFFLINE_MESSAGE_TTL_SECS
+                            + MESSAGE_TIMESTAMP_PAST_GRACE_SECS,
+                    );
+                    let max_ts = now.saturating_add(MESSAGE_TIMESTAMP_FUTURE_SKEW_SECS);
+                    if msg.timestamp < min_ts || msg.timestamp > max_ts {
+                        return Err(ADAError::Message(format!(
+                            "Message timestamp out of acceptable range: {}",
+                            msg.timestamp
+                        )));
+                    }
 
-        // ── 9.15 Replay protection: reject messages whose ID we have already
-        //    stored.  The Double Ratchet provides a first layer of protection
-        //    (each counter can only be used once per session), but this
-        //    application-layer dedup covers group fan-out messages and any
-        //    edge cases where the same plaintext reaches us twice.
+                    // ── Validate payload sizes to prevent OOM ──
+                    const MAX_TEXT_BYTES: usize = 64 * 1024; // 64 KiB
+                    if let MessageKind::Text(ref s) = msg.kind {
+                        if s.len() > MAX_TEXT_BYTES {
+                            return Err(ADAError::Message(
+                                "Text message exceeds maximum allowed size".into(),
+                            ));
+                        }
+                    }
+
+                    // ── Unconditional Ed25519 signature verification BEFORE session commit ──
+                    {
+                        use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+                        let vk = VerifyingKey::from_bytes(&msg.sender.0)
+                            .map_err(|_| ADAError::InvalidSignature)?;
+                        let sig_bytes: [u8; 64] = msg
+                            .signature
+                            .as_slice()
+                            .try_into()
+                            .map_err(|_| ADAError::InvalidSignature)?;
+                        let sig = Signature::from_bytes(&sig_bytes);
+                        vk.verify(&msg.bytes_to_sign(), &sig)
+                            .map_err(|_| ADAError::InvalidSignature)?;
+                    }
+
+                    Ok(msg)
+                })?
+        };
+
+        // ── 9.15 Replay protection: reject messages whose ID we have already stored.
         if self.messages.get_message_by_id(&msg.id).is_some() {
             tracing::debug!(
                 "replay: dropping duplicate message id={}",
@@ -4705,33 +5405,8 @@ impl ADACore {
             return Ok(());
         }
 
-        // ── 9.16 Unconditional signature verification.
-        //    `PeerId` == user's Ed25519 verifying key (32 bytes), so we can
-        //    always verify the signature directly against `msg.sender` —
-        //    no stored contact bundle needed.  This guarantees authenticity
-        //    for ALL inbound messages, not only from known contacts.
-        {
-            use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-            let vk =
-                VerifyingKey::from_bytes(&msg.sender.0).map_err(|_| ADAError::InvalidSignature)?;
-            let sig_bytes: [u8; 64] = msg
-                .signature
-                .as_slice()
-                .try_into()
-                .map_err(|_| ADAError::InvalidSignature)?;
-            let sig = Signature::from_bytes(&sig_bytes);
-            vk.verify(&msg.bytes_to_sign(), &sig)
-                .map_err(|_| ADAError::InvalidSignature)?;
-        }
-
-        // Look up sender bundle — used only for display_name resolution.
-        let sender_bundle = self.id_store.load_peer_bundle(&wire.sender)?;
-
-        // Store the message
-        let conv = match &msg.group_id {
-            Some(gid) => ConversationId::Group(*gid),
-            None => ConversationId::Direct(wire.sender.clone()),
-        };
+        // Store the message strictly under the authenticated Direct conversation.
+        let conv = ConversationId::Direct(msg.sender.clone());
 
         // Ensure conversation has a display_name. If we haven't scanned the sender's
         // QR yet, fall back to a truncated peer_id so the conversation list isn't blank.
@@ -4807,10 +5482,10 @@ impl ADACore {
                 encryption_key,
                 chunk_count,
             } => {
-                // Peer is announcing an incoming file transfer — accept it
+                // Peer is announcing an incoming file transfer — validate & accept it.
                 let meta = crate::transfer::TransferMeta {
                     id: *file_id,
-                    peer: wire.sender.clone(),
+                    peer: msg.sender.clone(),
                     file_name: name.clone(),
                     file_size: *size,
                     mime_type: mime_type.clone(),
@@ -4820,7 +5495,14 @@ impl ADACore {
                     chunk_size: crate::CHUNK_SIZE as u32,
                     is_outbound: false,
                 };
-                self.transfer_mgr.accept_transfer(meta).await;
+                if let Err(e) = self.transfer_mgr.accept_transfer(meta).await {
+                    tracing::warn!(
+                        "file: rejecting invalid incoming transfer {} from {}: {}",
+                        hex::encode(file_id),
+                        msg.sender,
+                        e
+                    );
+                }
             }
             MessageKind::FileChunk {
                 transfer_id,
@@ -4832,7 +5514,10 @@ impl ADACore {
                 use crate::crypto::symmetric::EncryptedData;
                 use crate::transfer::FileChunk;
                 // Validate chunk indices to prevent OOM or panics from malicious input.
-                if *total == 0 || *index >= *total {
+                if *total == 0
+                    || *index >= *total
+                    || *total > crate::transfer::MAX_CHUNK_COUNT
+                {
                     tracing::warn!("Invalid chunk index={}/total={}, dropping", index, total);
                 } else if let Ok(encrypted_data) = bincode::deserialize::<EncryptedData>(data) {
                     let chunk = FileChunk {
@@ -4842,7 +5527,11 @@ impl ADACore {
                         data: encrypted_data,
                         chunk_checksum: *chunk_checksum,
                     };
-                    if let Err(e) = self.transfer_mgr.receive_chunk(chunk).await {
+                    if let Err(e) = self
+                        .transfer_mgr
+                        .receive_chunk_from_peer(&msg.sender, chunk)
+                        .await
+                    {
                         tracing::warn!("Chunk receive error: {}", e);
                     }
                 }
@@ -4851,13 +5540,38 @@ impl ADACore {
                 transfer_id,
                 missing,
             } => {
-                // Peer is asking us to retransmit missing chunks
+                // Peer is asking us to retransmit missing chunks — deduplicate, cap,
+                // and strictly authorize requester == transfer.meta.peer.
                 let tid = *transfer_id;
+                let mut seen_indices = std::collections::HashSet::new();
                 for idx in missing.iter().copied() {
-                    let Ok(Some(chunk)) =
-                        self.transfer_mgr.outbound_chunk_by_index(&tid, idx).await
-                    else {
+                    if !seen_indices.insert(idx) {
                         continue;
+                    }
+                    if seen_indices.len() > CHUNK_REQUEST_MAX_INDICES {
+                        tracing::warn!(
+                            "ChunkRequest from {} exceeded cap ({}) — truncating",
+                            msg.sender,
+                            CHUNK_REQUEST_MAX_INDICES
+                        );
+                        break;
+                    }
+                    let chunk = match self
+                        .transfer_mgr
+                        .outbound_chunk_for_peer(&tid, &msg.sender, idx)
+                        .await
+                    {
+                        Ok(Some(c)) => c,
+                        Ok(None) => continue,
+                        Err(e) => {
+                            tracing::warn!(
+                                "ChunkRequest for {} from {} rejected: {}",
+                                hex::encode(tid),
+                                msg.sender,
+                                e
+                            );
+                            break;
+                        }
                     };
                     let Ok(data_bytes) = bincode::serialize(&chunk.data) else {
                         continue;
@@ -4871,7 +5585,7 @@ impl ADACore {
                     };
                     let chunk_msg = Message::new(
                         self.identity.peer_id.clone(),
-                        Some(wire.sender.clone()),
+                        Some(msg.sender.clone()),
                         kind,
                     );
                     let _ = self.send_message(chunk_msg).await;
@@ -4883,42 +5597,62 @@ impl ADACore {
                 group_topic,
                 sender_dist_bytes,
             } => {
-                // Deserialize the inviter's SenderKeyDistribution
+                // Deserialize and strictly authenticate the inviter's SenderKeyDistribution.
                 if let Ok(inviter_dist) = bincode::deserialize::<
                     crate::group::sender_keys::SenderKeyDistribution,
                 >(sender_dist_bytes)
                 {
-                    // Build a minimal Group struct to join
-                    let mut group =
-                        crate::group::types::Group::new(group_name.clone(), wire.sender.clone());
-                    group.id = *group_id;
-                    group.topic = group_topic.clone();
-
-                    // Join group: installs inviter's key + generates our own sender key
-                    let our_dist = self.groups.join_group_and_init(group, inviter_dist);
-                    let _ = self.ensure_group_gossip_subscribed(*group_id).await;
-
-                    // Send our distribution back to the inviter
-                    if let Ok(accept_bytes) = bincode::serialize(&our_dist) {
-                        let accept_kind = MessageKind::GroupJoinAccept {
-                            group_id: *group_id,
-                            member_dist_bytes: accept_bytes,
-                        };
-                        let accept_msg = Message::new(
-                            self.identity.peer_id.clone(),
-                            Some(wire.sender.clone()),
-                            accept_kind,
+                    if inviter_dist.group_id != *group_id || inviter_dist.sender != msg.sender {
+                        tracing::warn!(
+                            "group_invite: spoofed distribution from {} for group {} (dist.sender={}, dist.group_id={}) — dropping",
+                            msg.sender,
+                            hex::encode(group_id),
+                            inviter_dist.sender,
+                            hex::encode(inviter_dist.group_id)
                         );
-                        let _ = self.send_message(accept_msg).await;
-                    }
+                    } else {
+                        // Build a minimal Group struct to join (never overwriting an existing group).
+                        let mut group =
+                            crate::group::types::Group::new(group_name.clone(), msg.sender.clone());
+                        group.id = *group_id;
+                        group.topic = group_topic.clone();
 
-                    let _ = self
-                        .event_tx
-                        .send(ADAEvent::GroupJoined {
-                            group_id: *group_id,
-                            group_name: group_name.clone(),
-                        })
-                        .await;
+                        match self.groups.join_group_and_init(group, inviter_dist) {
+                            Ok(our_dist) => {
+                                let _ = self.ensure_group_gossip_subscribed(*group_id).await;
+
+                                // Send our distribution back to the inviter via E2EE DM
+                                if let Ok(accept_bytes) = bincode::serialize(&our_dist) {
+                                    let accept_kind = MessageKind::GroupJoinAccept {
+                                        group_id: *group_id,
+                                        member_dist_bytes: accept_bytes,
+                                    };
+                                    let accept_msg = Message::new(
+                                        self.identity.peer_id.clone(),
+                                        Some(msg.sender.clone()),
+                                        accept_kind,
+                                    );
+                                    let _ = self.send_message(accept_msg).await;
+                                }
+
+                                let _ = self
+                                    .event_tx
+                                    .send(ADAEvent::GroupJoined {
+                                        group_id: *group_id,
+                                        group_name: group_name.clone(),
+                                    })
+                                    .await;
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    "group_invite: rejected invite for group {} from {}: {}",
+                                    hex::encode(group_id),
+                                    msg.sender,
+                                    e
+                                );
+                            }
+                        }
+                    }
                 }
             }
             MessageKind::GroupJoinAccept {
@@ -4929,17 +5663,42 @@ impl ADACore {
                     crate::group::sender_keys::SenderKeyDistribution,
                 >(member_dist_bytes)
                 {
-                    let _ = self.groups.install_peer_key(*group_id, dist);
+                    if let Err(e) = self.groups.install_peer_key_authenticated(
+                        *group_id,
+                        &msg.sender,
+                        dist,
+                        true,
+                    ) {
+                        tracing::warn!(
+                            "group_join_accept: rejected SenderKeyDistribution from {} for group {}: {}",
+                            msg.sender,
+                            hex::encode(group_id),
+                            e
+                        );
+                    }
                 }
             }
             MessageKind::Edit { target_msg_id, .. } => {
-                self.messages.save_hidden_message(&conv, msg.clone())?;
-                let _ = self
-                    .event_tx
-                    .send(ADAEvent::MessageEdited {
-                        target_message_id: *target_msg_id,
-                    })
-                    .await;
+                let sender_owns_msg = self
+                    .messages
+                    .get_message_by_id(target_msg_id)
+                    .map(|m| m.sender == msg.sender)
+                    .unwrap_or(false);
+                if sender_owns_msg {
+                    self.messages.save_hidden_message(&conv, msg.clone())?;
+                    let _ = self
+                        .event_tx
+                        .send(ADAEvent::MessageEdited {
+                            target_message_id: *target_msg_id,
+                        })
+                        .await;
+                } else {
+                    tracing::warn!(
+                        "edit: dropping unauthorized Edit for msg {} from {}",
+                        hex::encode(target_msg_id),
+                        msg.sender
+                    );
+                }
             }
             MessageKind::DeleteRequest { target_msg_id } => {
                 // Only delete if the requester is the original author of that message.
@@ -4947,7 +5706,7 @@ impl ADACore {
                 let sender_owns_msg = self
                     .messages
                     .get_message_by_id(target_msg_id)
-                    .map(|m| m.sender == wire.sender)
+                    .map(|m| m.sender == msg.sender)
                     .unwrap_or(false);
                 if sender_owns_msg {
                     let _ = self.messages.delete_message(target_msg_id);
@@ -4975,13 +5734,22 @@ impl ADACore {
             }
             MessageKind::IrohHint { relay_url } => {
                 // Sent by the sender right after BlobRef to pre-register their relay URL.
-                // Allows the receiver to connect via iroh without waiting for pkarr DNS
-                // discovery (which can take 15–60 s on a new session).
+                // Anti-Deanon IP Shield v2: the URL is attacker-controlled input. The
+                // transport only accepts https:// hosts that are trusted n0 relays or
+                // relays the USER configured (no IP literals / loopback / RFC1918 / arbitrary
+                // domains → no SSRF, no IP probing). We never dial on behalf of unknown
+                // senders or while relay-only is active.
+                let sender_known = self
+                    .id_store
+                    .load_peer_bundle(&wire.sender)
+                    .ok()
+                    .flatten()
+                    .is_some();
                 let iroh_guard = self.iroh.read().await;
                 if let Some(iroh) = iroh_guard.as_ref() {
                     if let Err(e) = iroh.add_peer_relay(&wire.sender.0, relay_url) {
-                        tracing::debug!("IrohHint relay register failed: {}", e);
-                    } else {
+                        tracing::debug!("IrohHint rejected: {}", e);
+                    } else if sender_known && !self.relay_only_enabled() {
                         tracing::debug!(
                             "IrohHint: pre-registered relay '{}' for {}",
                             relay_url,
@@ -4994,6 +5762,21 @@ impl ADACore {
                         });
                     }
                 }
+            }
+            MessageKind::DirectP2pSignal {
+                session_id,
+                ready,
+                direct_node_id,
+                relay_url,
+            } => {
+                self.handle_direct_p2p_signal(
+                    &wire.sender,
+                    *session_id,
+                    *ready,
+                    *direct_node_id,
+                    relay_url.clone(),
+                )
+                .await;
             }
             MessageKind::SyncRequest {
                 latest_message_ts,
@@ -5026,31 +5809,65 @@ impl ADACore {
                     .await;
                 }
             }
+            MessageKind::BlobKey {
+                hash,
+                key,
+                plaintext_hash,
+            } => {
+                self.save_blob_key(hash, key, plaintext_hash);
+            }
             MessageKind::SyncResponse {
                 messages,
                 has_more,
                 next_cursor_before_ts,
             } => {
                 let inserted = self
-                    .apply_sync_response_from_peer(&wire.sender, messages.clone())
+                    .apply_sync_response_from_peer(&msg.sender, messages.clone())
                     .await;
                 tracing::debug!(
                     "sync response from {} applied={} has_more={} next_cursor_before_ts={:?}",
-                    wire.sender,
+                    msg.sender,
                     inserted,
                     has_more,
                     next_cursor_before_ts,
                 );
 
                 if *has_more {
-                    self.sync_peer_cursor_before_ts
-                        .write()
-                        .insert(wire.sender.0, *next_cursor_before_ts);
-                    self.request_peer_sync(&wire.sender, true).await;
+                    let prev_cursor = self
+                        .sync_peer_cursor_before_ts
+                        .read()
+                        .get(&msg.sender.0)
+                        .copied()
+                        .flatten();
+                    let cursor_advanced = match (prev_cursor, *next_cursor_before_ts) {
+                        (_, None) => false,
+                        (None, Some(_)) => true,
+                        (Some(prev), Some(next)) => next < prev,
+                    };
+                    let round = {
+                        let mut rounds = self.sync_peer_rounds.write();
+                        let entry = rounds.entry(msg.sender.0).or_insert(0);
+                        *entry = entry.saturating_add(1);
+                        *entry
+                    };
+                    if cursor_advanced && round < SYNC_MAX_CONSECUTIVE_ROUNDS {
+                        self.sync_peer_cursor_before_ts
+                            .write()
+                            .insert(msg.sender.0, *next_cursor_before_ts);
+                        self.request_peer_sync(&msg.sender, true).await;
+                    } else {
+                        tracing::warn!(
+                            "sync: stopping pagination for {} (round={}, cursor_advanced={})",
+                            msg.sender,
+                            round,
+                            cursor_advanced
+                        );
+                        self.sync_peer_cursor_before_ts.write().remove(&msg.sender.0);
+                        self.sync_peer_rounds.write().remove(&msg.sender.0);
+                    }
                 } else {
-                    self.sync_peer_cursor_before_ts
-                        .write()
-                        .remove(&wire.sender.0);
+                    self.sync_peer_cursor_before_ts.write().remove(&msg.sender.0);
+                    self.sync_peer_rounds.write().remove(&msg.sender.0);
                 }
             }
             _ => {}
@@ -5063,7 +5880,7 @@ impl ADACore {
         {
             let iroh_guard = self.iroh.read().await;
             if let Some(iroh) = iroh_guard.as_ref() {
-                if !iroh.is_connected(&wire.sender.0).await {
+                if !self.relay_only_enabled() && !iroh.is_connected(&wire.sender.0).await {
                     let iroh_clone = Arc::clone(iroh);
                     let sender_bytes = wire.sender.0;
                     tokio::spawn(async move {
@@ -5127,17 +5944,118 @@ impl ADACore {
         Ok(())
     }
 
-    /// Leave a group
+    /// Remove a member from a group (admin only), purge their SenderKey, rotate
+    /// our own SenderKey to a new epoch, and redistribute our rotated SenderKey to
+    /// all remaining members via pairwise E2EE DMs.
+    pub async fn remove_group_member(&self, group_id: [u8; 16], peer: &PeerId) -> Result<()> {
+        let rotated_dist =
+            self.groups
+                .remove_member(group_id, peer, &self.identity.peer_id)?;
+        let dist_bytes = bincode::serialize(&rotated_dist).map_err(ADAError::Serialization)?;
+        let remaining_members: Vec<PeerId> = self
+            .groups
+            .get_group(&group_id)
+            .map(|g| {
+                g.members
+                    .into_iter()
+                    .map(|m| m.peer_id)
+                    .filter(|p| p != &self.identity.peer_id && p != peer)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        for member in remaining_members {
+            let rekey_msg = Message::new(
+                self.identity.peer_id.clone(),
+                Some(member),
+                MessageKind::GroupJoinAccept {
+                    group_id,
+                    member_dist_bytes: dist_bytes.clone(),
+                },
+            );
+            let _ = self.send_message(rekey_msg).await;
+        }
+        tracing::info!(
+            "Removed member {} from group {} and redistributed rotated SenderKey",
+            peer,
+            hex::encode(group_id)
+        );
+        Ok(())
+    }
+
+    /// Leave a group: unsubscribe from gossip, rotate/purge local group and SenderKey state.
     pub async fn leave_group(&self, group_id: [u8; 16]) -> Result<()> {
         self.groups
             .remove_member(group_id, &self.identity.peer_id, &self.identity.peer_id)?;
-        tracing::info!("Left group {}", hex::encode(group_id));
+        if let Some(gossip) = self.gossip.read().await.as_ref() {
+            let _ = gossip.unsubscribe_group(&group_id).await;
+        }
+        self.groups.purge_group(group_id);
+        tracing::info!("Left group {} and purged local SenderKey state", hex::encode(group_id));
         Ok(())
     }
 
     // =====================================================================
     // CALLS
     // =====================================================================
+
+    /// Single-pass call timeout sweeper (fixes duplicate `check_timeouts()` bug).
+    /// Records `"missed"` / `"timeout"` in `call_log` and emits both `CallStateChanged` and `CallFailed`.
+    pub async fn process_call_timeouts(&self) -> usize {
+        let timed_out = self.call_mgr.check_timeouts_detailed().await;
+        let count = timed_out.len();
+        if count > 0 {
+            self.calls_failed_total
+                .fetch_add(count as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        let ended_at = unix_now_secs();
+        for entry in timed_out {
+            self.remove_group_call_mapping(entry.call_id);
+            self.revoke_direct_p2p_for_peer(&entry.peer);
+            let log_reason = if entry.is_outgoing {
+                "timeout"
+            } else {
+                "missed"
+            };
+            self.id_store.kv().save_call_log_entry(
+                &hex::encode(entry.call_id),
+                &entry.peer.to_base64(),
+                if entry.is_outgoing {
+                    "outgoing"
+                } else {
+                    "incoming"
+                },
+                entry.has_video,
+                0,
+                ended_at,
+                ended_at,
+                log_reason,
+            );
+            let _ = self
+                .event_tx
+                .send(ADAEvent::CallStateChanged {
+                    call_id: entry.call_id,
+                    peer: entry.peer.clone(),
+                    has_video: entry.has_video,
+                    state: crate::media::call::CallState::Ended {
+                        duration_secs: 0,
+                        reason: entry.reason,
+                    },
+                    answer_sdp: None,
+                })
+                .await;
+            let _ = self
+                .event_tx
+                .send(ADAEvent::CallFailed {
+                    call_id: entry.call_id,
+                    peer: entry.peer,
+                    has_video: entry.has_video,
+                    reason: entry.reason_detail,
+                })
+                .await;
+        }
+        count
+    }
 
     async fn ensure_realtime_capable(&self) -> Result<()> {
         let capabilities = self.current_route_capabilities().await;
@@ -5148,6 +6066,44 @@ impl ADACore {
                 self.bridge_listener_connected
                     .load(std::sync::atomic::Ordering::Acquire),
             );
+            return Err(ADAError::Call(detail.into()));
+        }
+        Ok(())
+    }
+
+    async fn ensure_realtime_capable_for_call(&self, peer: &PeerId, has_video: bool) -> Result<()> {
+        let capabilities = self.current_route_capabilities().await;
+        if !capabilities.realtime_calls {
+            let (reason_code, detail) = Self::call_unavailable_detail(
+                &capabilities,
+                self.relay_only_enabled(),
+                self.bridge_listener_connected
+                    .load(std::sync::atomic::Ordering::Acquire),
+            );
+            let now = unix_now_secs();
+            let mut synthetic_id = [0u8; 16];
+            rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut synthetic_id);
+            self.id_store.kv().save_call_log_entry(
+                &hex::encode(synthetic_id),
+                &peer.to_base64(),
+                "outgoing",
+                has_video,
+                0,
+                now,
+                now,
+                "unavailable",
+            );
+            self.calls_failed_total
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let _ = self
+                .event_tx
+                .send(ADAEvent::CallUnavailable {
+                    peer: peer.clone(),
+                    has_video,
+                    reason: reason_code.to_string(),
+                    detail: detail.to_string(),
+                })
+                .await;
             return Err(ADAError::Call(detail.into()));
         }
         Ok(())
@@ -5180,6 +6136,9 @@ impl ADACore {
     }
 
     async fn warmup_peer_for_live_call(&self, peer: &PeerId) {
+        if self.relay_only_enabled() {
+            return;
+        }
         if self.online_peers.read().contains(&peer.0) {
             return;
         }
@@ -5242,6 +6201,22 @@ impl ADACore {
         }).to_string()
     }
 
+    /// Tailored retry backoff schedule (ms) per signaling message class (Stage 5 SLA).
+    fn call_signal_retry_delays_ms(label: &str, attempts: u8) -> Vec<u64> {
+        let pattern: &[u64] = match label {
+            "call invite" => &[300, 500, 1000, 1500, 2000, 2000, 2000],
+            "call answer" => &[250, 400, 700, 1000, 1500, 2000, 2000, 2000],
+            "ice candidate" => &[400],
+            "ice restart offer" => &[400, 800, 1500],
+            "call hangup" => &[250, 500],
+            _ => &[500, 1000, 2000],
+        };
+        let sleep_count = attempts.saturating_sub(1) as usize;
+        (0..sleep_count)
+            .map(|i| pattern.get(i).copied().unwrap_or(*pattern.last().unwrap_or(&1500)))
+            .collect()
+    }
+
     async fn send_live_call_signal(
         &self,
         peer: &PeerId,
@@ -5251,6 +6226,7 @@ impl ADACore {
         attempts: u8,
         persist_status: bool,
     ) -> Result<()> {
+        let delays_ms = Self::call_signal_retry_delays_ms(label, attempts);
         tracing::info!(
             "[call] {} begin peer={} message_id={} attempts={} profile={} relay_only={} online_iroh_peers={}",
             label,
@@ -5312,8 +6288,8 @@ impl ADACore {
                     );
                 }
             }
-            if attempt + 1 < attempts {
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            if let Some(&delay_ms) = delays_ms.get(attempt as usize) {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
             }
         }
 
@@ -5349,6 +6325,7 @@ impl ADACore {
         has_video: bool,
     ) -> Result<CallId> {
         self.ensure_realtime_capable().await?;
+        self.record_local_sdp_ice_creds(&peer, &offer_sdp);
         let room = self.get_group_call_room_for_call(call_id);
         let kind = MessageKind::Call(crate::messaging::types::CallEvent::Invite {
             call_id,
@@ -5371,14 +6348,15 @@ impl ADACore {
             }
         };
 
-        self.send_live_call_signal(&peer_id, msg_id, wire_bytes, "call invite", 15, true)
+        self.send_live_call_signal(&peer_id, msg_id, wire_bytes, "call invite", 8, true)
             .await?;
         Ok(call_id)
     }
 
     /// Initiate an audio call; `offer_sdp` is the WebRTC offer generated by the Android layer.
     pub async fn call_audio(&self, peer: PeerId, offer_sdp: String) -> Result<CallId> {
-        self.ensure_realtime_capable().await?;
+        self.ensure_realtime_capable_for_call(&peer, false).await?;
+        self.record_local_sdp_ice_creds(&peer, &offer_sdp);
         tracing::info!(
             "[call] audio start peer={} offer_sdp_len={} profile={} relay_only={} online_iroh_peers={}",
             peer,
@@ -5399,8 +6377,35 @@ impl ADACore {
             tracing::info!("[call] audio invite accepted peer={} call_id={}", peer, hex::encode(call_id));
         } else {
             self.call_mgr.abort_call_setup(call_id).await;
+            self.calls_failed_total
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.call_signaling_failures_total
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let now = unix_now_secs();
+            self.id_store.kv().save_call_log_entry(
+                &hex::encode(call_id),
+                &peer.to_base64(),
+                "outgoing",
+                false,
+                0,
+                now,
+                now,
+                "failed",
+            );
+            let err_msg = result
+                .as_ref()
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "call invite delivery failed".into());
+            let _ = self
+                .event_tx
+                .send(ADAEvent::CallFailed {
+                    call_id,
+                    peer: peer.clone(),
+                    has_video: false,
+                    reason: err_msg,
+                })
+                .await;
             tracing::warn!("[call] audio invite failed peer={} call_id={}", peer, hex::encode(call_id));
         }
         result
@@ -5408,7 +6413,8 @@ impl ADACore {
 
     /// Initiate a video call; `offer_sdp` is the WebRTC offer generated by the Android layer.
     pub async fn call_video(&self, peer: PeerId, offer_sdp: String) -> Result<CallId> {
-        self.ensure_realtime_capable().await?;
+        self.ensure_realtime_capable_for_call(&peer, true).await?;
+        self.record_local_sdp_ice_creds(&peer, &offer_sdp);
         tracing::info!(
             "[call] video start peer={} offer_sdp_len={} profile={} relay_only={} online_iroh_peers={}",
             peer,
@@ -5429,8 +6435,35 @@ impl ADACore {
             tracing::info!("[call] video invite accepted peer={} call_id={}", peer, hex::encode(call_id));
         } else {
             self.call_mgr.abort_call_setup(call_id).await;
+            self.calls_failed_total
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.call_signaling_failures_total
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let now = unix_now_secs();
+            self.id_store.kv().save_call_log_entry(
+                &hex::encode(call_id),
+                &peer.to_base64(),
+                "outgoing",
+                true,
+                0,
+                now,
+                now,
+                "failed",
+            );
+            let err_msg = result
+                .as_ref()
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "call invite delivery failed".into());
+            let _ = self
+                .event_tx
+                .send(ADAEvent::CallFailed {
+                    call_id,
+                    peer: peer.clone(),
+                    has_video: true,
+                    reason: err_msg,
+                })
+                .await;
             tracing::warn!("[call] video invite failed peer={} call_id={}", peer, hex::encode(call_id));
         }
         result
@@ -5808,6 +6841,7 @@ impl ADACore {
         answer_sdp: String,
     ) -> Result<()> {
         self.ensure_realtime_capable().await?;
+        self.record_local_sdp_ice_creds(&peer, &answer_sdp);
         tracing::info!(
             "[call] send answer peer={} call_id={} answer_sdp_len={}",
             peer,
@@ -5829,7 +6863,7 @@ impl ADACore {
             }
         };
 
-        self.send_live_call_signal(&peer_id, call_id, wire_bytes, "call answer", 15, false)
+        self.send_live_call_signal(&peer_id, call_id, wire_bytes, "call answer", 9, false)
             .await
     }
 
@@ -5858,6 +6892,7 @@ impl ADACore {
 
         self.call_mgr.hangup(call_id).await?;
         self.remove_group_call_mapping(call_id);
+        self.revoke_direct_p2p_for_peer(&peer);
 
         // Persist to call log.
         self.id_store.kv().save_call_log_entry(
@@ -5981,6 +7016,7 @@ impl ADACore {
         );
 
         self.call_mgr.hangup(call_id).await?;
+        self.revoke_direct_p2p_for_peer(&peer);
 
         let ended_state = crate::media::call::CallState::Ended {
             duration_secs: 0,
@@ -6043,7 +7079,11 @@ impl ADACore {
 
         let iroh_guard = self.iroh.read().await;
         if let Some(iroh) = iroh_guard.as_ref() {
-            let hash = iroh.store_blob_from_path(path).await?;
+            let blob_key = zeroize::Zeroizing::new(crate::crypto::symmetric::generate_key());
+            let temp_dir = std::path::PathBuf::from(&self.config.storage.data_dir).join("blob_tmp");
+            let (hash, plaintext_hash) = iroh
+                .store_encrypted_blob_from_path_for_peer(path, &temp_dir, peer.0, &blob_key)
+                .await?;
 
             let iroh_ref = Arc::clone(iroh);
             tokio::spawn(async move {
@@ -6053,6 +7093,18 @@ impl ADACore {
                 .await;
                 iroh_ref.evict_blob(&hash).await;
             });
+
+            // Deliver per-transfer E2EE key over Double Ratchet DM before announcing BlobRef.
+            let key_msg = Message::new(
+                self.identity.peer_id.clone(),
+                Some(peer.clone()),
+                MessageKind::BlobKey {
+                    hash,
+                    key: *blob_key,
+                    plaintext_hash,
+                },
+            );
+            let _ = self.send_message(key_msg).await;
 
             let mut file_id = [0u8; 16];
             rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut file_id);
@@ -6101,12 +7153,15 @@ impl ADACore {
             )));
         }
 
-        // ── Iroh Blobs path: large files ────────────────────────────────────
+        // ── Iroh Blobs path: large files (E2EE + recipient ACL) ──────────────
         if data.len() as u64 >= self.config.network.blob_threshold_bytes {
             let iroh_guard = self.iroh.read().await;
             if let Some(iroh) = iroh_guard.as_ref() {
                 let size = data.len() as u64;
-                let hash = iroh.store_blob(data).await;
+                let blob_key = zeroize::Zeroizing::new(crate::crypto::symmetric::generate_key());
+                let (hash, plaintext_hash) = iroh
+                    .store_encrypted_blob_for_peer(&data, peer.0, &blob_key)
+                    .await?;
                 // Keep blobs long enough for offline-delivered BlobRef messages
                 // to be fetched by the recipient.
                 let iroh_ref = Arc::clone(iroh);
@@ -6117,6 +7172,19 @@ impl ADACore {
                     .await;
                     iroh_ref.evict_blob(&hash).await;
                 });
+
+                // Deliver per-transfer E2EE key over Double Ratchet DM before announcing BlobRef.
+                let key_msg = Message::new(
+                    self.identity.peer_id.clone(),
+                    Some(peer.clone()),
+                    MessageKind::BlobKey {
+                        hash,
+                        key: *blob_key,
+                        plaintext_hash,
+                    },
+                );
+                let _ = self.send_message(key_msg).await;
+
                 let mut file_id = [0u8; 16];
                 rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut file_id);
                 let kind = MessageKind::BlobRef {
@@ -6129,17 +7197,10 @@ impl ADACore {
                 let msg = Message::new(self.identity.peer_id.clone(), Some(peer.clone()), kind);
                 let result = self.send_message(msg).await;
 
-                // Send IrohHint as a separate DM immediately after BlobRef.
-                // This delivers our relay URL to the receiver without changing the BlobRef
-                // wire format (backward-compatible with old clients that don't know IrohHint:
-                // they will log a deserialization warning but BlobRef was already processed).
                 if let Some(relay_url) = iroh.home_relay_url() {
                     let hint_kind = MessageKind::IrohHint { relay_url };
                     let hint_msg =
                         Message::new(self.identity.peer_id.clone(), Some(peer), hint_kind);
-                    // Best-effort single-pass delivery — not offline-queued because
-                    // IrohHint is ephemeral (only useful RIGHT NOW for the pending blob).
-                    // If delivery fails, the blob queue will eventually succeed via pkarr DNS.
                     if let Ok((hint_peer, hint_wire, _)) = self.prepare_message(hint_msg).await {
                         let _ = self.try_deliver_wire(&hint_peer, hint_wire).await;
                     }
@@ -6173,22 +7234,62 @@ impl ADACore {
         Ok(transfer_id)
     }
 
+    fn save_blob_key(&self, hash: &[u8; 32], key: &[u8; 32], plaintext_hash: &[u8; 32]) {
+        let mut payload = zeroize::Zeroizing::new(Vec::with_capacity(64));
+        payload.extend_from_slice(key);
+        payload.extend_from_slice(plaintext_hash);
+        let kv_key = format!("blob.key.{}", hex::encode(hash));
+        if let Err(e) = self.id_store.kv().save_secret_blob(&kv_key, &payload) {
+            tracing::warn!("blob_key: failed to persist key for {}: {}", hex::encode(hash), e);
+        }
+    }
+
+    fn load_blob_key(&self, hash: &[u8; 32]) -> Option<(zeroize::Zeroizing<[u8; 32]>, [u8; 32])> {
+        let kv_key = format!("blob.key.{}", hex::encode(hash));
+        let plain = self.id_store.kv().load_secret_blob(&kv_key).ok()??;
+        if plain.len() != 64 {
+            return None;
+        }
+        let mut key = zeroize::Zeroizing::new([0u8; 32]);
+        let mut pt_hash = [0u8; 32];
+        key.copy_from_slice(&plain[..32]);
+        pt_hash.copy_from_slice(&plain[32..64]);
+        Some((key, pt_hash))
+    }
+
     /// Fetch a file that a peer offered via Iroh Blobs.
     ///
     /// Call this after receiving an `ADAEvent::BlobAvailable` event.
-    /// The returned bytes are blake3-verified against `hash` before returning.
+    /// The returned bytes are blake3-verified against `hash` and decrypted via
+    /// `ADABLB01` using the per-transfer E2EE key delivered in `MessageKind::BlobKey`.
     pub async fn fetch_file_blob(&self, peer: &PeerId, hash: [u8; 32]) -> Result<Vec<u8>> {
-        let iroh_guard = self.iroh.read().await;
-        let iroh = iroh_guard
-            .as_ref()
+        let allow_direct = self.direct_p2p_for_file(peer).await;
+        let iroh = self
+            .iroh
+            .read()
+            .await
+            .clone()
             .ok_or_else(|| ADAError::Network("iroh transport not available".into()))?;
         let mut last_err: Option<ADAError> = None;
-        // Large media over mobile relay/hole-punch can fail transiently.
-        // Keep retry window longer so receive-side can recover after short
-        // connectivity drops or relay path switches.
         for attempt in 0..10 {
-            match iroh.fetch_blob(&peer.0, &hash).await {
-                Ok(bytes) => return Ok(bytes),
+            match iroh.fetch_blob_with_route(&peer.0, &hash, allow_direct).await {
+                Ok((bytes, _route)) => {
+                    self.end_direct_p2p_if_idle(peer);
+                    if bytes.starts_with(crate::network::iroh_transport::BLOB_E2EE_MAGIC) {
+                        let (key, pt_hash) = self.load_blob_key(&hash).ok_or_else(|| {
+                            ADAError::Crypto("Missing E2EE decryption key for blob".into())
+                        })?;
+                        return crate::network::iroh_transport::decrypt_blob_bytes(
+                            &bytes, &key, &pt_hash,
+                        );
+                    }
+                    if let Some((key, pt_hash)) = self.load_blob_key(&hash) {
+                        return crate::network::iroh_transport::decrypt_blob_bytes(
+                            &bytes, &key, &pt_hash,
+                        );
+                    }
+                    return Ok(bytes);
+                }
                 Err(e) => {
                     tracing::warn!(
                         "fetch_file_blob attempt {}/10 failed for {}: {}",
@@ -6204,6 +7305,7 @@ impl ADACore {
                 }
             }
         }
+        self.end_direct_p2p_if_idle(peer);
         Err(last_err.unwrap_or_else(|| ADAError::Network("blob fetch failed".into())))
     }
 
@@ -6213,15 +7315,70 @@ impl ADACore {
         hash: [u8; 32],
         dest_path: &std::path::Path,
     ) -> Result<()> {
-        let iroh_guard = self.iroh.read().await;
-        let iroh = iroh_guard
-            .as_ref()
+        let allow_direct = self.direct_p2p_for_file(peer).await;
+        let iroh = self
+            .iroh
+            .read()
+            .await
+            .clone()
             .ok_or_else(|| ADAError::Network("iroh transport not available".into()))?;
         let mut last_err: Option<ADAError> = None;
+        let blob_key_opt = self.load_blob_key(&hash);
+
         for attempt in 0..10 {
-            match iroh.fetch_blob_to_file(&peer.0, &hash, dest_path).await {
-                Ok(()) => return Ok(()),
+            let enc_tmp_path = if blob_key_opt.is_some() {
+                Some(dest_path.with_extension("ada_enc_tmp"))
+            } else {
+                None
+            };
+            let target_path = enc_tmp_path.as_deref().unwrap_or(dest_path);
+            match iroh
+                .fetch_blob_to_file_with_route(&peer.0, &hash, target_path, allow_direct)
+                .await
+            {
+                Ok(_route) => {
+                    self.end_direct_p2p_if_idle(peer);
+                    if let (Some(tmp_path), Some((key, pt_hash))) =
+                        (enc_tmp_path.as_ref(), blob_key_opt.as_ref())
+                    {
+                        let dec_res = crate::network::iroh_transport::decrypt_blob_file_streaming(
+                            tmp_path, dest_path, key, pt_hash,
+                        )
+                        .await;
+                        let _ = tokio::fs::remove_file(tmp_path).await;
+                        return dec_res;
+                    }
+                    // Guard against an encrypted blob arriving before BlobKey was stored.
+                    if let Ok(mut f) = tokio::fs::File::open(dest_path).await {
+                        use tokio::io::AsyncReadExt;
+                        let mut magic = [0u8; 8];
+                        if f.read_exact(&mut magic).await.is_ok()
+                            && &magic == crate::network::iroh_transport::BLOB_E2EE_MAGIC
+                        {
+                            drop(f);
+                            if let Some((key, pt_hash)) = self.load_blob_key(&hash) {
+                                let tmp_path = dest_path.with_extension("ada_enc_tmp");
+                                let _ = tokio::fs::rename(dest_path, &tmp_path).await;
+                                let dec_res =
+                                    crate::network::iroh_transport::decrypt_blob_file_streaming(
+                                        &tmp_path, dest_path, &key, &pt_hash,
+                                    )
+                                    .await;
+                                let _ = tokio::fs::remove_file(&tmp_path).await;
+                                return dec_res;
+                            }
+                            let _ = tokio::fs::remove_file(dest_path).await;
+                            return Err(ADAError::Crypto(
+                                "Missing E2EE decryption key for encrypted blob".into(),
+                            ));
+                        }
+                    }
+                    return Ok(());
+                }
                 Err(e) => {
+                    if let Some(tmp_path) = enc_tmp_path {
+                        let _ = tokio::fs::remove_file(tmp_path).await;
+                    }
                     tracing::warn!(
                         "fetch_file_blob_to_path attempt {}/10 failed for {}: {}",
                         attempt + 1,
@@ -6236,6 +7393,7 @@ impl ADACore {
                 }
             }
         }
+        self.end_direct_p2p_if_idle(peer);
         Err(last_err.unwrap_or_else(|| ADAError::Network("blob fetch_to_file failed".into())))
     }
 
@@ -6251,13 +7409,22 @@ impl ADACore {
     /// Get our public bundle (to share with others)
     pub fn public_bundle(&self) -> PublicBundle {
         let mut bundle = self.identity.public_bundle();
-        // Attach an OPK from the pool so the recipient's first X3DH
-        // gets DH4 forward secrecy (one-time pre-key Diffie-Hellman).
-        if let Ok(pk) = self.prekeys.try_read() {
-            if let Some(opk) = pk.opks_peek_first() {
-                bundle.opk_public = Some(opk.0);
-                bundle.opk_id = Some(opk.1);
-            }
+        // Reserve a distinct OPK from the persisted pool so repeated bundle shares
+        // don't hand the same one-time pre-key to multiple peers.
+        let opk = self
+            .prekeys
+            .try_write()
+            .ok()
+            .and_then(|mut pk| pk.reserve_opk())
+            .or_else(|| {
+                self.prekeys
+                    .try_read()
+                    .ok()
+                    .and_then(|pk| pk.opks_peek_first())
+            });
+        if let Some((opk_pub, opk_id)) = opk {
+            bundle.opk_public = Some(opk_pub);
+            bundle.opk_id = Some(opk_id);
         }
         if let Ok(guard) = self.iroh.try_read() {
             if let Some(iroh) = guard.as_ref() {
@@ -6267,19 +7434,36 @@ impl ADACore {
         bundle
     }
 
-    /// Build the contact card JSON (for QR code).  Includes OPK from the prekey pool.
+    /// Build the contact card JSON (for QR code). Reserves a distinct OPK from the pool.
     pub fn contact_card_json(&self) -> Result<String> {
         let opk = self
             .prekeys
-            .try_read()
+            .try_write()
             .ok()
-            .and_then(|pk| pk.opks_peek_first());
+            .and_then(|mut pk| pk.reserve_opk())
+            .or_else(|| {
+                self.prekeys
+                    .try_read()
+                    .ok()
+                    .and_then(|pk| pk.opks_peek_first())
+            });
         let relay_url = self
             .iroh
             .try_read()
             .ok()
             .and_then(|guard| guard.as_ref().and_then(|iroh| iroh.home_relay_url()));
         crate::pattern_auth::contact_card_json(&self.identity, opk, relay_url.as_deref())
+    }
+
+    /// Force an immediate SPK + PQ-SPK rotation (moving the previous pair into the
+    /// 14-day grace window and persisting the new state to `keys.db`).
+    pub async fn force_rotate_spk(&self) -> Result<()> {
+        let _ = self
+            .prekeys
+            .write()
+            .await
+            .rotate_spk_with_identity(&self.identity, true)?;
+        Ok(())
     }
 
     /// Get local peer ID
@@ -6442,7 +7626,17 @@ impl ADACore {
         }
 
         match bincode::deserialize::<WireEnvelope>(&bytes) {
-            Ok(WireEnvelope::Dm(wire)) => self.receive_encrypted_wire(wire).await,
+            Ok(WireEnvelope::Dm(wire)) => {
+                if wire.sender != peer {
+                    tracing::warn!(
+                        "local_mesh: transport peer {} != wire.sender {} — dropping",
+                        peer,
+                        wire.sender
+                    );
+                    return Err(ADAError::InvalidSignature);
+                }
+                self.receive_encrypted_wire(wire).await
+            }
             Ok(WireEnvelope::Group(skm)) => {
                 self.receive_group_wire(peer.0, skm).await;
                 Ok(())
@@ -6474,14 +7668,42 @@ impl ADACore {
         &self.mesh_radio_router
     }
 
-    /// Generates a compact broadcast beacon (14 bytes) for off-grid radio discovery
+    /// Generates a signed, rotating `BeaconV2` (111 bytes) for off-grid radio discovery.
+    /// Never leaks the raw 32-byte Ed25519 PeerId or static short ID over the air.
     pub fn generate_mesh_beacon(&self) -> Vec<u8> {
-        let beacon = crate::network::mesh_radio::CompactFrame::new_beacon(
-            self.mesh_radio_router.local_short_id(),
-            &self.identity.peer_id.0,
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let beacon = crate::network::mesh_radio::CompactFrame::new_signed_beacon(
+            &self.identity.signing_key,
             rand::random::<u16>(),
+            now_secs,
         );
         beacon.encode().to_vec()
+    }
+
+    /// Enables or disables multi-hop epidemic DTN relay forwarding in `MeshRadioRouter`.
+    pub fn set_mesh_dtn_relay_enabled(&self, enabled: bool) {
+        self.mesh_radio_router.set_relay_enabled(enabled);
+    }
+
+    /// Returns a JSON array of active (non-expired) cryptographically verified radio routes.
+    pub fn list_mesh_radio_routes_json(&self) -> String {
+        let items: Vec<serde_json::Value> = self
+            .mesh_radio_router
+            .active_routes_snapshot()
+            .into_iter()
+            .map(|r| {
+                serde_json::json!({
+                    "peer_id": PeerId(r.peer_id).to_base64(),
+                    "transport": r.transport,
+                    "hw_addr": r.hw_addr,
+                    "rssi_dbm": r.rssi_dbm,
+                })
+            })
+            .collect();
+        serde_json::Value::Array(items).to_string()
     }
 
     /// Registers a peer's full PeerId with its 4-byte short ID for radio frames
@@ -6502,12 +7724,13 @@ impl ADACore {
         self.mesh_radio_router.update_route(peer.0, transport, hw_addr, rssi_dbm);
     }
 
-    /// Handles a raw binary radio frame received from BLE Coded PHY, Wi-Fi Aware NAN, or 5G Sidelink.
+    /// Handles a raw binary radio frame received from BLE Coded PHY, Wi-Fi Aware NAN, or LAN Multicast.
     ///
-    /// If the frame is a complete payload or completes reassembly of fragments,
-    /// it forwards the payload to `receive_mesh_bytes`.
-    /// If the frame requested confirmation (`DataConfirm`), returns `Some(ack_bytes)`
-    /// so the caller can transmit an immediate ACK over the radio link.
+    /// Security properties (Stage 4):
+    /// - Beacons require a valid Ed25519-signed rotating `BeaconV2` from a known contact.
+    /// - DataConfirm ACKs are emitted ONLY after `sender_id` resolves to a known contact AND
+    ///   `receive_mesh_bytes` successfully authenticates/decrypts the E2EE payload (zero ACK reflection!).
+    /// - AckReceived permanently purges delivered DTN bundles from SQLite via `ack_dtn`.
     pub async fn handle_incoming_radio_frame(
         &self,
         raw_bytes: &[u8],
@@ -6526,7 +7749,7 @@ impl ADACore {
             MeshProcessResult::BeaconDiscovered { peer_id, .. } => {
                 let peer = PeerId(peer_id);
                 self.active_mesh_peers.write().insert(peer.clone());
-                let dtn_bundles = self.mesh_radio_router.drain_dtn(&peer_id);
+                let dtn_bundles = self.mesh_radio_router.peek_due_dtn(&peer_id);
                 for bundle in dtn_bundles {
                     let _ = self.event_tx.send(ADAEvent::SendViaLocalMesh {
                         peer: peer.clone(),
@@ -6542,6 +7765,36 @@ impl ADACore {
                 payload,
                 needs_ack,
             } => {
+                let peer_raw = match sender_id {
+                    Some(p) => p,
+                    None => {
+                        tracing::warn!(
+                            "mesh_radio: dropping payload from unknown short_id 0x{:08X} without ACK",
+                            sender_short_id
+                        );
+                        return Ok(None);
+                    }
+                };
+                let peer = PeerId(peer_raw);
+                if self.id_store.load_peer_bundle(&peer).ok().flatten().is_none() {
+                    tracing::warn!(
+                        "mesh_radio: dropping payload from unregistered peer {} without ACK",
+                        peer
+                    );
+                    return Ok(None);
+                }
+
+                // Only confirm via link-layer ACK after E2EE wire authentication succeeds.
+                if let Err(e) = self.receive_mesh_bytes(peer.clone(), payload.to_vec()).await {
+                    tracing::warn!(
+                        "mesh_radio: dropping unauthenticated/corrupt payload from {}: {}",
+                        peer,
+                        e
+                    );
+                    return Ok(None);
+                }
+
+                self.active_mesh_peers.write().insert(peer);
                 let ack_bytes = if needs_ack {
                     let ack = CompactFrame::new_ack(
                         self.mesh_radio_router.local_short_id(),
@@ -6554,27 +7807,15 @@ impl ADACore {
                     None
                 };
 
-                let peer_raw = match sender_id {
-                    Some(p) => p,
-                    None => {
-                        tracing::warn!(
-                            "mesh_radio: received payload from unknown short_id 0x{:08X}",
-                            sender_short_id
-                        );
-                        return Ok(ack_bytes);
-                    }
-                };
-                let peer = PeerId(peer_raw);
-                self.active_mesh_peers.write().insert(peer.clone());
-                let _ = self.receive_mesh_bytes(peer, payload.to_vec()).await;
-
                 Ok(ack_bytes)
             }
             MeshProcessResult::AckReceived { sender_short_id, msg_id } => {
+                let purged = self.mesh_radio_router.ack_dtn(sender_short_id, msg_id);
                 tracing::debug!(
-                    "mesh_radio: ACK received for msg_id {} from 0x{:08X}",
+                    "mesh_radio: ACK received for msg_id {} from 0x{:08X} (purged {} DTN bundle(s))",
                     msg_id,
-                    sender_short_id
+                    sender_short_id,
+                    purged
                 );
                 Ok(None)
             }
@@ -6624,7 +7865,11 @@ impl ADACore {
         } else {
             FrameType::DataNonConf
         };
-        let msg_id = rand::random::<u16>();
+        let msg_id = self.mesh_radio_router.bind_dtn_transmission(
+            &target.0,
+            wire_bytes,
+            rand::random::<u16>(),
+        );
 
         let frames = CompactFrame::fragment_payload(
             frame_type,
@@ -6640,8 +7885,34 @@ impl ADACore {
         Ok(encoded)
     }
 
-    /// Deserialises the `WireEnvelope` and dispatches DM vs Group messages.
-    /// Starts the WebRTC local media proxy for a given peer.
+    fn record_local_sdp_ice_creds(&self, peer: &PeerId, sdp: &str) {
+        if let Some((ufrag, _pwd)) = crate::media::webrtc_proxy::extract_sdp_ice_credentials(sdp) {
+            {
+                let mut map = self.media_ice_creds.write();
+                let entry = map.entry(peer.0).or_default();
+                entry.local_ufrag = ufrag.clone();
+            }
+            if let Some(proxy) = self.media_proxies.read().get(peer) {
+                proxy.set_local_ice_ufrag(ufrag);
+            }
+        }
+    }
+
+    fn record_remote_sdp_ice_creds(&self, peer: &PeerId, sdp: &str) {
+        if let Some((ufrag, pwd)) = crate::media::webrtc_proxy::extract_sdp_ice_credentials(sdp) {
+            {
+                let mut map = self.media_ice_creds.write();
+                let entry = map.entry(peer.0).or_default();
+                entry.remote_ufrag = ufrag.clone();
+                entry.remote_pwd = pwd.clone();
+            }
+            if let Some(proxy) = self.media_proxies.read().get(peer) {
+                proxy.set_remote_ice_credentials(ufrag, pwd);
+            }
+        }
+    }
+
+    /// Starts the authenticated WebRTC local media proxy for a given peer.
     /// Returns the local UDP port that WebRTC should connect to.
     pub async fn start_webrtc_proxy(self: &Arc<Self>, peer_id: PeerId) -> Result<u16> {
         let mut proxies = self.media_proxies.write();
@@ -6661,14 +7932,15 @@ impl ADACore {
         let peer_for_log = peer_id.clone();
 
         // Spawn a background task to route outbound UDP packets from the proxy -> ADA network
+        // strictly through `route_media_wire` (Circuit B when mutually consented, else
+        // policy-routed live delivery honoring `relay_only` and `ConnectionProfile`).
         tokio::spawn(async move {
             while let Some(udp_payload) = rx.recv().await {
                 if let Some(core) = core_weak.upgrade() {
                     let wire_bytes = bincode::serialize(&WireEnvelope::WebRtcProxy(udp_payload))
                         .unwrap_or_default();
                     if !wire_bytes.is_empty() {
-                        // Deliver via iroh or bridge
-                        let _ = core.try_deliver_wire(&peer_clone, wire_bytes).await;
+                        core.route_media_wire(&peer_clone, wire_bytes).await;
                     }
                 } else {
                     break;
@@ -6678,15 +7950,39 @@ impl ADACore {
 
         let proxy =
             Arc::new(crate::media::webrtc_proxy::WebRtcProxy::start(peer_id.clone(), tx).await?);
+        if let Some(creds) = self.media_ice_creds.read().get(&peer_id.0).cloned() {
+            if !creds.local_ufrag.is_empty() {
+                proxy.set_local_ice_ufrag(creds.local_ufrag);
+            }
+            if !creds.remote_ufrag.is_empty() && !creds.remote_pwd.is_empty() {
+                proxy.set_remote_ice_credentials(creds.remote_ufrag, creds.remote_pwd);
+            }
+        }
         let port = proxy.local_port();
-        proxies.insert(peer_id, proxy);
+        proxies.insert(peer_id.clone(), proxy);
+        drop(proxies);
+
+        // If user explicitly configured `AlwaysForMediaAndFiles` (verified contact) and
+        // global policy allows, automatically propose ephemeral Circuit B for this call.
+        if self.peer_direct_p2p_policy(&peer_id) == DirectP2pPolicy::AlwaysForMediaAndFiles
+            && self.direct_p2p_block_reason(&peer_id).is_none()
+        {
+            let core_auto = Arc::clone(self);
+            let peer_auto = peer_id;
+            tokio::spawn(async move {
+                let _ = core_auto.consent_direct_p2p_locally(&peer_auto).await;
+            });
+        }
+
         tracing::info!("[call] webrtc proxy started peer={} port={}", peer_for_log, port);
         Ok(port)
     }
 
-    /// Stops the media proxy for a peer
+    /// Stops the media proxy for a peer and revokes any ephemeral Direct P2P session grant.
     pub fn stop_webrtc_proxy(&self, peer_id: &PeerId) {
         self.media_proxies.write().remove(peer_id);
+        self.media_ice_creds.write().remove(&peer_id.0);
+        self.revoke_direct_p2p_for_peer(peer_id);
     }
 
     async fn handle_iroh_message(&self, msg: crate::network::iroh_transport::IrohMessage) {
@@ -6738,7 +8034,17 @@ impl ADACore {
     async fn handle_bridge_delivery(&self, envelope: BridgeEnvelope) -> Result<()> {
         self.decrement_bridge_mailbox_depth();
         match bincode::deserialize::<WireEnvelope>(&envelope.wire_bytes) {
-            Ok(WireEnvelope::Dm(wire)) => self.receive_encrypted_wire(wire).await,
+            Ok(WireEnvelope::Dm(wire)) => {
+                if wire.sender.0 != envelope.sender {
+                    tracing::warn!(
+                        "bridge: envelope.sender {} != wire.sender {} — dropping poisoned DM envelope",
+                        hex::encode(envelope.sender),
+                        hex::encode(wire.sender.0)
+                    );
+                    return Ok(());
+                }
+                self.receive_encrypted_wire(wire).await
+            }
             Ok(WireEnvelope::Group(skm)) => {
                 // Group fan-out envelopes travel the bridge/mailbox lane exactly like
                 // DMs: `send_group_message_internal()` fans out per member through
@@ -6794,7 +8100,17 @@ impl ADACore {
             return;
         }
 
-        // Verify sender's Ed25519 signature on the ciphertext.
+        // Security: enforce active group membership BEFORE touching SenderKey state.
+        if !self.groups.is_member(&skm.group_id, &skm.sender) {
+            tracing::warn!(
+                "group: non-member {} attempted to send to group {} — dropping",
+                skm.sender,
+                hex::encode(skm.group_id)
+            );
+            return;
+        }
+
+        // Verify sender's Ed25519 signature on the ciphertext (binds group_id + sender).
         if let Err(e) = skm.verify() {
             tracing::warn!("group: invalid signature: {}", e);
             return;
@@ -6817,13 +8133,53 @@ impl ADACore {
             }
         };
 
+        // Strict inner-to-outer binding: prevent cross-group or cross-sender injection.
         let gid = match msg.group_id {
-            Some(gid) => gid,
-            None => {
-                tracing::warn!("group: message has no group_id");
+            Some(gid) if gid == skm.group_id => gid,
+            _ => {
+                tracing::warn!(
+                    "group: inner msg.group_id {:?} does not match skm.group_id {} — dropping",
+                    msg.group_id,
+                    hex::encode(skm.group_id)
+                );
                 return;
             }
         };
+        if msg.sender != skm.sender {
+            tracing::warn!(
+                "group: inner msg.sender {} != skm.sender {} — dropping",
+                msg.sender,
+                skm.sender
+            );
+            return;
+        }
+
+        // Timestamp bounds & payload size check (same bounds as DMs).
+        {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let min_ts = now.saturating_sub(
+                crate::network::relay::OFFLINE_MESSAGE_TTL_SECS
+                    + MESSAGE_TIMESTAMP_PAST_GRACE_SECS,
+            );
+            let max_ts = now.saturating_add(MESSAGE_TIMESTAMP_FUTURE_SKEW_SECS);
+            if msg.timestamp < min_ts || msg.timestamp > max_ts {
+                tracing::warn!(
+                    "group: message timestamp {} out of acceptable range — dropping",
+                    msg.timestamp
+                );
+                return;
+            }
+            const MAX_TEXT_BYTES: usize = 64 * 1024;
+            if let MessageKind::Text(ref s) = msg.kind {
+                if s.len() > MAX_TEXT_BYTES {
+                    tracing::warn!("group: oversized text message ({} B) — dropping", s.len());
+                    return;
+                }
+            }
+        }
 
         // Replay dedup.
         if self.messages.get_message_by_id(&msg.id).is_some() {
@@ -6879,13 +8235,26 @@ impl ADACore {
 
         match &msg.kind {
             MessageKind::Edit { target_msg_id, .. } => {
-                let _ = self.messages.save_hidden_message(&conv, msg.clone());
-                let _ = self
-                    .event_tx
-                    .send(ADAEvent::MessageEdited {
-                        target_message_id: *target_msg_id,
-                    })
-                    .await;
+                let sender_owns_msg = self
+                    .messages
+                    .get_message_by_id(target_msg_id)
+                    .map(|m| m.sender == msg.sender)
+                    .unwrap_or(false);
+                if sender_owns_msg {
+                    let _ = self.messages.save_hidden_message(&conv, msg.clone());
+                    let _ = self
+                        .event_tx
+                        .send(ADAEvent::MessageEdited {
+                            target_message_id: *target_msg_id,
+                        })
+                        .await;
+                } else {
+                    tracing::warn!(
+                        "group: dropping unauthorized Edit for msg {} from {}",
+                        hex::encode(target_msg_id),
+                        msg.sender
+                    );
+                }
             }
             MessageKind::DeleteRequest { target_msg_id } => {
                 let sender_owns_msg = self
@@ -6988,10 +8357,13 @@ impl ADACore {
     }
 
     async fn run_maintenance(&self) {
-        // Ping iroh QUIC active connections to ensure they are actually alive.
-        if let Some(iroh) = self.iroh.read().await.as_ref() {
-            for peer_id in iroh.connected_peer_ids().await {
-                let _ = iroh.warmup_connection(&peer_id).await;
+        self.purge_expired_direct_grants();
+        // Ping iroh QUIC active connections to ensure they are actually alive (skip when relay_only).
+        if !self.relay_only_enabled() {
+            if let Some(iroh) = self.iroh.read().await.as_ref() {
+                for peer_id in iroh.connected_peer_ids().await {
+                    let _ = iroh.warmup_connection(&peer_id).await;
+                }
             }
         }
         tracing::debug!("Running ADA maintenance cycle");
@@ -7000,10 +8372,15 @@ impl ADACore {
             .is_background
             .load(std::sync::atomic::Ordering::Acquire);
 
-        // ── Rotate pre-keys if needed ─────────────────────────────────────────
-        // SPK must be rotated weekly (X3DH spec); rotating in maintenance ensures
-        // peers pick up fresh bundles without requiring a restart.
-        self.prekeys.write().await.rotate_spk_if_needed();
+        // ── Rotate live SPK + PQ-SPK if expired and persist to keys.db ────────
+        if let Err(e) = self
+            .prekeys
+            .write()
+            .await
+            .rotate_spk_with_identity(&self.identity, false)
+        {
+            tracing::warn!("[maintenance] SPK/PQ-SPK rotation failed: {}", e);
+        }
         // ── Replenish one-time pre-keys if pool is low ────────────────────────
         // When all 100 OPKs are consumed X3DH falls back to no-OPK mode (weaker
         // forward secrecy).  Replenish proactively before the pool drains.
@@ -7021,7 +8398,7 @@ impl ADACore {
         self.relay_mgr.flush_if_dirty();
 
         // ── Expire ringing/connecting calls that timed out ────────────────────
-        self.call_mgr.check_timeouts().await;
+        self.process_call_timeouts().await;
 
         // ── Periodic retry of queued offline messages ─────────────────────
         // Delivers messages that were queued during network outages even when
@@ -7052,6 +8429,20 @@ impl ADACore {
                     status: MessageStatus::Failed("expired".into()),
                 })
                 .await;
+        }
+
+        // Stage 2.4: Prune stale device-sync replay markers (> 24h) so keys.db stays bounded.
+        let sync_cutoff = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0)
+            .saturating_sub(SYNC_SEEN_RETENTION_SECS);
+        let pruned_sync = self
+            .id_store
+            .kv()
+            .prune_prefix_older_than(SYNC_SEEN_KV_PREFIX, sync_cutoff);
+        if pruned_sync > 0 {
+            tracing::debug!("Pruned {} expired sync_seen markers", pruned_sync);
         }
 
         // ── Presence check: diff iroh conn_cache vs known online set ─────────
@@ -7224,47 +8615,153 @@ impl ADACore {
             .unwrap_or_default()
     }
 
-    /// Add a custom iroh relay URL at runtime.
+    /// Add a user- or community-operated DERP relay (`https://...`).
     ///
-    /// Persists `relay_url` to the identity store so it survives app restarts
-    /// (loaded in `start_iroh_endpoint`).  At runtime, immediately registers
-    /// the relay as a routing hint for every known contact so the next QUIC
-    /// connection attempt to any peer prefers this relay over the default n0
-    /// infrastructure.
-    ///
-    /// Note: iroh 0.31 does not support changing the *home* relay of the local
-    /// endpoint after startup — this sets per-peer routing hints only.
+    /// The URL is strictly validated (https only; no IP literals, loopback, RFC1918,
+    /// credentials), persisted, and registered in the live `RelayMap` of the running
+    /// transport so it takes effect immediately and after every restart.
     pub async fn add_relay_node(&self, relay_url: &str) -> Result<()> {
-        // Validate that the URL parses before persisting anything.
-        relay_url
-            .parse::<iroh::RelayUrl>()
-            .map_err(|e| ADAError::Network(format!("invalid relay URL '{}': {}", relay_url, e)))?;
-
-        // Persist so the hint is restored on next app launch.
-        let _ = self
-            .id_store
-            .kv()
-            .set("config/relay_node_url", relay_url.as_bytes().to_vec());
-        tracing::info!("add_relay_node: persisted custom relay URL: {}", relay_url);
-
-        // Apply immediately as a routing hint for all known peers.
-        let iroh_guard = self.iroh.read().await;
-        if let Some(iroh) = iroh_guard.as_ref() {
-            let bundles = self.id_store.list_peer_bundles();
-            let mut applied = 0usize;
-            for bundle in &bundles {
-                if iroh.add_peer_relay(&bundle.peer_id.0, relay_url).is_ok() {
-                    applied += 1;
-                }
-            }
-            tracing::info!("add_relay_node: applied relay hint for {} peer(s)", applied);
+        let parsed = crate::network::iroh_transport::validate_custom_relay_url(relay_url)?;
+        let mut urls = self.load_custom_relay_urls();
+        let canonical = parsed.to_string();
+        if !urls.iter().any(|u| u == &canonical) {
+            urls.push(canonical.clone());
         }
+        self.save_custom_relay_urls(&urls)?;
+        tracing::info!("add_relay_node: persisted custom DERP relay {}", canonical);
 
+        if let Some(iroh) = self.iroh.read().await.as_ref() {
+            iroh.add_custom_relay(&canonical).await?;
+        }
         Ok(())
+    }
+
+    /// Remove a custom DERP relay. Refuses to remove the last one while default n0
+    /// relays are disabled (that would leave the endpoint without any relay).
+    pub async fn remove_relay_node(&self, relay_url: &str) -> Result<bool> {
+        let parsed = crate::network::iroh_transport::validate_custom_relay_url(relay_url)?;
+        let canonical = parsed.to_string();
+        let mut urls = self.load_custom_relay_urls();
+        if !self.load_use_default_n0_relays() && urls.len() <= 1 && urls.contains(&canonical) {
+            return Err(ADAError::Network(
+                "cannot remove the last custom relay while default n0 relays are disabled".into(),
+            ));
+        }
+        let before = urls.len();
+        urls.retain(|u| u != &canonical);
+        let removed = urls.len() < before;
+        self.save_custom_relay_urls(&urls)?;
+        if let Some(iroh) = self.iroh.read().await.as_ref() {
+            let _ = iroh.remove_custom_relay(&canonical).await;
+        }
+        Ok(removed)
+    }
+
+    /// Keep (`true`) or drop (`false`) the default n0.computer relays alongside the
+    /// custom ones. Dropping requires at least one custom relay — this is the switch that
+    /// makes the messenger fully independent of n0 infrastructure.
+    pub async fn set_use_default_relays(&self, enabled: bool) -> Result<()> {
+        if !enabled && self.load_custom_relay_urls().is_empty() {
+            return Err(ADAError::Network(
+                "add at least one custom DERP relay before disabling default relays".into(),
+            ));
+        }
+        self.id_store
+            .kv()
+            .set(USE_DEFAULT_RELAYS_KV, if enabled { b"1".to_vec() } else { b"0".to_vec() })?;
+        if let Some(iroh) = self.iroh.read().await.as_ref() {
+            iroh.set_use_default_n0_relays(enabled).await?;
+        }
+        Ok(())
+    }
+
+    /// Relay configuration as JSON: `{"custom": [...], "use_default_n0": bool}`.
+    pub fn list_relay_nodes_json(&self) -> String {
+        serde_json::json!({
+            "custom": self.load_custom_relay_urls(),
+            "use_default_n0": self.load_use_default_n0_relays(),
+        })
+        .to_string()
+    }
+
+    /// Custom relays from config + KV (+ migrated legacy key), validated and de-duplicated.
+    fn load_custom_relay_urls(&self) -> Vec<String> {
+        let mut raw: Vec<String> = self.config.network.custom_relay_urls.clone();
+        if let Some(bytes) = self.id_store.kv().get(CUSTOM_RELAYS_KV) {
+            if let Ok(list) = serde_json::from_slice::<Vec<String>>(&bytes) {
+                raw.extend(list);
+            }
+        }
+        if let Some(bytes) = self.id_store.kv().get(LEGACY_RELAY_NODE_KV) {
+            if let Ok(s) = std::str::from_utf8(&bytes) {
+                raw.push(s.to_string());
+            }
+        }
+        let mut out: Vec<String> = Vec::new();
+        for url in raw {
+            match crate::network::iroh_transport::validate_custom_relay_url(&url) {
+                Ok(parsed) => {
+                    let canonical = parsed.to_string();
+                    if !out.contains(&canonical) {
+                        out.push(canonical);
+                    }
+                }
+                Err(e) => tracing::warn!("custom relay '{}' ignored: {}", url, e),
+            }
+        }
+        out
+    }
+
+    fn save_custom_relay_urls(&self, urls: &[String]) -> Result<()> {
+        let bytes = serde_json::to_vec(urls).map_err(ADAError::Json)?;
+        self.id_store.kv().set(CUSTOM_RELAYS_KV, bytes)?;
+        // The legacy single-relay key is superseded by the list.
+        self.id_store.kv().delete(LEGACY_RELAY_NODE_KV);
+        Ok(())
+    }
+
+    fn load_use_default_n0_relays(&self) -> bool {
+        match self.id_store.kv().get(USE_DEFAULT_RELAYS_KV) {
+            Some(bytes) => bytes.as_slice() != b"0",
+            None => self.config.network.use_default_n0_relays,
+        }
     }
 
     /// Register a known peer's public bundle (from manual contact add)
     pub fn add_contact(self: &Arc<Self>, bundle: PublicBundle) -> Result<()> {
+        // Validate optional cryptographic bindings on the bundle before touching state.
+        let ik_authenticated = bundle.ik_binding_verified()?;
+        if bundle.pq_spk_public.is_some() != bundle.pq_spk_signature.is_some() {
+            return Err(ADAError::InvalidSignature);
+        }
+        if let (Some(pq_pub), Some(pq_sig)) = (
+            bundle.pq_spk_public.as_deref(),
+            bundle.pq_spk_signature.as_deref(),
+        ) {
+            crate::crypto::x3dh::verify_pq_spk_signature(&bundle.peer_id.0, pq_pub, pq_sig)?;
+        }
+
+        // Prevent silent security downgrades for already-pinned contacts carrying
+        // the same identity key (e.g. stripping `ik_sig` or stripping `pq_spk`).
+        if let Some(record) = self.contact_key_record(&bundle.peer_id) {
+            let incoming_ik_hex = hex::encode(bundle.dh_public);
+            if record.ik_hex == incoming_ik_hex {
+                if record.ik_authenticated && !ik_authenticated {
+                    return Err(ADAError::Crypto(
+                        "Refusing to downgrade authenticated contact IK to unauthenticated bundle"
+                            .into(),
+                    ));
+                }
+                if let Ok(Some(existing)) = self.id_store.load_peer_bundle(&bundle.peer_id) {
+                    if existing.pq_spk_public.is_some() && bundle.pq_spk_public.is_none() {
+                        return Err(ADAError::Crypto(
+                            "Refusing to downgrade post-quantum contact bundle to classical".into(),
+                        ));
+                    }
+                }
+            }
+        }
+
         // Trust-on-first-use check before anything is written. A bundle whose X3DH
         // identity key differs from the pinned one is held as pending and the user is
         // warned, while the previously accepted key stays in force — otherwise a
@@ -7289,6 +8786,7 @@ impl ADACore {
             );
         }
         self.id_store.save_peer_bundle(&bundle)?;
+        self.mesh_radio_router.register_known_peer(bundle.peer_id.0);
         self.messages.upsert_conversation(&conv_id, &display_name);
 
         // Warmup: preload a saved relay hint and start the iroh QUIC handshake
@@ -7311,11 +8809,13 @@ impl ADACore {
                     .is_background
                     .load(std::sync::atomic::Ordering::Acquire);
 
-                if in_bg {
+                if in_bg || self.relay_only_enabled() {
                     warmup_counter.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
                     tracing::debug!(
-                        "Battery optimization: skipping contact warmup for {}",
-                        bundle.peer_id
+                        "Skipping contact warmup for {} (in_bg={}, relay_only={})",
+                        bundle.peer_id,
+                        in_bg,
+                        self.relay_only_enabled()
                     );
                 } else if inflight > CONTACT_WARMUP_INFLIGHT_LIMIT {
                     warmup_counter.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
@@ -7386,15 +8886,55 @@ impl ADACore {
             .set_json(&Self::contact_key_kv_key(peer), record)
     }
 
-    /// Safety number for a contact, digits only.  Both sides derive the same value.
-    pub fn safety_number_for(&self, peer: &PeerId) -> String {
-        crate::crypto::verification::safety_number(&self.identity.peer_id, peer).digits()
+    fn safety_number_obj_for(
+        &self,
+        peer: &PeerId,
+        override_dh: Option<[u8; 32]>,
+    ) -> crate::crypto::verification::SafetyNumber {
+        let resolved_dh = override_dh
+            .or_else(|| {
+                self.id_store
+                    .load_peer_bundle(peer)
+                    .ok()
+                    .flatten()
+                    .map(|b| b.dh_public)
+            })
+            .or_else(|| {
+                self.contact_key_record(peer).and_then(|rec| {
+                    hex::decode(&rec.ik_hex)
+                        .ok()
+                        .and_then(|bytes| bytes.try_into().ok())
+                })
+            });
+
+        match resolved_dh {
+            Some(their_dh) => {
+                let our_dh = x25519_dalek::PublicKey::from(&self.identity.dh_key).to_bytes();
+                crate::crypto::verification::safety_number_v2(
+                    &self.identity.peer_id,
+                    &our_dh,
+                    peer,
+                    &their_dh,
+                )
+            }
+            None => crate::crypto::verification::safety_number(&self.identity.peer_id, peer),
+        }
     }
 
-    fn emit_contact_key_changed(&self, peer: &PeerId, ik_authenticated: bool) {
+    /// Safety number for a contact, digits only. Both sides derive the same value bound to `(PeerId, dh_public)`.
+    pub fn safety_number_for(&self, peer: &PeerId) -> String {
+        self.safety_number_obj_for(peer, None).digits()
+    }
+
+    fn emit_contact_key_changed(
+        &self,
+        peer: &PeerId,
+        pending_dh: [u8; 32],
+        ik_authenticated: bool,
+    ) {
         let event = ADAEvent::ContactKeyChanged {
             peer_id: peer.clone(),
-            safety_number: self.safety_number_for(peer),
+            safety_number: self.safety_number_obj_for(peer, Some(pending_dh)).digits(),
             ik_authenticated,
         };
         let tx = self.event_tx.clone();
@@ -7447,6 +8987,10 @@ impl ADACore {
             authenticated
         );
         record.pending = Some(bundle.clone());
+        // ContactKeyChanged: whatever the user allowed for the OLD key no longer applies.
+        record.direct_p2p_policy = DirectP2pPolicy::Never;
+        record.direct_p2p_allowed = false;
+        self.revoke_direct_p2p_for_peer(peer);
         if let Err(error) = self.save_contact_key_record(peer, &record) {
             tracing::warn!(
                 "[verification] pending key store failed for {}: {}",
@@ -7454,7 +8998,7 @@ impl ADACore {
                 error
             );
         }
-        self.emit_contact_key_changed(peer, authenticated);
+        self.emit_contact_key_changed(peer, bundle.dh_public, authenticated);
         false
     }
 
@@ -7488,7 +9032,11 @@ impl ADACore {
                 record.ik_hex,
                 ik_hex
             );
+            let pending_dh = bundle.dh_public;
             record.pending = Some(bundle);
+            record.direct_p2p_policy = DirectP2pPolicy::Never;
+            record.direct_p2p_allowed = false;
+            self.revoke_direct_p2p_for_peer(&peer);
             if let Err(error) = self.save_contact_key_record(&peer, &record) {
                 tracing::warn!(
                     "[verification] pending key store failed for {}: {}",
@@ -7496,7 +9044,7 @@ impl ADACore {
                     error
                 );
             }
-            self.emit_contact_key_changed(&peer, authenticated);
+            self.emit_contact_key_changed(&peer, pending_dh, authenticated);
         }
     }
 
@@ -7521,7 +9069,17 @@ impl ADACore {
 
         let bundle = self.id_store.load_peer_bundle(&peer).ok().flatten();
         let record = self.contact_key_record(&peer);
-        let safety = crate::crypto::verification::safety_number(&self.identity.peer_id, &peer);
+        let active_dh = bundle
+            .as_ref()
+            .map(|b| b.dh_public)
+            .or_else(|| {
+                record.as_ref().and_then(|r| {
+                    hex::decode(&r.ik_hex)
+                        .ok()
+                        .and_then(|bytes| bytes.try_into().ok())
+                })
+            });
+        let safety = self.safety_number_obj_for(&peer, active_dh);
         let pending = record.as_ref().and_then(|record| record.pending.as_ref());
 
         let (identity_key, ik_authenticated) = match (&bundle, &record) {
@@ -7552,18 +9110,28 @@ impl ADACore {
                 .unwrap_or(false),
             "direct_p2p_allowed": record
                 .as_ref()
-                .map(|record| record.direct_p2p_allowed || record.verified_at_ms.is_some())
+                .map(|record| record.effective_direct_policy() != DirectP2pPolicy::Never)
                 .unwrap_or(false),
+            "direct_p2p_policy": record
+                .as_ref()
+                .map(|record| record.effective_direct_policy())
+                .unwrap_or(DirectP2pPolicy::Never)
+                .as_str(),
             "verified_at_ms": record.as_ref().and_then(|record| record.verified_at_ms),
             "verified_safety_number": record
                 .as_ref()
                 .and_then(|record| record.verified_safety_number.clone()),
             "key_changed": pending.is_some(),
-            "pending": pending.map(|pending| serde_json::json!({
-                "identity_key": hex::encode(pending.dh_public),
-                "ik_authenticated": pending.ik_binding_verified().unwrap_or(false),
-                "display_name": pending.display_name,
-            })),
+            "pending": pending.map(|pending| {
+                let pending_safety = self.safety_number_obj_for(&peer, Some(pending.dh_public));
+                serde_json::json!({
+                    "identity_key": hex::encode(pending.dh_public),
+                    "ik_authenticated": pending.ik_binding_verified().unwrap_or(false),
+                    "display_name": pending.display_name,
+                    "safety_number": pending_safety.digits(),
+                    "safety_number_formatted": pending_safety.formatted(),
+                })
+            }),
         })
         .to_string()
     }
@@ -7603,19 +9171,9 @@ impl ADACore {
 
         record.verified_at_ms = Some(unix_now_ms());
         record.verified_safety_number = Some(self.safety_number_for(&peer));
-        record.direct_p2p_allowed = true;
+        // `Verified` ≠ `Direct IP`: verifying a contact NEVER touches the Direct P2P
+        // policy. The user must choose it explicitly (and may pick `Never` forever).
         self.save_contact_key_record(&peer, &record)?;
-
-        let peer_bytes = peer.0;
-        if let Ok(guard) = self.iroh.try_read() {
-            if let Some(transport) = guard.as_ref().cloned() {
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    handle.spawn(async move {
-                        transport.set_peer_direct_allowed(&peer_bytes, true).await;
-                    });
-                }
-            }
-        }
         Ok(())
     }
 
@@ -7626,58 +9184,474 @@ impl ADACore {
             record.verified_at_ms = None;
             record.verified_safety_number = None;
             record.direct_p2p_allowed = false;
+            // `AlwaysForMediaAndFiles` requires verification: fall back to `Never`.
+            if record.direct_p2p_policy == DirectP2pPolicy::AlwaysForMediaAndFiles {
+                record.direct_p2p_policy = DirectP2pPolicy::Never;
+            }
             self.save_contact_key_record(&peer, &record)?;
-
-            let peer_bytes = peer.0;
-            if let Ok(guard) = self.iroh.try_read() {
-                if let Some(transport) = guard.as_ref().cloned() {
-                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                        handle.spawn(async move {
-                            transport.set_peer_direct_allowed(&peer_bytes, false).await;
-                        });
-                    }
-                }
+            if record.direct_p2p_policy == DirectP2pPolicy::Never {
+                self.revoke_direct_p2p_for_peer(&peer);
             }
         }
         Ok(())
     }
 
-    /// Explicitly allow or disallow direct P2P (IP-level hole punching) for a peer.
-    pub fn set_peer_direct_p2p_allowed(&self, peer_id_b64: &str, allowed: bool) -> Result<()> {
+    /// Set the per-contact Direct P2P policy (`never` / `ask_per_session` /
+    /// `always_for_media_and_files`). The last one requires a verified contact.
+    pub fn set_peer_direct_p2p_policy(
+        &self,
+        peer_id_b64: &str,
+        policy: DirectP2pPolicy,
+    ) -> Result<()> {
         let peer = PeerId::from_base64(peer_id_b64)?;
         let bundle = self
             .id_store
             .load_peer_bundle(&peer)?
             .ok_or_else(|| ADAError::Unknown("unknown contact".into()))?;
-
         let mut record = self.contact_key_record(&peer).unwrap_or_else(|| {
             ContactKeyRecord::new(&bundle, bundle.ik_binding_verified().unwrap_or(false))
         });
-        record.direct_p2p_allowed = allowed;
-        self.save_contact_key_record(&peer, &record)?;
-
-        let peer_bytes = peer.0;
-        if let Ok(guard) = self.iroh.try_read() {
-            if let Some(transport) = guard.as_ref().cloned() {
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    handle.spawn(async move {
-                        transport.set_peer_direct_allowed(&peer_bytes, allowed).await;
-                    });
-                }
+        if policy != DirectP2pPolicy::Never {
+            if record.pending.is_some() {
+                return Err(ADAError::Crypto(
+                    "cannot enable direct P2P while a key change is pending".into(),
+                ));
             }
+            if policy == DirectP2pPolicy::AlwaysForMediaAndFiles && record.verified_at_ms.is_none()
+            {
+                return Err(ADAError::Crypto(
+                    "`always` direct P2P requires a verified contact (compare safety numbers first)"
+                        .into(),
+                ));
+            }
+        }
+        record.direct_p2p_policy = policy;
+        record.direct_p2p_allowed = policy != DirectP2pPolicy::Never;
+        self.save_contact_key_record(&peer, &record)?;
+        if policy == DirectP2pPolicy::Never {
+            self.revoke_direct_p2p_for_peer(&peer);
         }
         Ok(())
     }
 
-    /// Check whether direct P2P is allowed for this peer.
-    pub fn is_peer_direct_p2p_allowed(&self, peer_id_b64: &str) -> bool {
-        let peer = match PeerId::from_base64(peer_id_b64) {
-            Ok(p) => p,
-            Err(_) => return false,
+    /// Legacy boolean toggle. `true` selects the most conservative enabled policy
+    /// (`AskPerSession`, never auto-upgraded to `Always`); `false` selects `Never`.
+    pub fn set_peer_direct_p2p_allowed(&self, peer_id_b64: &str, allowed: bool) -> Result<()> {
+        let policy = if allowed {
+            DirectP2pPolicy::AskPerSession
+        } else {
+            DirectP2pPolicy::Never
         };
-        self.contact_key_record(&peer)
-            .map(|r| r.direct_p2p_allowed || r.verified_at_ms.is_some())
+        self.set_peer_direct_p2p_policy(peer_id_b64, policy)
+    }
+
+    /// Whether the user allowed ANY Direct P2P for this contact (policy ≠ `Never`).
+    /// This is a permission, not a statement that a direct path is currently in use.
+    pub fn is_peer_direct_p2p_allowed(&self, peer_id_b64: &str) -> bool {
+        self.peer_direct_p2p_policy_str(peer_id_b64) != DirectP2pPolicy::Never
+    }
+
+    fn peer_direct_p2p_policy_str(&self, peer_id_b64: &str) -> DirectP2pPolicy {
+        match PeerId::from_base64(peer_id_b64) {
+            Ok(peer) => self.peer_direct_p2p_policy(&peer),
+            Err(_) => DirectP2pPolicy::Never,
+        }
+    }
+
+    /// Effective Direct P2P policy for `peer` (see [`ContactKeyRecord::effective_direct_policy`]).
+    pub fn peer_direct_p2p_policy(&self, peer: &PeerId) -> DirectP2pPolicy {
+        self.contact_key_record(peer)
+            .map(|r| r.effective_direct_policy())
+            .unwrap_or(DirectP2pPolicy::Never)
+    }
+
+    // ---------------------------------------------------------------------
+    // Ephemeral Direct P2P grants (Circuit B)
+    // ---------------------------------------------------------------------
+
+    /// Why Direct P2P is currently impossible for `peer`, if it is.
+    fn direct_p2p_block_reason(&self, peer: &PeerId) -> Option<&'static str> {
+        if self.relay_only_enabled() {
+            return Some("relay_only");
+        }
+        if self.peer_direct_p2p_policy(peer) == DirectP2pPolicy::Never {
+            return Some("policy_never");
+        }
+        None
+    }
+
+    fn purge_expired_direct_grants(&self) {
+        let now = std::time::Instant::now();
+        let expired: Vec<[u8; 32]> = self
+            .direct_p2p_grants
+            .read()
+            .iter()
+            .filter(|(_, g)| g.expires_at <= now)
+            .map(|(k, _)| *k)
+            .collect();
+        for peer_bytes in expired {
+            self.revoke_direct_p2p_for_peer(&PeerId(peer_bytes));
+        }
+    }
+
+    /// Drop the ephemeral grant for `peer` and tear down its Circuit-B path.
+    /// Synchronous and idempotent; the transport teardown runs in the background.
+    pub fn revoke_direct_p2p_for_peer(&self, peer: &PeerId) {
+        let had_grant = self.direct_p2p_grants.write().remove(&peer.0).is_some();
+        if let Ok(guard) = self.iroh.try_read() {
+            if let Some(transport) = guard.as_ref().cloned() {
+                let peer_bytes = peer.0;
+                spawn_background_task("direct-p2p-revoke", async move {
+                    transport.revoke_direct_peer(&peer_bytes).await;
+                });
+            }
+        }
+        if had_grant {
+            tracing::info!("[direct-p2p] grant revoked for {}", peer);
+        }
+    }
+
+    /// Revoke every grant and tear Circuit B down (global relay-only / profile switch).
+    pub fn revoke_all_direct_p2p(&self) {
+        self.direct_p2p_grants.write().clear();
+        if let Ok(guard) = self.iroh.try_read() {
+            if let Some(transport) = guard.as_ref().cloned() {
+                spawn_background_task("direct-p2p-revoke-all", async move {
+                    transport.revoke_all_direct_peers().await;
+                });
+            }
+        }
+    }
+
+    /// `true` while an authorised, unexpired grant exists for `peer` and no global
+    /// override forbids it. Cheap (no await) — used on the media hot path.
+    fn direct_p2p_authorized_fast(&self, peer: &PeerId) -> bool {
+        if self.relay_only_enabled() {
+            return false;
+        }
+        self.direct_p2p_grants
+            .read()
+            .get(&peer.0)
+            .map(|g| {
+                g.authorized
+                    && g.local_consented
+                    && g.remote_consented
+                    && g.expires_at > std::time::Instant::now()
+            })
             .unwrap_or(false)
+    }
+
+    async fn send_direct_p2p_signal(
+        &self,
+        peer: &PeerId,
+        session_id: [u8; 16],
+        ready: bool,
+        direct_node_id: Option<[u8; 32]>,
+        relay_url: Option<String>,
+    ) -> Result<()> {
+        let msg = Message::new(
+            self.identity.peer_id.clone(),
+            Some(peer.clone()),
+            MessageKind::DirectP2pSignal {
+                session_id,
+                ready,
+                direct_node_id,
+                relay_url,
+            },
+        );
+        let (peer_id, wire_bytes, id) = self.prepare_message(msg).await?;
+        // Live only (never parked in an offline queue): a stale grant request is worse than none.
+        self.route_wire_with_policy(&peer_id, id, wire_bytes, DeliveryClass::CallSignaling, false)
+            .await
+            .map(|_| ())
+    }
+
+    /// Local user consents to a Direct P2P session with `peer` (UI "allow for this call"
+    /// or automatic for `AlwaysForMediaAndFiles`). Sends our ephemeral Circuit-B id over
+    /// E2EE signaling; the path only opens once the peer consented as well.
+    pub async fn grant_ephemeral_direct_p2p(&self, peer_id_b64: &str) -> Result<()> {
+        let peer = PeerId::from_base64(peer_id_b64)?;
+        self.consent_direct_p2p_locally(&peer).await
+    }
+
+    /// Decline / end the Direct P2P session with `peer` (also tells the peer).
+    pub async fn revoke_ephemeral_direct_p2p(&self, peer_id_b64: &str) -> Result<()> {
+        let peer = PeerId::from_base64(peer_id_b64)?;
+        let session_id = self
+            .direct_p2p_grants
+            .read()
+            .get(&peer.0)
+            .map(|g| g.session_id)
+            .unwrap_or([0u8; 16]);
+        self.revoke_direct_p2p_for_peer(&peer);
+        let _ = self
+            .send_direct_p2p_signal(&peer, session_id, false, None, None)
+            .await;
+        Ok(())
+    }
+
+    async fn consent_direct_p2p_locally(&self, peer: &PeerId) -> Result<()> {
+        if let Some(reason) = self.direct_p2p_block_reason(peer) {
+            return Err(ADAError::Network(format!("direct P2P not permitted: {}", reason)));
+        }
+        self.purge_expired_direct_grants();
+        let iroh = self
+            .iroh
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| ADAError::Network("iroh transport not available".into()))?;
+
+        let session_id = {
+            let mut grants = self.direct_p2p_grants.write();
+            let grant = grants.entry(peer.0).or_insert_with(DirectP2pSessionGrant::new);
+            grant.local_consented = true;
+            grant.session_id
+        };
+
+        let (local_eph, relay) = match iroh.ensure_direct_circuit().await {
+            Ok(v) => v,
+            Err(e) => {
+                self.revoke_direct_p2p_for_peer(peer);
+                return Err(e);
+            }
+        };
+        if let Err(e) = self
+            .send_direct_p2p_signal(peer, session_id, true, Some(local_eph), relay)
+            .await
+        {
+            self.revoke_direct_p2p_for_peer(peer);
+            return Err(e);
+        }
+        self.try_authorize_direct_p2p(peer).await
+    }
+
+    /// Authorise Circuit B for `peer` once BOTH sides consented and the remote's ephemeral
+    /// id is known.
+    async fn try_authorize_direct_p2p(&self, peer: &PeerId) -> Result<()> {
+        let (node_id, relay) = {
+            let grants = self.direct_p2p_grants.read();
+            let Some(g) = grants.get(&peer.0) else {
+                return Ok(());
+            };
+            if !(g.local_consented && g.remote_consented) || g.authorized {
+                return Ok(());
+            }
+            match g.remote_node_id {
+                Some(id) => (id, g.remote_relay_url.clone()),
+                None => return Ok(()),
+            }
+        };
+        if self.direct_p2p_block_reason(peer).is_some() {
+            self.revoke_direct_p2p_for_peer(peer);
+            return Ok(());
+        }
+        let Some(iroh) = ({ self.iroh.read().await.clone() }) else {
+            return Ok(());
+        };
+        let authorized = match iroh
+            .authorize_direct_peer(&peer.0, node_id, relay.as_deref())
+            .await
+        {
+            Ok(_) => true,
+            // An unacceptable relay hint must not block the session: retry hint-less.
+            Err(_) if relay.is_some() => iroh
+                .authorize_direct_peer(&peer.0, node_id, None)
+                .await
+                .is_ok(),
+            Err(_) => false,
+        };
+        if authorized {
+            if let Some(g) = self.direct_p2p_grants.write().get_mut(&peer.0) {
+                g.authorized = true;
+            }
+            tracing::info!("[direct-p2p] session authorised with {}", peer);
+            Ok(())
+        } else {
+            self.revoke_direct_p2p_for_peer(peer);
+            Err(ADAError::Network("direct P2P authorisation failed".into()))
+        }
+    }
+
+    /// Is there a live media/file context with `peer` that justifies automatic consent?
+    async fn has_media_session_with(&self, peer: &PeerId) -> bool {
+        if self.media_proxies.read().contains_key(peer) {
+            return true;
+        }
+        if self
+            .call_mgr
+            .active_calls_info()
+            .await
+            .iter()
+            .any(|(_, p, ..)| p == peer)
+        {
+            return true;
+        }
+        if let Some(iroh) = self.iroh.read().await.as_ref() {
+            return iroh
+                .blob_store
+                .read()
+                .await
+                .values()
+                .any(|entry| entry.allowed_recipient == Some(peer.0));
+        }
+        false
+    }
+
+    async fn handle_direct_p2p_signal(
+        &self,
+        from: &PeerId,
+        session_id: [u8; 16],
+        ready: bool,
+        direct_node_id: Option<[u8; 32]>,
+        relay_url: Option<String>,
+    ) {
+        if !ready {
+            self.revoke_direct_p2p_for_peer(from);
+            return;
+        }
+        let Some(node_id) = direct_node_id else {
+            return;
+        };
+        if self.direct_p2p_block_reason(from).is_some() {
+            // Our policy/global override forbids it: say no, reveal nothing.
+            let _ = self
+                .send_direct_p2p_signal(from, session_id, false, None, None)
+                .await;
+            return;
+        }
+        self.purge_expired_direct_grants();
+        let local_already = {
+            let mut grants = self.direct_p2p_grants.write();
+            let grant = grants.entry(from.0).or_insert_with(|| {
+                let mut g = DirectP2pSessionGrant::new();
+                g.session_id = session_id;
+                g
+            });
+            grant.remote_consented = true;
+            grant.remote_node_id = Some(node_id);
+            grant.remote_relay_url = relay_url.filter(|u| u.len() <= 512);
+            grant.local_consented
+        };
+        if local_already {
+            let _ = self.try_authorize_direct_p2p(from).await;
+            return;
+        }
+        // `AlwaysForMediaAndFiles` (verified contacts only) consents automatically, but
+        // ONLY while a real call / file transfer with that peer exists — a verified
+        // contact cannot make us open a direct path out of the blue.
+        if self.peer_direct_p2p_policy(from) == DirectP2pPolicy::AlwaysForMediaAndFiles
+            && self.has_media_session_with(from).await
+        {
+            let _ = self.consent_direct_p2p_locally(from).await;
+        }
+        // Otherwise (`AskPerSession`): wait for the user — `get_direct_p2p_status_json`
+        // reports `remote_requested = true` so the UI can prompt.
+    }
+
+    /// Actual route for media/files with `peer`: `"relay"` or `"direct_p2p"`.
+    /// (`"third_party_turn"` is only known to the WebRTC layer and is overlaid by the UI.)
+    pub async fn effective_media_route(&self, peer: &PeerId) -> &'static str {
+        if self.direct_p2p_authorized_fast(peer) {
+            if let Some(iroh) = self.iroh.read().await.as_ref() {
+                if iroh.active_media_route(&peer.0).await
+                    == crate::network::iroh_transport::MediaRouteKind::DirectP2p
+                {
+                    return "direct_p2p";
+                }
+            }
+        }
+        "relay"
+    }
+
+    /// Direct P2P status for one contact as JSON (polled by call / security UI).
+    pub async fn get_direct_p2p_status_json(&self, peer_id_b64: &str) -> String {
+        let Ok(peer) = PeerId::from_base64(peer_id_b64) else {
+            return "{}".to_string();
+        };
+        self.purge_expired_direct_grants();
+        let record = self.contact_key_record(&peer);
+        let policy = record
+            .as_ref()
+            .map(|r| r.effective_direct_policy())
+            .unwrap_or(DirectP2pPolicy::Never);
+        let (local, remote, expires_in) = {
+            let grants = self.direct_p2p_grants.read();
+            match grants.get(&peer.0) {
+                Some(g) => (
+                    g.local_consented,
+                    g.remote_consented,
+                    g.expires_at
+                        .saturating_duration_since(std::time::Instant::now())
+                        .as_secs(),
+                ),
+                None => (false, false, 0),
+            }
+        };
+        let route = self.effective_media_route(&peer).await;
+        serde_json::json!({
+            "peer_id": peer.to_base64(),
+            "policy": policy.as_str(),
+            "verified": record.as_ref().map(|r| r.verified_at_ms.is_some()).unwrap_or(false),
+            "blocked_reason": self.direct_p2p_block_reason(&peer),
+            "local_consented": local,
+            "remote_requested": remote && !local,
+            "active": route == "direct_p2p",
+            "route": route,
+            "expires_in_secs": expires_in,
+        })
+        .to_string()
+    }
+
+    /// Outbound media datagram (WebRTC proxy): Circuit B while a mutually consented
+    /// grant is active, otherwise policy-routed live delivery (relay / bridge) — never
+    /// the offline queue, and never bypassing `relay_only`.
+    async fn route_media_wire(&self, peer: &PeerId, wire_bytes: Vec<u8>) {
+        if self.direct_p2p_authorized_fast(peer) {
+            if let Some(iroh) = self.iroh.read().await.clone() {
+                if iroh.send_direct_media(&peer.0, wire_bytes.clone()).await.is_ok() {
+                    return;
+                }
+            }
+        }
+        let mut packet_id = [0u8; 16];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut packet_id);
+        let _ = self
+            .route_wire_with_policy(
+                peer,
+                packet_id,
+                wire_bytes,
+                DeliveryClass::CallSignaling,
+                false,
+            )
+            .await;
+    }
+
+    /// Direct P2P is used for a blob only when a live, mutually consented grant exists.
+    /// For `AlwaysForMediaAndFiles` contacts we initiate and briefly wait for it.
+    async fn direct_p2p_for_file(&self, peer: &PeerId) -> bool {
+        if self.direct_p2p_block_reason(peer).is_some() {
+            return false;
+        }
+        if !self.direct_p2p_authorized_fast(peer)
+            && self.peer_direct_p2p_policy(peer) == DirectP2pPolicy::AlwaysForMediaAndFiles
+        {
+            let _ = self.consent_direct_p2p_locally(peer).await;
+            for _ in 0..30 {
+                if self.direct_p2p_authorized_fast(peer) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        }
+        self.direct_p2p_authorized_fast(peer)
+    }
+
+    /// After a file session, close the grant unless a call still needs it.
+    fn end_direct_p2p_if_idle(&self, peer: &PeerId) {
+        if !self.media_proxies.read().contains_key(peer) {
+            self.revoke_direct_p2p_for_peer(peer);
+        }
     }
 
     /// Adopt a pending key change after the user confirmed the new safety number.
@@ -7696,8 +9670,13 @@ impl ADACore {
         record.ik_authenticated = pending.ik_binding_verified().unwrap_or(false);
         record.verified_at_ms = None;
         record.verified_safety_number = None;
+        // A new identity key starts from zero trust: no direct P2P until re-chosen.
+        record.direct_p2p_policy = DirectP2pPolicy::Never;
+        record.direct_p2p_allowed = false;
+        self.revoke_direct_p2p_for_peer(&peer);
 
         self.id_store.save_peer_bundle(&pending)?;
+        self.mesh_radio_router.register_known_peer(pending.peer_id.0);
         self.messages
             .upsert_conversation(&ConversationId::Direct(peer.clone()), &pending.display_name);
         self.save_contact_key_record(&peer, &record)?;
@@ -8147,8 +10126,7 @@ impl ADACore {
         // route_wire_with_policy skips the IrohLive attempt (which would block
         // for up to CONNECT_TIMEOUT = 15 s) and goes straight to the bridge route.
         if matches!(level, crate::bridge::bridge::CensorshipLevel::Extreme) {
-            self.relay_only
-                .store(true, std::sync::atomic::Ordering::Release);
+            self.set_relay_only(true);
             tracing::info!(
                 "[censorship] Extreme level — relay_only enabled to skip dead iroh timeout"
             );
@@ -8196,11 +10174,26 @@ impl ADACore {
     /// path via its stable API. Therefore, when `enabled = true`, ADA disables
     /// live outgoing iroh sends for unicast traffic and allows only bridge,
     /// mailbox, or local offline-queue routes.
+    fn sync_transport_relay_only(&self) {
+        let effective_relay_only = self.relay_only_enabled();
+        if effective_relay_only {
+            self.revoke_all_direct_p2p();
+        }
+        if let Ok(guard) = self.iroh.try_read() {
+            if let Some(transport) = guard.as_ref().cloned() {
+                spawn_background_task("sync-relay-only", async move {
+                    transport.set_global_relay_only(effective_relay_only).await;
+                });
+            }
+        }
+    }
+
     pub fn set_relay_only(&self, enabled: bool) {
         self.relay_only
             .store(enabled, std::sync::atomic::Ordering::Release);
+        self.sync_transport_relay_only();
         tracing::info!(
-            "relay_only = {} (post-phase-1 semantics: iroh disabled; bridge/mailbox or local queue only)",
+            "relay_only = {} (Anti-Deanon IP Shield v2: global override synced to transport)",
             enabled
         );
     }
@@ -8213,6 +10206,7 @@ impl ADACore {
             old
         };
         if old != profile {
+            self.sync_transport_relay_only();
             tracing::info!(
                 "connection_profile = {} (was {})",
                 profile.as_str(),
@@ -8232,10 +10226,15 @@ impl ADACore {
             .swap(in_background, std::sync::atomic::Ordering::Release);
         if old != in_background {
             tracing::info!("App background state changed: {} -> {}", old, in_background);
+            if let Ok(guard) = self.gossip.try_read() {
+                if let Some(gossip) = guard.as_ref() {
+                    gossip.set_standby(in_background);
+                }
+            }
             // Throttle DHT operations if moved to background
             if in_background {
                 tracing::debug!(
-                    "Battery optimization active: throttling DHT and delaying warmups."
+                    "Battery optimization active: gossip standby enabled, throttling DHT and warmups."
                 );
             }
         }
@@ -8248,8 +10247,10 @@ impl ADACore {
             "shaping" => ObfuscationMode::TrafficShaping {
                 target_rate_bps: 100_000,
             },
+            // Step 1.4: Never use a hardcoded global passphrase — TlsMorpher v2
+            // authenticates with each bridge's per-bridge `shared_secret` from BridgeConfig.
             "tlsmorpher" | "morpher" => ObfuscationMode::TlsMorpher {
-                passphrase: "ada-default-morpher-passphrase".to_string(),
+                passphrase: String::new(),
             },
             "websocket" => ObfuscationMode::WebSocketTLS {
                 hostname: "cdn.cloudflare.com".to_string(),
@@ -8288,6 +10289,15 @@ impl ADACore {
         sdp_mline_index: Option<u16>,
     ) -> Result<()> {
         self.ensure_realtime_capable().await?;
+        // Anti-Deanon IP Shield v2: never put a real host/srflx/prflx/mDNS candidate
+        // on the wire. Media flows through the local Iroh proxy instead.
+        if !ice_candidate_is_ip_safe(&candidate) {
+            tracing::debug!(
+                "ice candidate withheld (IP shield): {}",
+                candidate.chars().take(24).collect::<String>()
+            );
+            return Ok(());
+        }
         // Record locally so both sides reflect the same state
         self.call_mgr
             .add_ice_candidate(
@@ -8318,7 +10328,7 @@ impl ADACore {
             }
         };
 
-        self.send_live_call_signal(&peer_id, call_id, wire_bytes, "ice candidate", 3, false)
+        self.send_live_call_signal(&peer_id, call_id, wire_bytes, "ice candidate", 2, false)
             .await
     }
 
@@ -8347,6 +10357,7 @@ impl ADACore {
                     hex::encode(call_id),
                     has_video
                 );
+                self.record_remote_sdp_ice_creds(&from, &offer_sdp);
                 match self
                     .call_mgr
                     .handle_incoming(from.clone(), Some(call_id), offer_sdp.clone(), has_video)
@@ -8422,12 +10433,13 @@ impl ADACore {
                 call_id,
                 answer_sdp,
             } => {
+                self.record_remote_sdp_ice_creds(&from, &answer_sdp);
                 if let Err(e) = self
                     .call_mgr
-                    .set_remote_sdp(call_id, answer_sdp.clone())
+                    .set_remote_sdp_from_peer(call_id, &from, answer_sdp.clone())
                     .await
                 {
-                    tracing::warn!("set_remote_sdp failed: {}", e);
+                    tracing::warn!("set_remote_sdp_from_peer failed: {}", e);
                 } else {
                     // Look up call details from the manager (already transitioned to Active).
                     let (has_video, peer) = self
@@ -8465,6 +10477,21 @@ impl ADACore {
                 sdp_mid,
                 sdp_mline_index,
             } => {
+                if !self.call_mgr.verify_call_peer(call_id, &from).await {
+                    tracing::warn!(
+                        "call: dropping unauthorized ICE candidate for call {} from {}",
+                        hex::encode(call_id),
+                        from
+                    );
+                    return;
+                }
+                if !ice_candidate_is_ip_safe(&candidate) {
+                    tracing::debug!(
+                        "call: dropping non-loopback/non-relay remote ICE candidate from {}",
+                        from
+                    );
+                    return;
+                }
                 let _ = self
                     .event_tx
                     .send(ADAEvent::IceCandidate {
@@ -8476,61 +10503,99 @@ impl ADACore {
                     })
                     .await;
             }
-            CallEvent::Hangup { call_id, .. } => {
-                let call_info = self
-                    .call_mgr
-                    .active_calls_info()
-                    .await
-                    .into_iter()
-                    .find(|(id, ..)| *id == call_id);
-                let has_video = call_info
-                    .as_ref()
-                    .map(|(_, _, hv, _, _)| *hv)
-                    .unwrap_or(false);
-                let is_outgoing = call_info
-                    .as_ref()
-                    .map(|(_, _, _, out, _)| *out)
-                    .unwrap_or(false);
-                let duration = self.call_mgr.call_duration(call_id).await;
-                let ended_at = unix_now_secs();
-                let started_at = ended_at.saturating_sub(duration as i64);
-                self.id_store.kv().save_call_log_entry(
-                    &hex::encode(call_id),
-                    &from.to_base64(),
-                    if is_outgoing { "outgoing" } else { "incoming" },
-                    has_video,
-                    duration as i64,
-                    started_at,
-                    ended_at,
-                    "hung_up",
-                );
-                let _ = self.call_mgr.hangup(call_id).await;
-                self.calls_ended_total
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let state = crate::media::call::CallState::Ended {
-                    duration_secs: duration,
-                    reason: crate::media::call::EndReason::HungUp,
-                };
-                let _ = self
-                    .event_tx
-                    .send(ADAEvent::CallStateChanged {
-                        call_id,
-                        peer: from,
-                        has_video,
-                        state,
-                        answer_sdp: None,
-                    })
-                    .await;
+            CallEvent::Hangup { call_id, reason } => {
+                match self.call_mgr.hangup_from_peer(call_id, &from).await {
+                    Ok(Some((has_video, is_outgoing, duration))) => {
+                        self.remove_group_call_mapping(call_id);
+                        self.revoke_direct_p2p_for_peer(&from);
+                        let (log_reason, end_reason) = match reason {
+                            crate::messaging::types::HangupReason::Normal => {
+                                ("hung_up", crate::media::call::EndReason::HungUp)
+                            }
+                            crate::messaging::types::HangupReason::Declined => {
+                                ("rejected", crate::media::call::EndReason::Rejected)
+                            }
+                            crate::messaging::types::HangupReason::Busy => {
+                                ("busy", crate::media::call::EndReason::Busy)
+                            }
+                            crate::messaging::types::HangupReason::Error => {
+                                ("failed", crate::media::call::EndReason::NetworkError)
+                            }
+                        };
+                        let ended_at = unix_now_secs();
+                        let started_at = ended_at.saturating_sub(duration as i64);
+                        self.id_store.kv().save_call_log_entry(
+                            &hex::encode(call_id),
+                            &from.to_base64(),
+                            if is_outgoing { "outgoing" } else { "incoming" },
+                            has_video,
+                            duration as i64,
+                            started_at,
+                            ended_at,
+                            log_reason,
+                        );
+                        if matches!(
+                            reason,
+                            crate::messaging::types::HangupReason::Error
+                        ) {
+                            self.calls_failed_total
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let _ = self
+                                .event_tx
+                                .send(ADAEvent::CallFailed {
+                                    call_id,
+                                    peer: from.clone(),
+                                    has_video,
+                                    reason: "Peer terminated call due to network error".into(),
+                                })
+                                .await;
+                        } else {
+                            self.calls_ended_total
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        let state = crate::media::call::CallState::Ended {
+                            duration_secs: duration,
+                            reason: end_reason,
+                        };
+                        let _ = self
+                            .event_tx
+                            .send(ADAEvent::CallStateChanged {
+                                call_id,
+                                peer: from,
+                                has_video,
+                                state,
+                                answer_sdp: None,
+                            })
+                            .await;
+                    }
+                    Ok(None) => {
+                        tracing::debug!(
+                            "call: ignoring Hangup for unknown/already-ended call {} from {}",
+                            hex::encode(call_id),
+                            from
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!("call: unauthorized Hangup rejected: {}", e);
+                    }
+                }
             }
             CallEvent::IceRestartOffer { call_id, offer_sdp } => {
+                if !self.call_mgr.verify_call_peer(call_id, &from).await {
+                    tracing::warn!(
+                        "call: dropping unauthorized IceRestartOffer for call {} from {}",
+                        hex::encode(call_id),
+                        from
+                    );
+                    return;
+                }
                 tracing::info!(
                     "handle_incoming_call_event: IceRestartOffer for call {}",
                     hex::encode(call_id)
                 );
+                self.record_remote_sdp_ice_creds(&from, &offer_sdp);
                 self.ice_restart_total
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                // Forward the restart offer to Android so WebRTCBridge can
-                // setRemoteDescription + createAnswer + signal back.
                 let _ = self
                     .event_tx
                     .send(ADAEvent::IceRestartOffer {
@@ -8657,6 +10722,7 @@ mod tests {
                     MessageKind::Text(format!("m-{timestamp}")),
                 );
                 message.timestamp = timestamp;
+                message.signature = bob.identity.sign(&message.bytes_to_sign());
                 message.status = MessageStatus::Delivered;
                 message
             })
@@ -8817,7 +10883,10 @@ mod tests {
             .expect("alice should hold a sender key for the group she created");
         let mut group = crate::group::types::Group::new("team", alice.identity.peer_id.clone());
         group.id = gid;
-        let bob_dist = bob.groups.join_group_and_init(group, alice_dist.clone());
+        let bob_dist = bob
+            .groups
+            .join_group_and_init(group, alice_dist.clone())
+            .expect("bob should join group");
         alice
             .groups
             .install_peer_key(gid, bob_dist)
@@ -9371,9 +11440,15 @@ mod tests {
         assert!(!json["verified"].as_bool().expect("verified flag"));
         assert!(!json["key_changed"].as_bool().expect("key_changed flag"));
 
-        // The peer computes the same value from their side.
-        let peer_side =
-            crate::crypto::verification::safety_number(&bob.peer_id, &core.identity.peer_id);
+        // The peer computes the same value from their side (bound to PeerId + dh_public).
+        let bob_dh = x25519_dalek::PublicKey::from(&bob.dh_key).to_bytes();
+        let our_dh = x25519_dalek::PublicKey::from(&core.identity.dh_key).to_bytes();
+        let peer_side = crate::crypto::verification::safety_number_v2(
+            &bob.peer_id,
+            &bob_dh,
+            &core.identity.peer_id,
+            &our_dh,
+        );
         assert_eq!(peer_side.digits(), safety_number);
 
         core.mark_contact_verified(&peer_b64)
@@ -9388,6 +11463,29 @@ mod tests {
             "the verified value must be recorded"
         );
 
+        // Swapping Bob's dh_public (same PeerId) MUST change the pending safety number and reset P2P on accept.
+        core.set_peer_direct_p2p_policy(&peer_b64, DirectP2pPolicy::AlwaysForMediaAndFiles)
+            .expect("verified contact may enable media direct P2P");
+        core.add_contact(contact_bundle(&bob, Some(([0xAB; 32], true))))
+            .expect("key change held as pending");
+        let changed_json: serde_json::Value =
+            serde_json::from_str(&core.get_contact_security_json(&peer_b64)).expect("valid json");
+        assert!(changed_json["key_changed"].as_bool().unwrap_or(false));
+        let pending_safety = changed_json["pending"]["safety_number"]
+            .as_str()
+            .expect("pending safety_number must be present");
+        assert_ne!(
+            pending_safety, safety_number,
+            "changing dh_public for the same PeerId must produce a distinct safety number"
+        );
+        core.accept_contact_key_change(&peer_b64)
+            .expect("accepting key change must succeed");
+        let after_accept: serde_json::Value =
+            serde_json::from_str(&core.get_contact_security_json(&peer_b64)).expect("valid json");
+        assert_eq!(after_accept["safety_number"].as_str(), Some(pending_safety));
+        assert!(!after_accept["verified"].as_bool().unwrap_or(true));
+        assert_eq!(after_accept["direct_p2p_policy"].as_str(), Some("never"));
+
         core.clear_contact_verified(&peer_b64)
             .expect("clearing must succeed");
         let json: serde_json::Value =
@@ -9396,34 +11494,209 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn direct_p2p_is_relay_only_by_default_and_allows_when_trusted() {
+    async fn direct_p2p_is_relay_only_by_default_and_decoupled_from_verification() {
         let (core, _dir) = core_with_contacts().await;
         let bob = Identity::generate("Bob");
         core.add_contact(bob.public_bundle()).expect("import");
         let peer_b64 = bob.peer_id.to_base64();
 
-        // 1. By default: newly imported contact is untrusted, direct P2P is forbidden (Relay-Only)
+        // 1. Default: policy = Never, IP always hidden.
         assert!(!core.is_peer_direct_p2p_allowed(&peer_b64));
+        assert_eq!(core.peer_direct_p2p_policy(&bob.peer_id), DirectP2pPolicy::Never);
         let json: serde_json::Value =
             serde_json::from_str(&core.get_contact_security_json(&peer_b64)).expect("valid json");
         assert!(!json["direct_p2p_allowed"].as_bool().expect("direct_p2p_allowed"));
+        assert_eq!(json["direct_p2p_policy"].as_str(), Some("never"));
 
-        // 2. Mark verified: auto-enables direct P2P
+        // 2. AlwaysForMediaAndFiles is REFUSED for unverified contact.
+        assert!(core
+            .set_peer_direct_p2p_policy(&peer_b64, DirectP2pPolicy::AlwaysForMediaAndFiles)
+            .is_err());
+
+        // 3. Verified != Direct IP: marking verified MUST NOT auto-enable direct P2P!
         core.mark_contact_verified(&peer_b64).expect("verify");
-        assert!(core.is_peer_direct_p2p_allowed(&peer_b64));
-        let json: serde_json::Value =
-            serde_json::from_str(&core.get_contact_security_json(&peer_b64)).expect("valid json");
-        assert!(json["direct_p2p_allowed"].as_bool().expect("direct_p2p_allowed"));
+        assert!(!core.is_peer_direct_p2p_allowed(&peer_b64));
+        assert_eq!(core.peer_direct_p2p_policy(&bob.peer_id), DirectP2pPolicy::Never);
 
-        // 3. Clear verification: auto-disables direct P2P (reverts to Relay-Only)
+        // 4. Verified contact CAN now opt into AlwaysForMediaAndFiles.
+        core.set_peer_direct_p2p_policy(&peer_b64, DirectP2pPolicy::AlwaysForMediaAndFiles)
+            .expect("verified allows always");
+        assert!(core.is_peer_direct_p2p_allowed(&peer_b64));
+        assert_eq!(
+            core.peer_direct_p2p_policy(&bob.peer_id),
+            DirectP2pPolicy::AlwaysForMediaAndFiles
+        );
+
+        // 5. Clearing verification downgrades AlwaysForMediaAndFiles -> Never.
         core.clear_contact_verified(&peer_b64).expect("clear");
         assert!(!core.is_peer_direct_p2p_allowed(&peer_b64));
+        assert_eq!(core.peer_direct_p2p_policy(&bob.peer_id), DirectP2pPolicy::Never);
 
-        // 4. Explicit toggle via set_peer_direct_p2p_allowed
-        core.set_peer_direct_p2p_allowed(&peer_b64, true).expect("enable explicit");
-        assert!(core.is_peer_direct_p2p_allowed(&peer_b64));
-        core.set_peer_direct_p2p_allowed(&peer_b64, false).expect("disable explicit");
-        assert!(!core.is_peer_direct_p2p_allowed(&peer_b64));
+        // 6. Legacy boolean toggle maps to AskPerSession (never Always).
+        core.set_peer_direct_p2p_allowed(&peer_b64, true).expect("enable ask");
+        assert_eq!(
+            core.peer_direct_p2p_policy(&bob.peer_id),
+            DirectP2pPolicy::AskPerSession
+        );
+        core.set_peer_direct_p2p_allowed(&peer_b64, false).expect("disable");
+        assert_eq!(core.peer_direct_p2p_policy(&bob.peer_id), DirectP2pPolicy::Never);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn contact_key_change_resets_direct_p2p_policy_and_blocks_reenable() {
+        let (core, _dir) = core_with_contacts().await;
+        let bob = Identity::generate("Bob");
+        core.add_contact(bob.public_bundle()).expect("import");
+        let peer_b64 = bob.peer_id.to_base64();
+
+        core.mark_contact_verified(&peer_b64).expect("verify");
+        core.set_peer_direct_p2p_policy(&peer_b64, DirectP2pPolicy::AlwaysForMediaAndFiles)
+            .expect("always");
+        assert_eq!(
+            core.peer_direct_p2p_policy(&bob.peer_id),
+            DirectP2pPolicy::AlwaysForMediaAndFiles
+        );
+
+        // Key change must immediately reset policy to Never and refuse re-enabling while pending.
+        core.add_contact(contact_bundle(&bob, Some(([0xDE; 32], true))))
+            .expect("re-import triggers key change");
+        assert_eq!(core.peer_direct_p2p_policy(&bob.peer_id), DirectP2pPolicy::Never);
+        assert!(core
+            .set_peer_direct_p2p_policy(&peer_b64, DirectP2pPolicy::AskPerSession)
+            .is_err());
+
+        // Accepting key change keeps policy = Never until user re-opts in.
+        core.accept_contact_key_change(&peer_b64).expect("accept");
+        assert_eq!(core.peer_direct_p2p_policy(&bob.peer_id), DirectP2pPolicy::Never);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn custom_derp_relays_validate_persist_and_enforce_n0_guard() {
+        let (core, _dir) = core_with_contacts().await;
+
+        // SSRF / http / IP literals must be rejected.
+        assert!(core.add_relay_node("http://derp.community.org").await.is_err());
+        assert!(core.add_relay_node("https://127.0.0.1:443").await.is_err());
+        assert!(core.add_relay_node("https://192.168.0.1").await.is_err());
+        assert!(core.add_relay_node("https://localhost").await.is_err());
+
+        // Cannot disable default n0 relays when no custom relay exists.
+        assert!(core.set_use_default_relays(false).await.is_err());
+
+        // Add valid custom community DERP relay -> persisted and n0 can be disabled.
+        core.add_relay_node("https://derp.community.org")
+            .await
+            .expect("valid custom relay");
+        core.set_use_default_relays(false)
+            .await
+            .expect("disable default n0");
+        let list: serde_json::Value =
+            serde_json::from_str(&core.list_relay_nodes_json()).expect("json");
+        assert_eq!(list["use_default_n0"].as_bool(), Some(false));
+        assert_eq!(list["custom"].as_array().unwrap().len(), 1);
+
+        // Cannot remove last custom relay while n0 is disabled.
+        assert!(core
+            .remove_relay_node("https://derp.community.org")
+            .await
+            .is_err());
+        core.set_use_default_relays(true).await.expect("re-enable n0");
+        assert!(core
+            .remove_relay_node("https://derp.community.org")
+            .await
+            .expect("remove"));
+    }
+
+    #[test]
+    fn ice_candidate_filter_blocks_direct_ip_leaks() {
+        // Local loopback proxy and TURN relay candidates are allowed.
+        assert!(ice_candidate_is_ip_safe(
+            "candidate:9999 1 udp 2122260223 127.0.0.1 45123 typ host generation 0"
+        ));
+        assert!(ice_candidate_is_ip_safe(
+            "candidate:2 1 udp 1677729535 198.51.100.10 50000 typ relay raddr 0.0.0.0 rport 0"
+        ));
+        // Real LAN/WAN host, srflx, prflx, and mDNS candidates MUST be blocked!
+        assert!(!ice_candidate_is_ip_safe(
+            "candidate:1 1 udp 2122260223 192.168.1.42 54321 typ host generation 0"
+        ));
+        assert!(!ice_candidate_is_ip_safe(
+            "candidate:1 1 udp 1686052607 203.0.113.5 54321 typ srflx raddr 192.168.1.42 rport 54321"
+        ));
+        assert!(!ice_candidate_is_ip_safe(
+            "candidate:1 1 udp 2122260223 abcdef.local 54321 typ host generation 0"
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn multi_publisher_trust_store_revokes_builtin_keys_and_enforces_ttl_on_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let builtin_key = ed25519_dalek::SigningKey::from_bytes(&[0x31u8; 32]);
+        let builtin_pub_hex = hex::encode(builtin_key.verifying_key().to_bytes());
+        let mut config = ADAConfig::default();
+        config.storage.data_dir = dir.path().to_string_lossy().to_string();
+        config.bridge.manifest_public_keys = vec![builtin_pub_hex.clone()];
+        let core = ADACore::with_identity(config, Arc::new(Identity::generate("Alice")))
+            .await
+            .unwrap();
+
+        // 1. Expired manifest must be rejected on import (TTL enforcement!).
+        let expired_payload = BridgeManifestPayload {
+            version: 1,
+            issued_at_ms: unix_now_ms().saturating_sub(120_000),
+            ttl_secs: 60,
+            max_attachment_bytes: Some(262_144),
+            supports_realtime_calls: true,
+            bridges: vec![crate::bridge::manifest::ManifestBridgeEntry {
+                id: "b1".into(),
+                address: "bridge.example.org".into(),
+                port: 443,
+                protocol: "websocket_tls".into(),
+                hostname: Some("bridge.example.org".into()),
+                insecure: false,
+                fingerprint_hex: hex::encode([0x22u8; 32]),
+                shared_secret_hex: None,
+                priority: 100,
+                is_active: true,
+                front_domain: None,
+                front_url: None,
+                wire_format: Some("json".into()),
+            }],
+        };
+        let expired_signed = expired_payload.to_signed(&builtin_key).unwrap();
+        let expired_json = serde_json::to_string(&expired_signed).unwrap();
+        assert!(core
+            .import_bridge_manifest_json(&expired_json, "manual", None)
+            .await
+            .is_err());
+
+        // 2. Valid fresh manifest imports cleanly.
+        let mut fresh_payload = expired_payload;
+        fresh_payload.issued_at_ms = unix_now_ms();
+        fresh_payload.ttl_secs = 3600;
+        let fresh_signed = fresh_payload.to_signed(&builtin_key).unwrap();
+        let fresh_json = serde_json::to_string(&fresh_signed).unwrap();
+        core.import_bridge_manifest_json(&fresh_json, "manual", None)
+            .await
+            .expect("fresh manifest should apply");
+        assert!(core.bridges.read().await.bridges().iter().any(|b| b.id == "b1"));
+
+        // 3. Author-Independence: revoking the compiled-in/builtin key removes it AND its bridges!
+        core.remove_trusted_manifest_publisher(&builtin_pub_hex)
+            .await
+            .expect("revoke builtin key");
+        assert!(!core.bridges.read().await.bridges().iter().any(|b| b.id == "b1"));
+        // Subsequent import signed by the revoked key is rejected!
+        assert!(core
+            .import_bridge_manifest_json(&fresh_json, "manual", None)
+            .await
+            .is_err());
+
+        // 4. SSRF / http:// URL validation rejects non-HTTPS & private hosts.
+        assert!(validate_manifest_fetch_url("http://evil.example.org/manifest.json").is_err());
+        assert!(validate_manifest_fetch_url("https://192.168.1.1/manifest.json").is_err());
+        assert!(validate_manifest_fetch_url("https://169.254.169.254/latest").is_err());
+        assert!(validate_manifest_fetch_url("https://bridges.community.org/manifest.json").is_ok());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -9505,16 +11778,785 @@ mod tests {
         assert!(found);
 
         // 4. Classical peer without PQ SPK reports false
-        let mut classical_bundle = bob.public_bundle();
+        let classical_peer = Identity::generate("Charlie");
+        let mut classical_bundle = classical_peer.public_bundle();
         classical_bundle.pq_spk_public = None;
         classical_bundle.pq_spk_signature = None;
-        let classical_peer = Identity::generate("Charlie");
-        classical_bundle.peer_id = classical_peer.peer_id.clone();
         core.add_contact(classical_bundle).expect("import classical");
         assert!(!core.is_post_quantum(&classical_peer.peer_id));
         let c_json: serde_json::Value =
             serde_json::from_str(&core.get_contact_security_json(&classical_peer.peer_id.to_base64())).expect("valid json");
         assert_eq!(c_json["is_post_quantum"], serde_json::Value::Bool(false));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dm_impersonation_and_invalid_x3dh_preserve_live_session_and_opk() {
+        let (alice, _dir_a) = core_with_contacts().await;
+        let (bob, _dir_b) = core_with_contacts().await;
+        let (mallory, _dir_m) = core_with_contacts().await;
+
+        alice.add_contact(bob.public_bundle()).expect("alice adds bob");
+        bob.add_contact(alice.public_bundle()).expect("bob adds alice");
+        mallory.add_contact(bob.public_bundle()).expect("mallory adds bob");
+
+        // 1. Establish a legitimate session Alice -> Bob
+        let (_, wire1_bytes) = alice
+            .prepare_text_message(bob.peer_id(), "legit 1".into(), None)
+            .await
+            .expect("alice prepares msg 1");
+        let WireEnvelope::Dm(wire1) = bincode::deserialize(&wire1_bytes).unwrap() else {
+            panic!("expected Dm envelope");
+        };
+        let opks_before = bob.prekeys.read().await.opk_count();
+        bob.receive_encrypted_wire(wire1.clone())
+            .await
+            .expect("legit X3DH must succeed");
+        let opks_after_legit = bob.prekeys.read().await.opk_count();
+        assert_eq!(opks_after_legit + 1, opks_before, "legit X3DH consumes 1 OPK");
+
+        // 2. Replaying wire1 MUST fail and MUST NOT reset Bob's live session
+        assert!(
+            bob.receive_encrypted_wire(wire1).await.is_err(),
+            "replayed X3DH handshake must be rejected"
+        );
+
+        // 3. Mallory crafts an X3DH packet claiming wire.sender = Alice, targeting an unused OPK of Bob
+        let (_, mallory_wire_bytes) = mallory
+            .prepare_text_message(bob.peer_id(), "spoof".into(), None)
+            .await
+            .expect("mallory prepares msg");
+        let WireEnvelope::Dm(mut spoof_wire) = bincode::deserialize(&mallory_wire_bytes).unwrap() else {
+            panic!("expected Dm envelope");
+        };
+        spoof_wire.sender = alice.peer_id().clone();
+        assert!(
+            bob.receive_encrypted_wire(spoof_wire).await.is_err(),
+            "cross-peer wire.sender impersonation must be rejected"
+        );
+        // OPK pool must remain untouched after rejected spoof
+        assert_eq!(
+            bob.prekeys.read().await.opk_count(),
+            opks_after_legit,
+            "rejected X3DH must NOT consume OPKs"
+        );
+
+        // 4. Legitimate follow-up message #2 from Alice still decrypts seamlessly!
+        let (_, wire2_bytes) = alice
+            .prepare_text_message(bob.peer_id(), "legit 2".into(), None)
+            .await
+            .expect("alice prepares msg 2");
+        let WireEnvelope::Dm(wire2) = bincode::deserialize(&wire2_bytes).unwrap() else {
+            panic!("expected Dm envelope");
+        };
+        bob.receive_encrypted_wire(wire2)
+            .await
+            .expect("live session must survive rejected X3DH attacks");
+        let conv = ConversationId::Direct(alice.peer_id().clone());
+        let msgs = bob.get_messages(&conv, 10);
+        assert_eq!(msgs.len(), 2, "only the 2 legitimate messages should be stored");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pq_contact_blocks_bundle_and_x3dh_downgrades() {
+        let (alice, _dir_a) = core_with_contacts().await;
+        let (bob, _dir_b) = core_with_contacts().await;
+
+        let bob_pq = bob.public_bundle();
+        alice.add_contact(bob_pq.clone()).expect("initial PQ import");
+
+        // Attempting to re-import Bob with PQ stripped must be rejected.
+        let mut downgraded_pq = bob_pq.clone();
+        downgraded_pq.pq_spk_public = None;
+        downgraded_pq.pq_spk_signature = None;
+        assert!(
+            alice.add_contact(downgraded_pq).is_err(),
+            "downgrading a PQ contact bundle to classical must be rejected"
+        );
+
+        // Attempting to re-import Bob with ik_signature stripped must be rejected.
+        let mut downgraded_ik = bob_pq.clone();
+        downgraded_ik.ik_signature = None;
+        assert!(
+            alice.add_contact(downgraded_ik).is_err(),
+            "downgrading an authenticated contact to unsigned IK must be rejected"
+        );
+
+        // Classical X3DH wire from a known PQ contact must be rejected on receive.
+        let mut alice_classical_bundle = alice.public_bundle();
+        alice_classical_bundle.pq_spk_public = None;
+        alice_classical_bundle.pq_spk_signature = None;
+        bob.add_contact(alice_classical_bundle)
+            .expect("bob adds classical bundle");
+        let (_, bob_classical_wire_bytes) = bob
+            .prepare_text_message(alice.peer_id(), "downgraded".into(), None)
+            .await
+            .expect("bob sends classical");
+        let WireEnvelope::Dm(bob_classical_wire) =
+            bincode::deserialize(&bob_classical_wire_bytes).unwrap()
+        else {
+            panic!("expected Dm envelope");
+        };
+        assert!(bob_classical_wire.pq_ciphertext.is_none());
+        assert!(
+            alice.receive_encrypted_wire(bob_classical_wire).await.is_err(),
+            "classical X3DH from a known PQ contact must be rejected"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn contact_card_v4_rejects_stripped_pq_and_tampered_bundle_sig() {
+        let (alice, _dir_a) = core_with_contacts().await;
+        let (bob, _dir_b) = core_with_contacts().await;
+
+        let card_json = bob.contact_card_json().expect("v4 card json");
+        let card: crate::pattern_auth::PatternContactCard =
+            crate::pattern_auth::parse_contact_card(&card_json).expect("parse v4 card");
+        assert_eq!(card.v, 4);
+        assert!(!card.bundle_sig.is_empty(), "v4 card must carry bundle_sig");
+        assert!(!card.pq_spk.is_empty(), "v4 card must carry pq_spk");
+
+        // Verify valid card via FFI
+        let handle = crate::ffi::AdaCoreHandle::for_test(alice.clone());
+        let c_valid = std::ffi::CString::new(card_json.clone()).unwrap();
+        let res_ok = unsafe {
+            crate::ffi::ada_add_contact_json(&handle as *const _, c_valid.as_ptr())
+        };
+        assert_eq!(res_ok, crate::ffi::AdaResult::Ok);
+
+        // Tamper OPK ID while leaving bundle_sig untouched -> must fail
+        let mut tampered_opk = card.clone();
+        tampered_opk.opk_id = "999999".to_string();
+        let c_tampered =
+            std::ffi::CString::new(serde_json::to_string(&tampered_opk).unwrap()).unwrap();
+        let res_tampered = unsafe {
+            crate::ffi::ada_add_contact_json(&handle as *const _, c_tampered.as_ptr())
+        };
+        assert_eq!(res_tampered, crate::ffi::AdaResult::InvalidArg);
+
+        // Strip PQ SPK from v4 card -> must fail
+        let mut stripped_pq = card.clone();
+        stripped_pq.pq_spk.clear();
+        stripped_pq.pq_spk_sig.clear();
+        let c_stripped =
+            std::ffi::CString::new(serde_json::to_string(&stripped_pq).unwrap()).unwrap();
+        let res_stripped = unsafe {
+            crate::ffi::ada_add_contact_json(&handle as *const _, c_stripped.as_ptr())
+        };
+        assert_eq!(res_stripped, crate::ffi::AdaResult::InvalidArg);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn spk_is_random_and_prekeys_persist_and_rotate_with_grace_window() {
+        // 1. Random SPK/PQ-SPK: importing the same IdentityExport standalone produces distinct random SPKs.
+        let id = Identity::generate("Bob");
+        let exp = id.export_secret();
+        let id_a = Identity::import_secret(crate::identity::IdentityExport {
+            signing_key_bytes: exp.signing_key_bytes,
+            dh_key_bytes: exp.dh_key_bytes,
+            display_name: exp.display_name.clone(),
+            spk_epoch: exp.spk_epoch,
+        })
+        .unwrap();
+        let id_b = Identity::import_secret(crate::identity::IdentityExport {
+            signing_key_bytes: exp.signing_key_bytes,
+            dh_key_bytes: exp.dh_key_bytes,
+            display_name: exp.display_name.clone(),
+            spk_epoch: exp.spk_epoch,
+        })
+        .unwrap();
+        assert_ne!(
+            id_a.spk_public(),
+            id_b.spk_public(),
+            "SPK must be randomly generated, not deterministically derived from signing_key"
+        );
+        assert_ne!(
+            id_a.pq_spk_public().0,
+            id_b.pq_spk_public().0,
+            "PQ-SPK must be randomly generated, not deterministically derived from signing_key"
+        );
+
+        // 2. Restart persistence + distinct OPK reservation per bundle share.
+        let dir = tempfile::tempdir().unwrap();
+        let bob_dir = dir.path().join("bob");
+        let mut cfg_b = ADAConfig::default();
+        cfg_b.storage.data_dir = bob_dir.to_string_lossy().into_owned();
+        cfg_b.network.stun_servers = vec![];
+
+        let bob_boot1 = ADACore::new(cfg_b.clone(), "Bob").await.unwrap();
+        bob_boot1.save_identity(b"test-pass").unwrap();
+        let bundle_1 = bob_boot1.public_bundle();
+        let bundle_2 = bob_boot1.public_bundle();
+        let bundle_pre_rot_eve = bob_boot1.public_bundle();
+        assert!(bundle_1.opk_id.is_some() && bundle_2.opk_id.is_some());
+        assert_ne!(
+            bundle_1.opk_id, bundle_2.opk_id,
+            "repeated public_bundle() calls must reserve distinct OPKs"
+        );
+        drop(bob_boot1);
+
+        // Restart Bob from the same data_dir — persisted random SPK/PQ-SPK and OPK pool must restore!
+        let bob_boot2 = ADACore::load(cfg_b, b"test-pass").await.unwrap();
+        assert_eq!(
+            bob_boot2.identity.spk_public(),
+            bundle_1.spk_public,
+            "persisted random SPK must survive restart"
+        );
+        assert_eq!(
+            bob_boot2.identity.pq_spk_public().0,
+            bundle_1.pq_spk_public.clone().unwrap(),
+            "persisted random PQ-SPK must survive restart"
+        );
+
+        // Alice encrypts using pre-restart bundle_1 (including its OPK) -> restarted Bob decrypts!
+        let (alice, _dir_a) = core_with_contacts().await;
+        alice.add_contact(bundle_1).unwrap();
+        let (_, w_alice_bytes) = alice
+            .prepare_text_message(bob_boot2.peer_id(), "after restart".into(), None)
+            .await
+            .unwrap();
+        let WireEnvelope::Dm(w_alice) = bincode::deserialize(&w_alice_bytes).unwrap() else {
+            panic!("expected Dm");
+        };
+        bob_boot2
+            .receive_encrypted_wire(w_alice)
+            .await
+            .expect("restarted Bob must decrypt X3DH using persisted SPK + OPK");
+
+        // 3. Rotate Bob's SPK/PQ-SPK -> grace window accepts pre-rotation bundle_2,
+        //    live SPK accepts post-rotation bundle_3!
+        let old_spk = bob_boot2.identity.spk_public();
+        let old_pq = bob_boot2.identity.pq_spk_public().0;
+        bob_boot2.force_rotate_spk().await.unwrap();
+        assert_ne!(bob_boot2.identity.spk_public(), old_spk);
+        assert_ne!(bob_boot2.identity.pq_spk_public().0, old_pq);
+        assert_eq!(bob_boot2.prekeys.read().await.grace_spk_count(), 1);
+
+        // Charlie uses pre-rotation bundle_2 -> succeeds via grace window!
+        let (charlie, _dir_c) = core_with_contacts().await;
+        charlie.add_contact(bundle_2).unwrap();
+        let (_, w_charlie_bytes) = charlie
+            .prepare_text_message(bob_boot2.peer_id(), "grace window ok".into(), None)
+            .await
+            .unwrap();
+        let WireEnvelope::Dm(w_charlie) = bincode::deserialize(&w_charlie_bytes).unwrap() else {
+            panic!("expected Dm");
+        };
+        bob_boot2
+            .receive_encrypted_wire(w_charlie)
+            .await
+            .expect("pre-rotation bundle must decrypt during grace window");
+
+        // Dave uses post-rotation bundle_3 -> succeeds via new live SPK/PQ-SPK!
+        let bundle_3 = bob_boot2.public_bundle();
+        let (dave, _dir_d) = core_with_contacts().await;
+        dave.add_contact(bundle_3).unwrap();
+        let (_, w_dave_bytes) = dave
+            .prepare_text_message(bob_boot2.peer_id(), "new spk ok".into(), None)
+            .await
+            .unwrap();
+        let WireEnvelope::Dm(w_dave) = bincode::deserialize(&w_dave_bytes).unwrap() else {
+            panic!("expected Dm");
+        };
+        bob_boot2
+            .receive_encrypted_wire(w_dave)
+            .await
+            .expect("post-rotation bundle must decrypt with new SPK");
+
+        // 4. After grace window is purged, Eve's stale pre-rotation bundle is rejected!
+        bob_boot2.prekeys.write().await.purge_grace_spks().unwrap();
+        let (eve, _dir_e) = core_with_contacts().await;
+        eve.add_contact(bundle_pre_rot_eve).unwrap();
+        let (_, w_eve_bytes) = eve
+            .prepare_text_message(bob_boot2.peer_id(), "expired grace".into(), None)
+            .await
+            .unwrap();
+        let WireEnvelope::Dm(w_eve) = bincode::deserialize(&w_eve_bytes).unwrap() else {
+            panic!("expected Dm");
+        };
+        assert!(
+            bob_boot2.receive_encrypted_wire(w_eve).await.is_err(),
+            "handshake encrypted to retired SPK must fail once grace window expires"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn group_persistence_kick_rotation_and_spoof_rejection() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg_a = ADAConfig::default();
+        cfg_a.storage.data_dir = dir.path().join("alice").to_string_lossy().into_owned();
+        cfg_a.network.stun_servers = vec![];
+        let mut cfg_b = ADAConfig::default();
+        cfg_b.storage.data_dir = dir.path().join("bob").to_string_lossy().into_owned();
+        cfg_b.network.stun_servers = vec![];
+        let (mallory, _dir_m) = core_with_contacts().await;
+
+        let alice = ADACore::new(cfg_a.clone(), "Alice").await.unwrap();
+        alice.save_identity(b"pass-a").unwrap();
+        let bob = ADACore::new(cfg_b.clone(), "Bob").await.unwrap();
+        bob.save_identity(b"pass-b").unwrap();
+
+        let (gid, _topic) = alice.create_group("Ops").await;
+        alice
+            .groups
+            .add_member(gid, bob.peer_id().clone(), "Bob".into(), alice.peer_id())
+            .unwrap();
+        let alice_dist = alice.groups.our_distribution(gid).unwrap();
+        let mut g_bob = crate::group::types::Group::new("Ops", alice.peer_id().clone());
+        g_bob.id = gid;
+        let bob_dist = bob.groups.join_group_and_init(g_bob.clone(), alice_dist.clone()).unwrap();
+        alice
+            .groups
+            .install_peer_key_authenticated(gid, bob.peer_id(), bob_dist, true)
+            .unwrap();
+
+        // Spoofed duplicate GroupInvite must NOT overwrite existing group
+        assert!(
+            bob.groups.join_group_and_init(g_bob, alice_dist.clone()).is_err(),
+            "existing group must not be overwritten by duplicate invite"
+        );
+
+        // Non-member Mallory cannot install a SenderKey into Alice's group
+        let mut mallory_sess = crate::group::sender_keys::SenderKeySession::new(gid);
+        let mallory_dist = mallory_sess.init_sender_key(mallory.peer_id().clone());
+        assert!(
+            alice
+                .groups
+                .install_peer_key_authenticated(gid, mallory.peer_id(), mallory_dist, true)
+                .is_err(),
+            "non-member SenderKeyDistribution must be rejected"
+        );
+
+        // Restart both Alice & Bob: persisted groups + SenderKey sessions must survive!
+        let alice_pid = alice.peer_id().clone();
+        let bob_pid = bob.peer_id().clone();
+        drop(alice);
+        drop(bob);
+
+        let alice2 = ADACore::load(cfg_a, b"pass-a").await.unwrap();
+        let bob2 = ADACore::load(cfg_b, b"pass-b").await.unwrap();
+        assert!(alice2.groups.is_member(&gid, &bob_pid));
+        assert!(bob2.groups.is_member(&gid, &alice_pid));
+
+        let skm = alice2
+            .groups
+            .encrypt_group_message(gid, b"after group restart")
+            .unwrap();
+        assert_eq!(
+            bob2.groups.decrypt_group_message(&skm).unwrap(),
+            b"after group restart"
+        );
+
+        // Kick Bob: Alice purges Bob's SenderKey and rotates to epoch 2.
+        let rotated = alice2
+            .groups
+            .remove_member(gid, &bob_pid, &alice_pid)
+            .unwrap();
+        assert_eq!(rotated.epoch, 2);
+        assert!(!alice2.groups.is_member(&gid, &bob_pid));
+
+        // Post-kick message from Alice cannot be decrypted by Bob using his old epoch-1 key!
+        let post_kick = alice2
+            .groups
+            .encrypt_group_message(gid, b"secret after kick")
+            .unwrap();
+        assert!(
+            bob2.groups.decrypt_group_message(&post_kick).is_err(),
+            "kicked member must not decrypt post-rotation group messages"
+        );
+
+        // Cleartext SenderKeyDistribution over gossip is rejected cleanly.
+        let bad_env = crate::network::gossip::GossipEnvelope::new_signed(
+            &alice2.identity,
+            gid,
+            crate::network::gossip::GossipPayload::SenderKeyDistribution {
+                sender_key_bytes: bincode::serialize(&rotated).unwrap(),
+                epoch: rotated.epoch,
+            },
+        )
+        .unwrap();
+        bob2.handle_gossip_envelope(bad_env).await;
+        // Bob still cannot decrypt post_kick because gossip SKD was rejected!
+        assert!(
+            bob2.groups.decrypt_group_message(&post_kick).is_err(),
+            "cleartext gossip SenderKeyDistribution must be ignored"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn call_manager_blocks_third_party_hijack_and_hangup() {
+        let (alice, _dir_a) = core_with_contacts().await;
+        let bob = Identity::generate("Bob");
+        let mallory = Identity::generate("Mallory");
+
+        let valid_sdp = "v=0\r\no=ada 0 0 IN IP4 0.0.0.0\r\ns=ADA Call\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\n".to_string();
+        let (call_id, _) = alice
+            .call_mgr
+            .initiate_call(bob.peer_id.clone(), valid_sdp.clone(), false)
+            .await
+            .unwrap();
+
+        // Mallory tries to hijack Answer, ICE, and Hangup for Alice<->Bob call
+        assert!(
+            alice
+                .call_mgr
+                .set_remote_sdp_from_peer(call_id, &mallory.peer_id, valid_sdp.clone())
+                .await
+                .is_err(),
+            "third-party Answer SDP must be rejected"
+        );
+        assert!(
+            alice
+                .call_mgr
+                .hangup_from_peer(call_id, &mallory.peer_id)
+                .await
+                .is_err(),
+            "third-party Hangup must be rejected"
+        );
+        assert!(
+            !alice.call_mgr.verify_call_peer(call_id, &mallory.peer_id).await,
+            "verify_call_peer must return false for third party"
+        );
+        // Call with Bob is STILL active/ringing!
+        assert!(alice.call_mgr.active_calls().await.contains(&call_id));
+
+        // Legitimate Bob Answer and Hangup succeed!
+        alice
+            .call_mgr
+            .set_remote_sdp_from_peer(call_id, &bob.peer_id, valid_sdp)
+            .await
+            .expect("legitimate peer Answer must succeed");
+        let ended = alice
+            .call_mgr
+            .hangup_from_peer(call_id, &bob.peer_id)
+            .await
+            .expect("legitimate peer Hangup must succeed");
+        assert!(ended.is_some());
+        assert!(alice.call_mgr.active_calls().await.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sync_response_rejects_forged_messages_and_unauthorized_edits() {
+        let (alice, _dir_a) = core_with_contacts().await;
+        let (bob, _dir_b) = core_with_contacts().await;
+        let (charlie, _dir_c) = core_with_contacts().await;
+
+        let conv = ConversationId::Direct(bob.peer_id().clone());
+        // Seed one legitimate Alice-authored message in Alice's history
+        let mut alice_orig = Message::new(
+            alice.peer_id().clone(),
+            Some(bob.peer_id().clone()),
+            MessageKind::Text("Alice original".into()),
+        );
+        alice_orig.signature = alice.identity.sign(&alice_orig.bytes_to_sign());
+        let alice_orig_id = alice_orig.id;
+        alice
+            .messages
+            .save_message_with_unread(&conv, alice_orig, false)
+            .unwrap();
+
+        // 1. Unsigned message claiming to be from Alice (history fabrication!)
+        let forged_from_alice = Message::new(
+            alice.peer_id().clone(),
+            Some(bob.peer_id().clone()),
+            MessageKind::Text("I never said this!".into()),
+        );
+
+        // 2. Validly signed message by Charlie smuggled in Bob's SyncResponse
+        let mut charlie_msg = Message::new(
+            charlie.peer_id().clone(),
+            Some(alice.peer_id().clone()),
+            MessageKind::Text("Impersonating Charlie".into()),
+        );
+        charlie_msg.signature = charlie.identity.sign(&charlie_msg.bytes_to_sign());
+
+        // 3. Validly signed Edit by Bob attempting to overwrite Alice's message!
+        let mut spoofed_edit = Message::new(
+            bob.peer_id().clone(),
+            Some(alice.peer_id().clone()),
+            MessageKind::Edit {
+                target_msg_id: alice_orig_id,
+                new_text: "Tampered Alice text".into(),
+            },
+        );
+        spoofed_edit.signature = bob.identity.sign(&spoofed_edit.bytes_to_sign());
+
+        // 4. Legitimate signed message from Bob -> should be the ONLY one inserted!
+        let mut legit_bob = Message::new(
+            bob.peer_id().clone(),
+            Some(alice.peer_id().clone()),
+            MessageKind::Text("Genuine Bob message".into()),
+        );
+        legit_bob.signature = bob.identity.sign(&legit_bob.bytes_to_sign());
+        let legit_bob_id = legit_bob.id;
+
+        let applied = alice
+            .apply_sync_response_from_peer(
+                bob.peer_id(),
+                vec![forged_from_alice, charlie_msg, spoofed_edit, legit_bob],
+            )
+            .await;
+        assert_eq!(applied, 1, "only the 1 authentic signed message should be applied");
+        assert!(alice.messages.get_message_by_id(&legit_bob_id).is_some());
+        let stored = alice.messages.get_messages(&conv, None, 20);
+        assert_eq!(stored.len(), 2, "Alice original + genuine Bob message only");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn transfer_rejects_oom_size_and_unauthorized_chunk_requests() {
+        let (mgr, _rx) = crate::transfer::TransferManager::new();
+        let bob = Identity::generate("Bob");
+        let mallory = Identity::generate("Mallory");
+
+        // 1. OOM attack: file_size = u64::MAX with chunk_count = 1 must be rejected cleanly
+        let evil_meta = crate::transfer::TransferMeta {
+            id: [7u8; 16],
+            peer: bob.peer_id.clone(),
+            file_name: "bomb.bin".into(),
+            file_size: u64::MAX,
+            mime_type: "application/octet-stream".into(),
+            checksum: [0u8; 32],
+            encryption_key: [1u8; 32],
+            chunk_count: 1,
+            chunk_size: crate::CHUNK_SIZE as u32,
+            is_outbound: false,
+        };
+        assert!(
+            mgr.accept_transfer(evil_meta).await.is_err(),
+            "oversized file_size transfer must be rejected before allocation"
+        );
+
+        // 2. Outbound transfer owned by Bob: Mallory's ChunkRequest must be rejected!
+        let meta = mgr
+            .send_file(
+                bob.peer_id.clone(),
+                std::path::Path::new("secret.txt"),
+                "text/plain".into(),
+                b"top secret payload".to_vec(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            mgr.outbound_chunk_for_peer(&meta.id, &mallory.peer_id, 0)
+                .await
+                .is_err(),
+            "non-recipient peer must not fetch outbound chunks"
+        );
+        let legit_chunk = mgr
+            .outbound_chunk_for_peer(&meta.id, &bob.peer_id, 0)
+            .await
+            .unwrap();
+        assert!(legit_chunk.is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn blob_e2ee_streaming_roundtrip_and_tamper_rejection() {
+        let key = crate::crypto::symmetric::generate_key();
+        let payload = vec![0x5Au8; 150_000]; // spans 3 x 64 KiB chunks
+
+        let (mut ct, _ct_hash, pt_hash) =
+            crate::network::iroh_transport::encrypt_blob_bytes(&payload, &key).unwrap();
+        assert!(ct.starts_with(crate::network::iroh_transport::BLOB_E2EE_MAGIC));
+        assert_ne!(&ct[..], &payload[..]);
+
+        let dec =
+            crate::network::iroh_transport::decrypt_blob_bytes(&ct, &key, &pt_hash).unwrap();
+        assert_eq!(dec, payload);
+
+        // Wrong key must fail
+        let wrong_key = crate::crypto::symmetric::generate_key();
+        assert!(
+            crate::network::iroh_transport::decrypt_blob_bytes(&ct, &wrong_key, &pt_hash).is_err()
+        );
+
+        // Truncated ciphertext (dropping last chunk) must fail due to is_final AAD binding
+        let truncated = &ct[..ct.len() - 40];
+        assert!(
+            crate::network::iroh_transport::decrypt_blob_bytes(truncated, &key, &pt_hash).is_err()
+        );
+
+        // Tampered ciphertext byte must fail Poly1305 verification
+        ct[40] ^= 0x01;
+        assert!(crate::network::iroh_transport::decrypt_blob_bytes(&ct, &key, &pt_hash).is_err());
+
+        // File streaming encrypt/decrypt roundtrip
+        let dir = tempfile::tempdir().unwrap();
+        let src_file = dir.path().join("plain.bin");
+        let enc_file = dir.path().join("enc.bin");
+        let dec_file = dir.path().join("dec.bin");
+        tokio::fs::write(&src_file, &payload).await.unwrap();
+        let (_f_ct_hash, f_pt_hash, _f_ct_len) =
+            crate::network::iroh_transport::encrypt_blob_file_streaming(&src_file, &enc_file, &key)
+                .await
+                .unwrap();
+        assert_eq!(f_pt_hash, pt_hash);
+        crate::network::iroh_transport::decrypt_blob_file_streaming(
+            &enc_file, &dec_file, &key, &f_pt_hash,
+        )
+        .await
+        .unwrap();
+        assert_eq!(tokio::fs::read(&dec_file).await.unwrap(), payload);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn offgrid_mesh_beacon_v2_dtn_and_no_ack_reflection() {
+        use crate::network::mesh_radio::{compute_short_id, CompactFrame, FrameType, RadioTransportKind};
+
+        let (alice, _dir_a) = core_with_contacts().await;
+        let (bob, _dir_b) = core_with_contacts().await;
+
+        let alice_bundle = alice.public_bundle();
+        let bob_bundle = bob.public_bundle();
+        alice.add_contact(bob_bundle).unwrap();
+        bob.add_contact(alice_bundle).unwrap();
+
+        // 1. Offline send queues a DTN bundle in Alice's mesh_radio_router
+        let msg = Message::new(
+            alice.peer_id().clone(),
+            Some(bob.peer_id().clone()),
+            MessageKind::Text("Off-grid DTN hello!".into()),
+        );
+        let (peer, wire_bytes, msg_id) = alice.prepare_message(msg).await.unwrap();
+        let outcome = alice
+            .route_wire_with_policy(&peer, msg_id, wire_bytes.clone(), DeliveryClass::DirectMessage, true)
+            .await
+            .unwrap();
+        assert_eq!(outcome.route, TransportRoute::OfflineQueue);
+
+        // 2. Spoofed/unauthenticated DataConfirm from unknown or bogus payload MUST NOT produce an ACK
+        let bogus_frame = CompactFrame {
+            version: 1,
+            frame_type: FrameType::DataConfirm,
+            sender_short_id: compute_short_id(&bob.peer_id().0),
+            recipient_short_id: compute_short_id(&alice.peer_id().0),
+            msg_id: 555,
+            frag_index: 0,
+            frag_total: 1,
+            ttl: 2,
+            payload: bytes::Bytes::from_static(b"not-valid-wire-envelope"),
+        };
+        let reflected = alice
+            .handle_incoming_radio_frame(
+                &bogus_frame.encode(),
+                RadioTransportKind::LanMulticast,
+                "192.168.1.99".into(),
+                -50,
+            )
+            .await
+            .unwrap();
+        assert!(reflected.is_none(), "unauthenticated garbage payload must never trigger an ACK");
+
+        // 3. Signed BeaconV2 from Bob authenticates Bob, registers route, and flushes DTN via SendViaLocalMesh
+        let bob_beacon = bob.generate_mesh_beacon();
+        assert!(
+            !bob_beacon.windows(32).any(|w| w == bob.peer_id().0),
+            "beacon must never expose raw 32-byte PeerId"
+        );
+        alice
+            .handle_incoming_radio_frame(
+                &bob_beacon,
+                RadioTransportKind::LanMulticast,
+                "192.168.1.42".into(),
+                -55,
+            )
+            .await
+            .unwrap();
+
+        let routes_json = alice.list_mesh_radio_routes_json();
+        assert!(routes_json.contains(&bob.peer_id().to_base64()));
+        assert!(routes_json.contains("192.168.1.42"));
+
+        // 4. Alice prepares fragments -> Bob receives them and generates an authenticated ACK -> Alice purges DTN
+        let alice_beacon = alice.generate_mesh_beacon();
+        bob.handle_incoming_radio_frame(
+            &alice_beacon,
+            RadioTransportKind::LanMulticast,
+            "192.168.1.10".into(),
+            -55,
+        )
+        .await
+        .unwrap();
+
+        let frames = alice
+            .prepare_mesh_radio_frames(
+                bob.peer_id(),
+                &wire_bytes,
+                Some(RadioTransportKind::LanMulticast),
+                true,
+            )
+            .unwrap();
+        assert!(!frames.is_empty());
+
+        let mut ack_from_bob = None;
+        for f in frames {
+            if let Some(ack) = bob
+                .handle_incoming_radio_frame(
+                    &f,
+                    RadioTransportKind::LanMulticast,
+                    "192.168.1.10".into(),
+                    -55,
+                )
+                .await
+                .unwrap()
+            {
+                ack_from_bob = Some(ack);
+            }
+        }
+        let ack_bytes = ack_from_bob.expect("Bob must ACK authentic E2EE mesh payload");
+        alice
+            .handle_incoming_radio_frame(
+                &ack_bytes,
+                RadioTransportKind::LanMulticast,
+                "192.168.1.42".into(),
+                -55,
+            )
+            .await
+            .unwrap();
+
+        // DTN queue for Bob must now be permanently empty (deleted from RAM and SQLite)
+        assert!(alice.mesh_radio_router().drain_dtn(&bob.peer_id().0).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn call_unavailable_logs_and_emits_explicit_event_and_sla_differs() {
+        let (alice, _dir_a) = core_with_contacts().await;
+        let (bob, _dir_b) = core_with_contacts().await;
+        alice.add_contact(bob.public_bundle()).unwrap();
+
+        // Separate retry SLAs: Invite vs Answer vs ICE vs Hangup
+        let invite_delays = ADACore::call_signal_retry_delays_ms("call invite", 8);
+        let ice_delays = ADACore::call_signal_retry_delays_ms("ice candidate", 2);
+        let hangup_delays = ADACore::call_signal_retry_delays_ms("call hangup", 3);
+        assert_eq!(invite_delays.len(), 7);
+        assert_eq!(ice_delays, vec![400]);
+        assert_eq!(hangup_delays, vec![250, 500]);
+
+        // In relay_only without a live bridge listener, calling Bob must emit CallUnavailable and log "unavailable"
+        alice.set_relay_only(true);
+        let err = alice
+            .call_audio(bob.peer_id().clone(), "v=0\r\n".into())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("unavailable"));
+
+        let mut saw_unavailable = false;
+        for _ in 0..8 {
+            match alice.poll_event(50).await {
+                Some(ADAEvent::CallUnavailable { peer, reason, .. }) if peer == *bob.peer_id() => {
+                    assert_eq!(reason, "live_bridge_required");
+                    saw_unavailable = true;
+                    break;
+                }
+                Some(_) => continue,
+                None => break,
+            }
+        }
+        assert!(saw_unavailable, "expected explicit ADAEvent::CallUnavailable");
+
+        let log_json = alice.get_call_history_json(10).await;
+        assert!(
+            log_json.contains("\"unavailable\""),
+            "call_log must persist unavailable reason: {log_json}"
+        );
     }
 }
 
@@ -9526,6 +12568,7 @@ impl ADACore {
             tracing::warn!("ice restart offer suppressed: realtime route unavailable");
             return;
         }
+        self.record_local_sdp_ice_creds(&peer, &offer_sdp);
         let kind = MessageKind::Call(crate::messaging::types::CallEvent::IceRestartOffer {
             call_id,
             offer_sdp: offer_sdp.clone(),
@@ -9539,7 +12582,7 @@ impl ADACore {
             }
         };
         let _ = self
-            .send_live_call_signal(&peer_id, call_id, wire_bytes, "ice restart offer", 5, false)
+            .send_live_call_signal(&peer_id, call_id, wire_bytes, "ice restart offer", 4, false)
             .await;
     }
 

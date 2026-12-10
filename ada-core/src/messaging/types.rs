@@ -152,6 +152,31 @@ pub enum MessageKind {
         #[serde(default)]
         next_cursor_before_ts: Option<u64>,
     },
+    /// Per-transfer symmetric encryption key for an Iroh Blob (`BlobRef`),
+    /// delivered inside an E2EE DM alongside `BlobRef`.
+    BlobKey {
+        /// Ciphertext blake3 hash matching `BlobRef.hash`
+        hash: [u8; 32],
+        /// Fresh random 32-byte XChaCha20-Poly1305 key for streaming decryption
+        key: [u8; 32],
+        /// Expected blake3 hash of the decrypted plaintext payload
+        plaintext_hash: [u8; 32],
+    },
+    /// Anti-Deanon IP Shield v2: E2EE mutual-consent signal for an *ephemeral*
+    /// Direct P2P grant (Circuit B), scoped to a single call / file transfer.
+    ///
+    /// `ready == true` carries the sender's ephemeral Circuit-B `NodeId` (never the
+    /// long-term `PeerId`, never an IP address) and its Circuit-B home relay.
+    /// `ready == false` declines or revokes the session.
+    ///
+    /// Appended at the END of the enum to keep bincode layout of all existing
+    /// variants unchanged.
+    DirectP2pSignal {
+        session_id: [u8; 16],
+        ready: bool,
+        direct_node_id: Option<[u8; 32]>,
+        relay_url: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -229,7 +254,7 @@ impl Message {
             group_id: None,
             timestamp: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
+                .unwrap_or_default()
                 .as_secs(),
             kind,
             signature: vec![],
@@ -268,7 +293,7 @@ impl Message {
             group_id: Some(group_id),
             timestamp: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
+                .unwrap_or_default()
                 .as_secs(),
             kind,
             signature: vec![],

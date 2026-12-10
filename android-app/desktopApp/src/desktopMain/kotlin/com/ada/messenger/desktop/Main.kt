@@ -18,9 +18,12 @@ import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.window.WindowDraggableArea
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -39,13 +42,24 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Notification
+import androidx.compose.ui.window.Tray
 import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.WindowScope
 import androidx.compose.ui.window.application
+import androidx.compose.ui.window.rememberTrayState
 import androidx.compose.ui.window.rememberWindowState
+import com.ada.messenger.desktop.core.DesktopAdaCore
 import com.ada.messenger.desktop.core.DesktopFileDialogs
 import com.ada.messenger.desktop.core.DesktopSessionController
 import java.awt.Frame
+import java.awt.datatransfer.DataFlavor
+import java.awt.dnd.DnDConstants
+import java.awt.dnd.DropTarget
+import java.awt.dnd.DropTargetAdapter
+import java.awt.dnd.DropTargetDropEvent
+import java.awt.event.WindowStateListener
+import java.io.File
 
 fun main() = application {
     val controller = remember { DesktopSessionController() }
@@ -54,20 +68,82 @@ fun main() = application {
     val incomingCall = state.incomingCall
     val incomingCallId = incomingCall?.callId
     val activeVideoCall = state.activeCalls.firstOrNull {
-        it.hasVideo && it.groupId == null && it.callId != incomingCallId
+        it.hasVideo && it.callId != incomingCallId
     }
     val activeAudioCall = state.activeCalls.firstOrNull {
-        !it.hasVideo && it.groupId == null && it.callId != incomingCallId
+        !it.hasVideo && it.callId != incomingCallId
     }
-    val closeWindow = {
+    var windowVisible by remember { mutableStateOf(true) }
+    var windowFocused by remember { mutableStateOf(true) }
+    val trayState = rememberTrayState()
+    val quitApplication = {
         controller.close()
         exitApplication()
+    }
+    val closeWindow = {
+        if (state.minimizeToTrayOnClose && state.initialized) {
+            windowVisible = false
+            windowFocused = false
+        } else {
+            quitApplication()
+        }
     }
     val windowState = rememberWindowState(width = 1280.dp, height = 860.dp)
     val windowIcon = rememberVectorPainter(AdaDesktopLogoVector)
 
+    val trayTooltip = when {
+        !state.initialized -> "ADA Desktop — заблокирован"
+        state.bridgeStatus?.irohReady == true -> "ADA Desktop — подключён (P2P)"
+        state.bridgeStatus?.bridgeListenerConnected == true -> "ADA Desktop — подключён (мост)"
+        else -> "ADA Desktop — ожидание сети"
+    }
+
+    LaunchedEffect(Unit) {
+        controller.onDesktopNotification = { title, body ->
+            if (!windowVisible || !windowFocused) {
+                runCatching {
+                    trayState.sendNotification(Notification(title, body, Notification.Type.Info))
+                }
+            }
+        }
+    }
+
+    Tray(
+        state = trayState,
+        icon = windowIcon,
+        tooltip = trayTooltip,
+        onAction = {
+            windowVisible = true
+            windowFocused = true
+        },
+        menu = {
+            Item(
+                text = if (windowVisible) "Свернуть в трей" else "Открыть ADA",
+                onClick = {
+                    windowVisible = !windowVisible
+                    if (windowVisible) windowFocused = true
+                },
+            )
+            if (state.initialized) {
+                Item(
+                    text = "Заблокировать / Выйти",
+                    onClick = {
+                        controller.logout()
+                        windowVisible = true
+                    },
+                )
+            }
+            Separator()
+            Item(
+                text = "Закрыть полностью",
+                onClick = quitApplication,
+            )
+        },
+    )
+
     Window(
         onCloseRequest = closeWindow,
+        visible = windowVisible,
         title = "ADA Desktop",
         state = windowState,
         undecorated = true,
@@ -76,7 +152,60 @@ fun main() = application {
         DisposableEffect(Unit) {
             // Prevent content clipping on narrow windows
             window.minimumSize = java.awt.Dimension(540, 400)
-            onDispose { controller.close() }
+            // Stage 2.3: Apply Windows SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) on window startup
+            DesktopAdaCore.windowsSetCaptureProtection(!controller.state.value.allowScreenshots)
+            // Stage 2.2: Lock session automatically when window is minimized (lock-on-minimize)
+            val minimizeListener = WindowStateListener { event ->
+                val isIconified = (event.newState and Frame.ICONIFIED) != 0
+                val current = controller.state.value
+                if (isIconified && current.initialized && current.lockOnMinimize && !current.isCleanMode) {
+                    controller.logout()
+                }
+            }
+            val focusListener = object : java.awt.event.WindowFocusListener {
+                override fun windowGainedFocus(e: java.awt.event.WindowEvent?) { windowFocused = true }
+                override fun windowLostFocus(e: java.awt.event.WindowEvent?) { windowFocused = false }
+            }
+            // Stage 5: Native Drag-and-Drop files directly onto the chat window
+            val previousDropTarget = window.dropTarget
+            window.dropTarget = DropTarget(
+                window,
+                DnDConstants.ACTION_COPY,
+                object : DropTargetAdapter() {
+                    override fun drop(dtde: DropTargetDropEvent) {
+                        runCatching {
+                            if (dtde.isDataFlavorSupported(DataFlavor.javaFileListFlavor)) {
+                                dtde.acceptDrop(DnDConstants.ACTION_COPY)
+                                @Suppress("UNCHECKED_CAST")
+                                val files = dtde.transferable.getTransferData(DataFlavor.javaFileListFlavor) as? List<File>
+                                files?.forEach { file ->
+                                    if (file.isFile) {
+                                        controller.sendAttachmentFromPath(file.absolutePath)
+                                    }
+                                }
+                                dtde.dropComplete(true)
+                            } else {
+                                dtde.rejectDrop()
+                            }
+                        }.onFailure {
+                            runCatching { dtde.dropComplete(false) }
+                        }
+                    }
+                },
+                true,
+            )
+            window.addWindowStateListener(minimizeListener)
+            window.addWindowFocusListener(focusListener)
+            onDispose {
+                window.dropTarget = previousDropTarget
+                window.removeWindowStateListener(minimizeListener)
+                window.removeWindowFocusListener(focusListener)
+                controller.close()
+            }
+        }
+
+        LaunchedEffect(state.allowScreenshots) {
+            DesktopAdaCore.windowsSetCaptureProtection(!state.allowScreenshots)
         }
 
         Column(modifier = Modifier.fillMaxSize()) {
@@ -140,18 +269,61 @@ fun main() = application {
                     onSetConnectionProfile = controller::setConnectionProfile,
                     onSetRelayOnly = controller::setRelayOnly,
                     onAddRelayNode = controller::addRelayNode,
+                    onRemoveRelayNode = controller::removeRelayNode,
+                    onSetUseDefaultRelays = controller::setUseDefaultRelays,
+                    onSaveTurnSettings = controller::saveTurnSettings,
+                    onSetPeerDirectP2pPolicy = controller::setPeerDirectP2pPolicy,
+                    onMarkContactVerified = controller::markContactVerified,
+                    onClearContactVerified = controller::clearContactVerified,
+                    onAcceptContactKeyChange = controller::acceptContactKeyChange,
+                    onRejectContactKeyChange = controller::rejectContactKeyChange,
+                    onVerifySafetyNumberFromQrImage = { peerId ->
+                        val path = DesktopFileDialogs.pickImageFile("Выберите QR кода безопасности")
+                        if (path == null) {
+                            null
+                        } else {
+                            controller.verifySafetyNumberFromQrImage(peerId, path)
+                        }
+                    },
+                    onAddTrustedManifestPublisher = controller::addTrustedManifestPublisher,
+                    onRemoveTrustedManifestPublisher = controller::removeTrustedManifestPublisher,
+                    onConfirmPendingManifestImport = controller::confirmPendingManifestImport,
+                    onDismissPendingManifestImport = controller::dismissPendingManifestImport,
                     onSetThemeMode = controller::setThemeMode,
                     onSetPin = controller::enablePinFromSession,
-                    onChangePin = controller::changePinFromSession,
+                    onSetPinBundle = controller::enablePinBundleFromSession,
+                    onChangePin = { cur, next -> controller.changePinFromSession(cur, next) },
+                    onChangePinBundle = controller::changePinFromSession,
                     onDisablePin = controller::disablePinFromSession,
                     onRequestIdentityExportPreview = controller::requestIdentityExportPreview,
                     onClearIdentityExportPreview = controller::clearIdentityExportPreview,
                     onExportIdentityToFile = {
                         DesktopFileDialogs.pickSaveTextFile(
-                            title = "Export ADA identity backup",
-                            suggestedFileName = "ada-identity-export.json",
+                            title = "Export ADA Recovery Bundle",
+                            suggestedFileName = "ada-recovery-backup.adarec",
+                            description = "ADA Encrypted Recovery Bundle (*.adarec)",
+                            extensions = arrayOf("adarec"),
                         )?.let(controller::exportIdentityBackupToFile)
                     },
+                    onExportRecoveryBundle = { password ->
+                        val dest = DesktopFileDialogs.pickSaveTextFile(
+                            title = "Сохранить зашифрованный Recovery Bundle",
+                            suggestedFileName = "ada-recovery-backup.adarec",
+                            description = "ADA Encrypted Recovery Bundle (*.adarec)",
+                            extensions = arrayOf("adarec"),
+                        )
+                        if (dest == null) {
+                            "Сохранение отменено."
+                        } else {
+                            controller.exportEncryptedRecoveryBundle(dest, password)
+                        }
+                    },
+                    onSetAllowScreenshots = controller::setAllowScreenshots,
+                    onSetLockOnMinimize = controller::setLockOnMinimize,
+                    onSetSyncServerPort = controller::setSyncServerPort,
+                    onSetWipeOnMaxPinFailures = controller::setWipeOnMaxPinFailures,
+                    onSetPatternRecheckDays = controller::setPatternRecheckIntervalDays,
+                    onSetP2pRadioEnabled = controller::setP2pRadioEnabled,
                     onOpenDataDirectory = controller::openDataDirectory,
                     onOpenLogFile = controller::openLogFile,
                     onRefreshWorkspace = controller::refreshWorkspace,
@@ -186,6 +358,26 @@ fun main() = application {
                     onSnapshotPatternSet = controller::createFromSnapshotWithPattern,
                     onNewUser = controller::createNewUser,
                     onCreateGroup = controller::createGroup,
+                    onStartReply = controller::startReply,
+                    onStartEdit = controller::startEdit,
+                    onCancelReplyOrEdit = controller::cancelReplyOrEdit,
+                    onSendReaction = controller::sendReaction,
+                    onSearchConversations = controller::searchConversations,
+                    onInviteToGroup = controller::inviteToGroup,
+                    onRemoveGroupMember = controller::removeGroupMember,
+                    onLeaveGroup = controller::leaveGroup,
+                    onSetMinimizeToTrayOnClose = controller::setMinimizeToTrayOnClose,
+                    onSetHideNotificationPreview = controller::setHideNotificationPreview,
+                    onProbeSmartNodeInput = controller::probeSmartNodeInput,
+                    onClearNodeProbeResult = controller::clearNodeProbeResult,
+                    onSmartAddNodeInput = controller::smartAddNodeInput,
+                    onPickSmartNodeQrImage = {
+                        DesktopFileDialogs.pickImageFile("Выберите QR-код узла или связки")
+                            ?.let(controller::importSmartNodeFromQrImage)
+                    },
+                    onApplyPendingNodeBundle = controller::applyPendingNodeBundle,
+                    onDismissPendingNodeBundle = controller::dismissPendingNodeBundle,
+                    onExportNodeBundleUri = controller::exportNodeBundleUri,
                 )
 
                 DesktopVideoCallOverlay(
@@ -194,11 +386,17 @@ fun main() = application {
                     onSetLocalAudioEnabled = controller::setLocalAudioEnabled,
                     onSetLocalVideoEnabled = controller::setLocalVideoEnabled,
                     onCycleAudioOutput = controller::cycleAudioOutputDevice,
+                    onCycleAudioInput = controller::cycleAudioInputDevice,
                     onCycleVideoDevice = controller::cycleVideoDevice,
                     onToggleScreenShare = controller::toggleScreenShare,
                     onHangup = {
                         activeVideoCall?.let { call ->
-                            controller.hangupActiveCall(call.callId, call.peerId)
+                            val sessionId = call.callSessionId
+                            if (!sessionId.isNullOrBlank()) {
+                                controller.hangupGroupCall(sessionId)
+                            } else {
+                                controller.hangupActiveCall(call.callId, call.peerId)
+                            }
                         }
                     },
                 )
@@ -208,9 +406,15 @@ fun main() = application {
                     audioState = videoCallState,
                     onSetLocalAudioEnabled = controller::setLocalAudioEnabled,
                     onCycleAudioOutput = controller::cycleAudioOutputDevice,
+                    onCycleAudioInput = controller::cycleAudioInputDevice,
                     onHangup = {
                         activeAudioCall?.let { call ->
-                            controller.hangupActiveCall(call.callId, call.peerId)
+                            val sessionId = call.callSessionId
+                            if (!sessionId.isNullOrBlank()) {
+                                controller.hangupGroupCall(sessionId)
+                            } else {
+                                controller.hangupActiveCall(call.callId, call.peerId)
+                            }
                         }
                     },
                 )

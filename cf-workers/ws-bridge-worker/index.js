@@ -1,17 +1,40 @@
 // Cloudflare Worker front door for an existing ADA bridge origin.
-// This variant hides the origin behind Cloudflare and gives the client a
-// censorship-resistant WebSocket endpoint, but it does not eliminate the
-// backend server. A true serverless bridge would need Durable Objects plus a
-// JavaScript/Wasm implementation of the bridge bincode/auth protocol.
+// Any user or community can deploy this worker on their own Cloudflare account
+// to front their own ada-bridge-node origin without any author infrastructure.
 //
 // Required Cloudflare Worker environment variables (set in wrangler.toml secrets):
 //   BRIDGE_ORIGIN — absolute HTTPS URL of the backend bridge (e.g. https://bridge.example.com)
-//   BRIDGE_TOKEN  — pre-shared secret that clients must provide in the
+//   BRIDGE_TOKEN  — MANDATORY pre-shared secret that clients must provide in the
 //                   Authorization header as "Bearer <BRIDGE_TOKEN>".
-//                   Set to "" to disable token auth (NOT recommended for production).
+//                   Fail-closed: empty/unset BRIDGE_TOKEN refuses all traffic.
 //   BRIDGE_PATH   — (optional) path to proxy; defaults to /ada
 
 const DEFAULT_BRIDGE_PATH = "/ada";
+const encoder = new TextEncoder();
+
+const ALLOWED_UPGRADE_HEADERS = [
+  "upgrade",
+  "connection",
+  "sec-websocket-key",
+  "sec-websocket-version",
+  "sec-websocket-protocol",
+  "sec-websocket-extensions",
+  "user-agent",
+];
+
+function constantTimeEqual(a, b) {
+  if (typeof a !== "string" || typeof b !== "string") {
+    return false;
+  }
+  const ab = encoder.encode(a);
+  const bb = encoder.encode(b);
+  const maxLen = Math.max(ab.length, bb.length);
+  let diff = ab.length ^ bb.length;
+  for (let i = 0; i < maxLen; i += 1) {
+    diff |= (ab[i] ?? 0) ^ (bb[i] ?? 0);
+  }
+  return diff === 0;
+}
 
 function websocketUpgradeRequested(request) {
   const upgrade = request.headers.get("Upgrade");
@@ -19,11 +42,20 @@ function websocketUpgradeRequested(request) {
 }
 
 function buildProxyRequest(request, targetUrl) {
-  const headers = new Headers(request.headers);
+  // Strict header allowlist: never forward cookies, Authorization, X-Forwarded-*,
+  // CF-*, or arbitrary client headers to the origin.
+  const headers = new Headers();
   headers.set("Host", targetUrl.host);
-  // Strip the client-facing Authorization header so the bridge token is not
-  // forwarded to the origin — the origin uses its own auth scheme.
-  headers.delete("Authorization");
+  for (const name of ALLOWED_UPGRADE_HEADERS) {
+    const val = request.headers.get(name);
+    if (val !== null) {
+      headers.set(name, val);
+    }
+  }
+  const peerHint = (request.headers.get("X-Ada-Peer") || "").trim().toLowerCase();
+  if (/^[0-9a-f]{64}$/.test(peerHint)) {
+    headers.set("X-Ada-Peer", peerHint);
+  }
 
   return new Request(targetUrl.toString(), {
     method: request.method,
@@ -42,21 +74,18 @@ export default {
       });
     }
 
-    // ── СРЕД-19: Pre-shared-secret authentication ─────────────────────────
-    // BRIDGE_TOKEN must be configured in Cloudflare dashboard / wrangler secrets.
-    // If set, the client must supply "Authorization: Bearer <token>" or the
-    // request is rejected before any origin contact is made.  This prevents
-    // the Worker from becoming an open proxy to the backend.
+    // Fail-closed pre-shared-secret authentication (constant-time).
     const expectedToken = (env.BRIDGE_TOKEN || "").trim();
-    if (expectedToken) {
-      const authHeader = request.headers.get("Authorization") || "";
-      const providedToken = authHeader.startsWith("Bearer ")
-        ? authHeader.slice("Bearer ".length).trim()
-        : "";
-      if (providedToken !== expectedToken) {
-        // Use 404 instead of 401 to avoid fingerprinting the Worker as an ADA bridge.
-        return new Response("Not Found", { status: 404 });
-      }
+    if (!expectedToken) {
+      return new Response("BRIDGE_TOKEN is not configured", { status: 503 });
+    }
+    const authHeader = request.headers.get("Authorization") || "";
+    const providedToken = authHeader.startsWith("Bearer ")
+      ? authHeader.slice("Bearer ".length).trim()
+      : "";
+    if (!providedToken || !constantTimeEqual(providedToken, expectedToken)) {
+      // Use 404 instead of 401 to avoid fingerprinting the Worker as an ADA bridge.
+      return new Response("Not Found", { status: 404 });
     }
 
     const bridgeOrigin = (env.BRIDGE_ORIGIN || "").trim();
@@ -71,9 +100,6 @@ export default {
       return new Response("BRIDGE_ORIGIN must be an absolute https URL", { status: 500 });
     }
 
-    // МАЛ-20: enforce HTTPS scheme so a misconfigured BRIDGE_ORIGIN (e.g.
-    // "ftp://..." or plain hostname) is rejected at the Worker, not silently
-    // proxied over an unencrypted channel.
     if (targetUrl.protocol !== "https:") {
       return new Response("BRIDGE_ORIGIN must use the https: scheme", { status: 500 });
     }
@@ -85,7 +111,8 @@ export default {
     }
 
     targetUrl.pathname = bridgePath;
-    targetUrl.search = incomingUrl.search;
+    // Do not forward arbitrary query strings to the origin.
+    targetUrl.search = "";
 
     return fetch(buildProxyRequest(request, targetUrl));
   },

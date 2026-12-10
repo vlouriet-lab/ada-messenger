@@ -15,6 +15,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
@@ -43,25 +46,52 @@ class WebRTCBridge(
 ) {
     companion object {
         private const val TAG = "WebRTCBridge"
+        private const val NETWORK_PREFS = "ada_network_prefs"
 
-        private val STUN_SERVERS = listOf(
-            "stun:stun.l.google.com:19302",
-            "stun:stun1.l.google.com:19302",
-            "stun:stun.cloudflare.com:3478",
-            "stun:stun.nextcloud.com:443",
-        )
-
-        // TURN relay servers required for mobile CGNAT traversal.
-        // freestun.net — Belgium/OVH, free, no registration. Port 5349 = TURN-over-TLS
-        //   (looks like HTTPS to deep-packet inspection, passes most firewalls/RKN).
-        // openrelay.metered.ca — kept as fallback (may be blocked on some Russian mobile networks).
-        private val TURN_SERVERS = listOf(
+        // Opt-in ONLY ("Для безопасных стран / сложного NAT"): third-party TURN servers
+        // are NEVER added by default because connecting to them discloses the user's IP
+        // to the third-party TURN operator.
+        private val OPT_IN_PUBLIC_TURN_SERVERS = listOf(
             Triple("turns:freestun.net:5349",              "free", "free"),
             Triple("turn:freestun.net:3479",               "free", "free"),
             Triple("turn:freestun.net:3479?transport=tcp", "free", "free"),
             Triple("turn:openrelay.metered.ca:443?transport=tcp", "openrelayproject", "openrelayproject"),
             Triple("turn:openrelay.metered.ca:80",         "openrelayproject", "openrelayproject"),
         )
+
+        fun loadTurnSettings(context: Context): WebRtcTurnSettings {
+            val prefs = context.getSharedPreferences(NETWORK_PREFS, Context.MODE_PRIVATE)
+            return WebRtcTurnSettings(
+                allowPublicTurnFallback = prefs.getBoolean("allow_public_turn_fallback", false),
+                customTurnUrl = prefs.getString("custom_turn_url", "").orEmpty().trim(),
+                customTurnUsername = prefs.getString("custom_turn_username", "").orEmpty().trim(),
+                customTurnCredential = prefs.getString("custom_turn_credential", "").orEmpty().trim(),
+            )
+        }
+
+        fun saveTurnSettings(context: Context, settings: WebRtcTurnSettings) {
+            context.getSharedPreferences(NETWORK_PREFS, Context.MODE_PRIVATE).edit()
+                .putBoolean("allow_public_turn_fallback", settings.allowPublicTurnFallback)
+                .putString("custom_turn_url", settings.customTurnUrl.trim())
+                .putString("custom_turn_username", settings.customTurnUsername.trim())
+                .putString("custom_turn_credential", settings.customTurnCredential.trim())
+                .apply()
+        }
+
+        /**
+         * Anti-Deanon IP Shield v2 strict ICE candidate filter.
+         * Allows ONLY local loopback proxy candidates (`127.0.0.1` / `::1`) or, when the user
+         * explicitly enabled Custom/Public TURN, `typ relay` candidates. Drops all real LAN/WAN
+         * `host`, `srflx`, `prflx`, and mDNS candidates so WebRTC never leaks the user's IP.
+         */
+        fun isIpSafeIceCandidate(candidateSdp: String, allowTurnRelay: Boolean): Boolean {
+            val tokens = candidateSdp.trim().split(Regex("\\s+"))
+            if (tokens.size < 8 || tokens[6] != "typ") return false
+            val candType = tokens[7].lowercase()
+            if (candType == "relay") return allowTurnRelay
+            val addr = tokens[4].trim('[', ']')
+            return addr == "127.0.0.1" || addr == "::1"
+        }
 
         /**
          * Initialise the WebRTC PeerConnectionFactory globals.
@@ -129,12 +159,22 @@ class WebRTCBridge(
 
     @Volatile private var hasVideo: Boolean = false
 
+    enum class AudioOutputRoute {
+        EARPIECE,
+        SPEAKER,
+        BLUETOOTH,
+    }
+
     // ── Audio manager state ───────────────────────────────────────────────
 
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private var savedAudioMode = AudioManager.MODE_NORMAL
     private var savedSpeakerphoneOn = false
     private var audioFocusRequest: AudioFocusRequest? = null
+    private val _audioOutputRoute = MutableStateFlow(AudioOutputRoute.EARPIECE)
+    val audioOutputRoute: StateFlow<AudioOutputRoute> = _audioOutputRoute.asStateFlow()
+    private val _availableAudioRoutes = MutableStateFlow(listOf(AudioOutputRoute.EARPIECE, AudioOutputRoute.SPEAKER))
+    val availableAudioRoutes: StateFlow<List<AudioOutputRoute>> = _availableAudioRoutes.asStateFlow()
 
     // Dynamically re-route audio when Bluetooth / wired headset is plugged or unplugged
     private val audioDeviceCallback: android.media.AudioDeviceCallback? =
@@ -142,21 +182,32 @@ class WebRTCBridge(
             object : android.media.AudioDeviceCallback() {
                 override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
                     Log.d(TAG, "Audio devices added: ${addedDevices?.map { it.type }}")
-                    val hasHeadset = addedDevices?.any {
+                    refreshAvailableAudioRoutes()
+                    val hasBluetooth = addedDevices?.any {
+                        it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                        it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+                    } ?: false
+                    val hasWiredHeadset = addedDevices?.any {
                         it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
                         it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
-                        it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-                        it.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
                         it.type == AudioDeviceInfo.TYPE_USB_HEADSET
                     } ?: false
-                    if (hasHeadset) {
-                        setSpeakerphoneOn(false)
+                    when {
+                        hasBluetooth -> setAudioOutputRoute(AudioOutputRoute.BLUETOOTH)
+                        hasWiredHeadset -> setAudioOutputRoute(AudioOutputRoute.EARPIECE)
                     }
                 }
 
                 override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
                     Log.d(TAG, "Audio devices removed: ${removedDevices?.map { it.type }}")
-                    setSpeakerphoneOn(hasVideo)
+                    refreshAvailableAudioRoutes()
+                    if (_audioOutputRoute.value == AudioOutputRoute.BLUETOOTH &&
+                        AudioOutputRoute.BLUETOOTH !in _availableAudioRoutes.value
+                    ) {
+                        setAudioOutputRoute(if (hasVideo) AudioOutputRoute.SPEAKER else AudioOutputRoute.EARPIECE)
+                    } else {
+                        setSpeakerphoneOn(hasVideo)
+                    }
                 }
             }
         } else null
@@ -439,8 +490,110 @@ class WebRTCBridge(
 
     /** Switch audio output between earpiece and loudspeaker. */
     fun setSpeaker(speakerOn: Boolean) {
-        setSpeakerphoneOn(speakerOn)
+        setAudioOutputRoute(if (speakerOn) AudioOutputRoute.SPEAKER else AudioOutputRoute.EARPIECE)
         Log.d(TAG, "setSpeaker($speakerOn)")
+    }
+
+    /** Explicitly select audio output route: Earpiece/Wired, Speaker, or Bluetooth SCO/BLE. */
+    fun setAudioOutputRoute(route: AudioOutputRoute) {
+        refreshAvailableAudioRoutes()
+        val effectiveRoute = if (route == AudioOutputRoute.BLUETOOTH &&
+            AudioOutputRoute.BLUETOOTH !in _availableAudioRoutes.value
+        ) {
+            AudioOutputRoute.EARPIECE
+        } else {
+            route
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val preferredDevice = when (effectiveRoute) {
+                AudioOutputRoute.SPEAKER ->
+                    findCommunicationDevice(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER)
+                AudioOutputRoute.BLUETOOTH ->
+                    findCommunicationDevice(
+                        AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+                        AudioDeviceInfo.TYPE_BLE_HEADSET,
+                    )
+                AudioOutputRoute.EARPIECE ->
+                    findCommunicationDevice(
+                        AudioDeviceInfo.TYPE_WIRED_HEADSET,
+                        AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+                        AudioDeviceInfo.TYPE_USB_HEADSET,
+                        AudioDeviceInfo.TYPE_HEARING_AID,
+                        AudioDeviceInfo.TYPE_BUILTIN_EARPIECE,
+                    )
+            }
+            if (preferredDevice != null && audioManager.setCommunicationDevice(preferredDevice)) {
+                _audioOutputRoute.value = effectiveRoute
+                viewModel.onAudioRouteChanged(effectiveRoute, _availableAudioRoutes.value)
+                logCommunicationRoute("setAudioOutputRoute($effectiveRoute)")
+                return
+            }
+            audioManager.clearCommunicationDevice()
+        } else {
+            @Suppress("DEPRECATION")
+            when (effectiveRoute) {
+                AudioOutputRoute.BLUETOOTH -> {
+                    audioManager.isSpeakerphoneOn = false
+                    runCatching {
+                        audioManager.startBluetoothSco()
+                        audioManager.isBluetoothScoOn = true
+                    }.onFailure { Log.w(TAG, "startBluetoothSco failed: ${it.message}") }
+                }
+                AudioOutputRoute.SPEAKER -> {
+                    runCatching {
+                        audioManager.isBluetoothScoOn = false
+                        audioManager.stopBluetoothSco()
+                    }
+                    audioManager.isSpeakerphoneOn = true
+                }
+                AudioOutputRoute.EARPIECE -> {
+                    runCatching {
+                        audioManager.isBluetoothScoOn = false
+                        audioManager.stopBluetoothSco()
+                    }
+                    audioManager.isSpeakerphoneOn = false
+                }
+            }
+        }
+        _audioOutputRoute.value = effectiveRoute
+        viewModel.onAudioRouteChanged(effectiveRoute, _availableAudioRoutes.value)
+        logCommunicationRoute("setAudioOutputRoute($effectiveRoute)")
+    }
+
+    /** Cycle through available audio output routes (Earpiece -> Speaker -> Bluetooth -> ...). */
+    fun cycleAudioOutputRoute(): AudioOutputRoute {
+        refreshAvailableAudioRoutes()
+        val routes = _availableAudioRoutes.value
+        if (routes.isEmpty()) return AudioOutputRoute.EARPIECE
+        val currentIdx = routes.indexOf(_audioOutputRoute.value)
+        val next = routes[(currentIdx + 1) % routes.size]
+        setAudioOutputRoute(next)
+        return next
+    }
+
+    fun refreshAvailableAudioRoutes() {
+        val routes = mutableListOf(AudioOutputRoute.EARPIECE, AudioOutputRoute.SPEAKER)
+        val btConnected = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            findCommunicationDevice(
+                AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+                AudioDeviceInfo.TYPE_BLE_HEADSET,
+            ) != null
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any {
+                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                    it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            audioManager.isBluetoothScoAvailableOffCall
+        }
+        if (btConnected) {
+            routes.add(AudioOutputRoute.BLUETOOTH)
+        }
+        _availableAudioRoutes.value = routes
+        viewModel.onAudioRouteChanged(_audioOutputRoute.value, routes)
     }
 
     // ── Audio focus / mode ────────────────────────────────────────────────
@@ -525,7 +678,14 @@ class WebRTCBridge(
         savedSpeakerphoneOn = getSpeakerphoneOn()
 
         audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
-        setSpeakerphoneOn(hasVideo)  // speaker on for video, earpiece for audio
+        refreshAvailableAudioRoutes()
+        val initialRoute = when {
+            AudioOutputRoute.BLUETOOTH in _availableAudioRoutes.value -> AudioOutputRoute.BLUETOOTH
+            hasVideo -> AudioOutputRoute.SPEAKER
+            else -> AudioOutputRoute.EARPIECE
+        }
+        setAudioOutputRoute(initialRoute)
+        AdaForegroundService.promoteToActiveCall(hasVideo)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             audioDeviceCallback?.let { audioManager.registerAudioDeviceCallback(it, null) }
         }
@@ -865,8 +1025,13 @@ class WebRTCBridge(
 
     /** Deliver a remote ICE candidate received from the peer via Rust signaling. */
     fun onRemoteIceCandidate(callIdHex: String, peerIdB64: String, candidate: String, sdpMid: String?, sdpMLineIndex: Int?) {
+        val turnSettings = loadTurnSettings(context)
+        if (!isIpSafeIceCandidate(candidate, allowTurnRelay = turnSettings.usesThirdPartyTurn)) {
+            Log.d(TAG, "Remote ICE candidate dropped by Anti-Deanon IP Shield")
+            return
+        }
         val ice = IceCandidate(sdpMid ?: "0", sdpMLineIndex ?: 0, candidate)
-        Log.d(TAG, "Remote ICE candidate: ${candidate.take(40)}…")
+        Log.d(TAG, "Remote ICE candidate accepted (ip-safe)")
         val session = sessionForCall(callIdHex) ?: sessionForPeer(peerIdB64) ?: return
         synchronized(sessionsLock) {
             if (session.remoteDescriptionSet) {
@@ -949,6 +1114,7 @@ class WebRTCBridge(
         val capturedVideoSrc    = videoSource.also      { videoSource       = null }
         val capturedSurfHelper  = surfaceTextureHelper.also { surfaceTextureHelper = null }
         isScreenSharing.set(false)
+        AdaForegroundService.demoteFromActiveCall()
         remoteVideoSink = null
         localVideoSink  = null
         val capturedFocusReq    = audioFocusRequest.also{ audioFocusRequest = null }
@@ -976,6 +1142,20 @@ class WebRTCBridge(
                 // a new call now owns the audio session — restoring old values would clobber it
                 // (one-way audio bug: MODE_IN_COMMUNICATION → MODE_NORMAL).
                 if (callEndedGuard.get()) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        audioDeviceCallback?.let {
+                            runCatching { audioManager.unregisterAudioDeviceCallback(it) }
+                        }
+                    }
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+                        @Suppress("DEPRECATION")
+                        runCatching {
+                            audioManager.isBluetoothScoOn = false
+                            audioManager.stopBluetoothSco()
+                        }
+                    } else {
+                        runCatching { audioManager.clearCommunicationDevice() }
+                    }
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                         capturedFocusReq?.let { audioManager.abandonAudioFocusRequest(it) }
                     } else {
@@ -984,6 +1164,7 @@ class WebRTCBridge(
                     }
                     audioManager.mode = capturedAudioMode
                     setSpeakerphoneOn(capturedSpeakerOn)
+                    _audioOutputRoute.value = AudioOutputRoute.EARPIECE
                     Log.d(TAG, "Audio state restored (captured) for ended call")
                 } else {
                     Log.d(TAG, "Skipping audio restore — new call already owns audio session")
@@ -1015,31 +1196,45 @@ class WebRTCBridge(
     private fun createPeerConnection(peerIdB64: String): PeerConnection {
         val fact = factory ?: error("PeerConnectionFactory not initialized")
 
-        val stunIceServers = STUN_SERVERS.map { url ->
-            PeerConnection.IceServer.builder(url).createIceServer()
+        // Anti-Deanon IP Shield v2: default iceServers = [] (no unsolicited Google/Cloudflare
+        // STUN or freestun/metered TURN). Traffic flows through the authenticated local Iroh
+        // Relay Proxy on 127.0.0.1 unless the user explicitly configures Custom/Public TURN.
+        val turnSettings = loadTurnSettings(context)
+        val iceServers = buildList {
+            if (turnSettings.hasCustomTurn) {
+                val b = PeerConnection.IceServer.builder(turnSettings.customTurnUrl)
+                if (turnSettings.customTurnUsername.isNotBlank()) b.setUsername(turnSettings.customTurnUsername)
+                if (turnSettings.customTurnCredential.isNotBlank()) b.setPassword(turnSettings.customTurnCredential)
+                add(b.createIceServer())
+            }
+            if (turnSettings.allowPublicTurnFallback) {
+                OPT_IN_PUBLIC_TURN_SERVERS.forEach { (url, username, password) ->
+                    add(
+                        PeerConnection.IceServer.builder(url)
+                            .setUsername(username)
+                            .setPassword(password)
+                            .createIceServer()
+                    )
+                }
+            }
         }
-        val turnIceServers = TURN_SERVERS.map { (url, username, password) ->
-            PeerConnection.IceServer.builder(url)
-                .setUsername(username)
-                .setPassword(password)
-                .createIceServer()
-        }
-        val iceServers = stunIceServers + turnIceServers
         val rtcConfig = PeerConnection.RTCConfiguration(iceServers).apply {
             sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
             continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
-            // Explicitly allow both direct and relay candidates (default, but be explicit).
+            // Keep ALL so the injected 127.0.0.1 loopback proxy host candidate is usable;
+            // non-loopback host/srflx/prflx candidates are strictly stripped in onIceCandidate
+            // and onRemoteIceCandidate (and again inside ada-core).
             iceTransportsType = PeerConnection.IceTransportsType.ALL
-            // TCP candidates help on restrictive networks where UDP is blocked.
             tcpCandidatePolicy = PeerConnection.TcpCandidatePolicy.ENABLED
-            // Pre-gather ICE candidates before the call starts so the first call connects
-            // immediately without waiting for STUN cold-start (typically 1-2s).
-            iceCandidatePoolSize = 4
+            iceCandidatePoolSize = if (iceServers.isEmpty()) 0 else 2
         }
 
         val pc = fact.createPeerConnection(rtcConfig, object : PeerConnection.Observer {
             override fun onIceCandidate(candidate: IceCandidate) {
-                Log.d(TAG, "Local ICE candidate: ${candidate.sdp.take(40)}…")
+                if (!isIpSafeIceCandidate(candidate.sdp, allowTurnRelay = turnSettings.usesThirdPartyTurn)) {
+                    Log.d(TAG, "Local ICE candidate stripped by Anti-Deanon IP Shield")
+                    return
+                }
                 val session = sessionForPeer(peerIdB64) ?: return
                 val cid = session.callId
                 val pid = session.peerId
@@ -1140,17 +1335,20 @@ class WebRTCBridge(
                     PeerConnection.IceConnectionState.COMPLETED -> {
                         session.iceWasConnected = true
                         Log.d(TAG, "ICE connected — audio flowing")
+                        session.callId?.let { viewModel.onCallMediaConnected(it) }
                     }
                     PeerConnection.IceConnectionState.FAILED -> {
                         Log.w(TAG, "ICE FAILED — triggering ICE restart")
                         // Only restart ICE if the call is still active.
                         if (!callEndedGuard.get()) {
+                            session.callId?.let { viewModel.onCallReconnecting(it) }
                             session.peerConnection.restartIce()
                         }
                     }
                     PeerConnection.IceConnectionState.DISCONNECTED -> {
                         Log.w(TAG, "ICE DISCONNECTED — scheduling restart in 2s")
                         if (!callEndedGuard.get()) {
+                            session.callId?.let { viewModel.onCallReconnecting(it) }
                             // Capture callId NOW so the delayed coroutine can verify it's still
                             // the same call after waking up.
                             val disconnectedCallId = session.callId

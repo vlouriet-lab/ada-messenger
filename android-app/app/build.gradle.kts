@@ -41,7 +41,40 @@ val autoIncrementVersion = providers.gradleProperty("ada.autoIncrementVersion")
     .map { it.equals("true", ignoreCase = true) }
     .getOrElse(false)
 
+// Explicit opt-in for unsigned release APK builds (e.g. third-party reproducible build verification).
+// Release builds NEVER fall back silently to the debug keystore.
+val allowUnsignedRelease = providers.gradleProperty("ada.allowUnsignedRelease")
+    .map { it.equals("true", ignoreCase = true) }
+    .getOrElse(false)
+
+fun hasCompleteReleaseSigningConfig(): Boolean {
+    val storePath = localProps.getProperty("signing.storeFile")?.trim().orEmpty()
+    val storePass = localProps.getProperty("signing.storePassword").orEmpty()
+    val keyAlias  = localProps.getProperty("signing.keyAlias")?.trim().orEmpty()
+    val keyPass   = localProps.getProperty("signing.keyPassword").orEmpty()
+    return storePath.isNotEmpty() &&
+        rootProject.file(storePath).exists() &&
+        storePass.isNotEmpty() &&
+        keyAlias.isNotEmpty() &&
+        keyPass.isNotEmpty()
+}
+
 gradle.taskGraph.whenReady {
+    val wantsReleasePackage = allTasks.any { task ->
+        task.project == project && (
+            task.name.equals("assembleRelease", ignoreCase = true) ||
+            task.name.equals("bundleRelease", ignoreCase = true) ||
+            task.name.equals("packageRelease", ignoreCase = true)
+        )
+    }
+    if (wantsReleasePackage && !hasCompleteReleaseSigningConfig() && !allowUnsignedRelease) {
+        throw GradleException(
+            "Release signing keystore credentials are missing or incomplete in android-app/local.properties. " +
+                "ADA refuses to silently sign a release APK with the debug key. " +
+                "Configure signing.storeFile/storePassword/keyAlias/keyPassword, use :app:assembleQuasiRelease " +
+                "for local dev testing, or pass -Pada.allowUnsignedRelease=true for an unsigned verification build."
+        )
+    }
     if (autoIncrementVersion && allTasks.any { it.name.startsWith("assemble") }) {
         versionProps["VERSION_CODE"] = (verCode + 1).toString()
         versionPropsFile.outputStream().use { versionProps.store(it, "ADA build version counter") }
@@ -102,11 +135,12 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            val hasReleaseKey = signingConfigs.getByName("release").storeFile?.exists() == true
-            signingConfig = if (hasReleaseKey) {
+            signingConfig = if (hasCompleteReleaseSigningConfig()) {
                 signingConfigs.getByName("release")
             } else {
-                signingConfigs.getByName("debug")
+                // Fail closed: never fall back to the debug keystore for release APKs.
+                // Task graph guard above aborts unless -Pada.allowUnsignedRelease=true is passed.
+                null
             }
             isDebuggable = false
             isJniDebuggable = false

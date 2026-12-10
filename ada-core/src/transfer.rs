@@ -5,6 +5,7 @@ use crate::CHUNK_SIZE;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, RwLock};
 
 /// Minimum chunk size for adaptive selection (16 KiB).
@@ -13,6 +14,20 @@ const MIN_CHUNK_SIZE: usize = 16 * 1024;
 const MAX_CHUNK_SIZE: usize = 512 * 1024;
 /// Preferred number of chunks for a transfer (used by adaptive sizing).
 const TARGET_CHUNKS: usize = 64;
+/// Maximum file size permitted for in-memory chunked transfers (256 MiB).
+pub const MAX_TRANSFER_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum chunk count permitted per chunked transfer.
+pub const MAX_CHUNK_COUNT: u32 = 8192;
+/// Maximum plaintext size allowed in a single received chunk.
+const MAX_CHUNK_PLAINTEXT_BYTES: usize = MAX_CHUNK_SIZE;
+/// Maximum concurrent active inbound transfers tracked in memory.
+const MAX_ACTIVE_INBOUND_TRANSFERS: usize = 32;
+/// Maximum completed outbound transfers cached for missing-chunk retransmission.
+const MAX_COMPLETED_OUTBOUND_TRANSFERS: usize = 16;
+/// Maximum total payload bytes retained across all completed outbound transfers (32 MiB).
+const MAX_COMPLETED_OUTBOUND_BYTES: usize = 32 * 1024 * 1024;
+/// TTL for completed outbound transfers retained for chunk retransmission (15 minutes).
+const COMPLETED_OUTBOUND_TTL: Duration = Duration::from_secs(15 * 60);
 
 pub type TransferId = [u8; 16];
 
@@ -212,7 +227,42 @@ impl InboundTransfer {
     }
 
     pub fn receive_chunk(&mut self, chunk: &FileChunk) -> Result<bool> {
+        if chunk.index >= self.meta.chunk_count || chunk.total != self.meta.chunk_count {
+            return Err(ADAError::Transfer(format!(
+                "Chunk index/total out of bounds: {}/{} (expected total {})",
+                chunk.index, chunk.total, self.meta.chunk_count
+            )));
+        }
         let plaintext = chunk.decrypt(&self.meta.encryption_key)?;
+        if plaintext.len() > MAX_CHUNK_PLAINTEXT_BYTES {
+            return Err(ADAError::Transfer(format!(
+                "Decrypted chunk size {} exceeds max {}",
+                plaintext.len(),
+                MAX_CHUNK_PLAINTEXT_BYTES
+            )));
+        }
+
+        // Enforce cumulative size bound against declared file_size and MAX_TRANSFER_BYTES.
+        let prev_chunk_len = self
+            .received_chunks
+            .get(&chunk.index)
+            .map(|c| c.len())
+            .unwrap_or(0);
+        let current_bytes: u64 = self
+            .received_chunks
+            .values()
+            .map(|c| c.len() as u64)
+            .sum();
+        let new_total = current_bytes
+            .saturating_sub(prev_chunk_len as u64)
+            .saturating_add(plaintext.len() as u64);
+        if new_total > self.meta.file_size || new_total > MAX_TRANSFER_BYTES {
+            return Err(ADAError::Transfer(format!(
+                "Inbound transfer cumulative size {} exceeds limit (declared={}, max={})",
+                new_total, self.meta.file_size, MAX_TRANSFER_BYTES
+            )));
+        }
+
         self.received_chunks.insert(chunk.index, plaintext);
 
         let done = self.received_chunks.len() as u32;
@@ -237,14 +287,33 @@ impl InboundTransfer {
             .collect()
     }
 
-    /// Assemble all chunks into final file bytes, verify checksum
+    /// Assemble all chunks into final file bytes, verify exact size & blake3 checksum.
+    /// Allocates strictly from the verified sum of received chunk lengths (never from
+    /// an untrusted `meta.file_size`).
     pub fn assemble(&self) -> Result<Vec<u8>> {
-        let mut result = Vec::with_capacity(self.meta.file_size as usize);
+        let mut actual_total: usize = 0;
         for i in 0..self.meta.chunk_count {
             let chunk = self
                 .received_chunks
                 .get(&i)
-                .ok_or(ADAError::Transfer(format!("Missing chunk {}", i)))?;
+                .ok_or_else(|| ADAError::Transfer(format!("Missing chunk {}", i)))?;
+            actual_total = actual_total
+                .checked_add(chunk.len())
+                .ok_or_else(|| ADAError::Transfer("Transfer total length overflow".into()))?;
+        }
+        if actual_total as u64 != self.meta.file_size || actual_total as u64 > MAX_TRANSFER_BYTES {
+            return Err(ADAError::Transfer(format!(
+                "Assembled file size {} does not match declared size {} (max {})",
+                actual_total, self.meta.file_size, MAX_TRANSFER_BYTES
+            )));
+        }
+
+        let mut result = Vec::with_capacity(actual_total);
+        for i in 0..self.meta.chunk_count {
+            let chunk = self
+                .received_chunks
+                .get(&i)
+                .ok_or_else(|| ADAError::Transfer(format!("Missing chunk {}", i)))?;
             result.extend_from_slice(chunk);
         }
 
@@ -261,7 +330,7 @@ impl InboundTransfer {
 /// Manages all file transfers
 pub struct TransferManager {
     outbound: RwLock<HashMap<TransferId, OutboundTransfer>>,
-    completed_outbound: RwLock<HashMap<TransferId, OutboundTransfer>>,
+    completed_outbound: RwLock<HashMap<TransferId, (OutboundTransfer, Instant)>>,
     inbound: RwLock<HashMap<TransferId, InboundTransfer>>,
     event_tx: mpsc::Sender<TransferEvent>,
 }
@@ -336,9 +405,16 @@ impl TransferManager {
     ) -> Result<TransferMeta> {
         use tokio::io::AsyncReadExt;
 
+        if file_size > MAX_TRANSFER_BYTES {
+            return Err(ADAError::Transfer(format!(
+                "Streaming transfer size {} exceeds limit {}",
+                file_size, MAX_TRANSFER_BYTES
+            )));
+        }
+
         let encryption_key = crate::crypto::symmetric::generate_key();
         let mut hasher = blake3::Hasher::new();
-        let mut all_chunks: Vec<u8> = Vec::with_capacity(file_size as usize);
+        let mut all_chunks: Vec<u8> = Vec::with_capacity((file_size as usize).min(1024 * 1024));
 
         let mut buf = vec![0u8; CHUNK_SIZE];
         loop {
@@ -348,6 +424,12 @@ impl TransferManager {
                 .map_err(|e| ADAError::Transfer(e.to_string()))?;
             if n == 0 {
                 break;
+            }
+            if (all_chunks.len() + n) as u64 > MAX_TRANSFER_BYTES {
+                return Err(ADAError::Transfer(format!(
+                    "Streaming transfer exceeded max size {}",
+                    MAX_TRANSFER_BYTES
+                )));
             }
             hasher.update(&buf[..n]);
             all_chunks.extend_from_slice(&buf[..n]);
@@ -384,15 +466,49 @@ impl TransferManager {
         Ok(meta)
     }
 
-    /// Accept an incoming transfer
-    pub async fn accept_transfer(&self, meta: TransferMeta) {
+    /// Accept an incoming transfer after validating size, chunk count, and active limits.
+    pub async fn accept_transfer(&self, meta: TransferMeta) -> Result<()> {
+        if meta.file_size > MAX_TRANSFER_BYTES {
+            return Err(ADAError::Transfer(format!(
+                "Incoming transfer size {} exceeds max {}",
+                meta.file_size, MAX_TRANSFER_BYTES
+            )));
+        }
+        if meta.chunk_count == 0 || meta.chunk_count > MAX_CHUNK_COUNT {
+            return Err(ADAError::Transfer(format!(
+                "Incoming transfer chunk_count {} out of bounds (1..={})",
+                meta.chunk_count, MAX_CHUNK_COUNT
+            )));
+        }
+        let max_possible_bytes = (meta.chunk_count as u64).saturating_mul(MAX_CHUNK_PLAINTEXT_BYTES as u64);
+        if meta.file_size > max_possible_bytes {
+            return Err(ADAError::Transfer(format!(
+                "Declared file_size {} impossible for {} chunks",
+                meta.file_size, meta.chunk_count
+            )));
+        }
+
         let id = meta.id;
-        let transfer = InboundTransfer::new(meta.clone());
-        self.inbound.write().await.insert(id, transfer);
+        {
+            let mut inbound = self.inbound.write().await;
+            if let Some(existing) = inbound.get(&id) {
+                if existing.meta.peer != meta.peer {
+                    return Err(ADAError::Transfer(
+                        "Transfer ID already owned by another peer".into(),
+                    ));
+                }
+            } else if inbound.len() >= MAX_ACTIVE_INBOUND_TRANSFERS {
+                return Err(ADAError::Transfer(
+                    "Too many concurrent inbound transfers".into(),
+                ));
+            }
+            inbound.insert(id, InboundTransfer::new(meta.clone()));
+        }
         let _ = self
             .event_tx
             .send(TransferEvent::Started { id, meta })
             .await;
+        Ok(())
     }
 
     /// Get the next chunk to send for a transfer
@@ -424,10 +540,48 @@ impl TransferManager {
         }
 
         let completed_outbound = self.completed_outbound.read().await;
-        let Some(transfer) = completed_outbound.get(id) else {
+        let Some((transfer, completed_at)) = completed_outbound.get(id) else {
             return Ok(None);
         };
-        if index >= transfer.meta.chunk_count {
+        if completed_at.elapsed() > COMPLETED_OUTBOUND_TTL || index >= transfer.meta.chunk_count {
+            return Ok(None);
+        }
+        Ok(Some(transfer.get_chunk(index)?))
+    }
+
+    /// Peer-authenticated variant of [`Self::outbound_chunk_by_index`]:
+    /// only serves chunks if `requester == transfer.meta.peer`.
+    pub async fn outbound_chunk_for_peer(
+        &self,
+        id: &TransferId,
+        requester: &PeerId,
+        index: u32,
+    ) -> Result<Option<FileChunk>> {
+        {
+            let outbound = self.outbound.read().await;
+            if let Some(transfer) = outbound.get(id) {
+                if transfer.meta.peer != *requester {
+                    return Err(ADAError::Transfer(
+                        "Unauthorized ChunkRequest from non-recipient peer".into(),
+                    ));
+                }
+                if index >= transfer.meta.chunk_count {
+                    return Ok(None);
+                }
+                return Ok(Some(transfer.get_chunk(index)?));
+            }
+        }
+
+        let completed_outbound = self.completed_outbound.read().await;
+        let Some((transfer, completed_at)) = completed_outbound.get(id) else {
+            return Ok(None);
+        };
+        if transfer.meta.peer != *requester {
+            return Err(ADAError::Transfer(
+                "Unauthorized ChunkRequest from non-recipient peer".into(),
+            ));
+        }
+        if completed_at.elapsed() > COMPLETED_OUTBOUND_TTL || index >= transfer.meta.chunk_count {
             return Ok(None);
         }
         Ok(Some(transfer.get_chunk(index)?))
@@ -455,21 +609,62 @@ impl TransferManager {
             .send(TransferEvent::Progress { id: *id, progress })
             .await;
         if let Some(transfer) = completed_transfer {
-            // Retain the sent payload so a receiver can request missing chunks
-            // after a live-bridge drop without keeping the transfer active in UI.
-            self.completed_outbound.write().await.insert(*id, transfer);
+            // Retain the sent payload briefly for chunk recovery, strictly bounded by
+            // TTL, entry count, and total RAM budget.
+            let mut cache = self.completed_outbound.write().await;
+            let now = Instant::now();
+            cache.retain(|_, (_, ts)| now.duration_since(*ts) < COMPLETED_OUTBOUND_TTL);
+            if transfer.data.len() <= MAX_COMPLETED_OUTBOUND_BYTES {
+                cache.insert(*id, (transfer, now));
+                loop {
+                    let total_bytes: usize = cache.values().map(|(t, _)| t.data.len()).sum();
+                    if cache.len() <= MAX_COMPLETED_OUTBOUND_TRANSFERS
+                        && total_bytes <= MAX_COMPLETED_OUTBOUND_BYTES
+                    {
+                        break;
+                    }
+                    let Some(oldest_id) = cache
+                        .iter()
+                        .min_by_key(|(_, (_, ts))| *ts)
+                        .map(|(&tid, _)| tid)
+                    else {
+                        break;
+                    };
+                    cache.remove(&oldest_id);
+                }
+            }
         }
         Ok(())
     }
 
-    /// Process an incoming chunk
+    /// Process an incoming chunk (unauthenticated helper; prefer [`Self::receive_chunk_from_peer`]).
     pub async fn receive_chunk(&self, chunk: FileChunk) -> Result<()> {
+        self.receive_chunk_internal(None, chunk).await
+    }
+
+    /// Process an incoming chunk, verifying `transfer.meta.peer == *from`.
+    pub async fn receive_chunk_from_peer(&self, from: &PeerId, chunk: FileChunk) -> Result<()> {
+        self.receive_chunk_internal(Some(from), chunk).await
+    }
+
+    async fn receive_chunk_internal(
+        &self,
+        expected_peer: Option<&PeerId>,
+        chunk: FileChunk,
+    ) -> Result<()> {
         let id = chunk.transfer_id;
         let complete = {
             let mut inbound = self.inbound.write().await;
             let transfer = inbound
                 .get_mut(&id)
                 .ok_or(ADAError::Transfer("Unknown transfer".into()))?;
+            if let Some(from) = expected_peer {
+                if transfer.meta.peer != *from {
+                    return Err(ADAError::Transfer(
+                        "FileChunk sender does not match transfer owner".into(),
+                    ));
+                }
+            }
             let done = transfer.receive_chunk(&chunk)?;
             let progress = transfer.state.progress();
             let _ = self

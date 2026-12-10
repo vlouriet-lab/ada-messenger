@@ -1,42 +1,46 @@
-
 package com.ada.messenger.ui.components
 
 import android.Manifest
 import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Send
-import androidx.compose.material.icons.filled.AttachFile
-import androidx.compose.material.icons.filled.Cancel
-import androidx.compose.material.icons.filled.Mic
-import androidx.compose.material.icons.filled.Timer
-import androidx.compose.material.icons.filled.TimerOff
-import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.outlined.AttachFile
+import androidx.compose.material.icons.outlined.Mic
+import androidx.compose.material.icons.outlined.Timer
+import androidx.compose.material.icons.outlined.Videocam
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventTimeoutCancellationException
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.ada.messenger.R
+import com.ada.messenger.ui.theme.adaColors
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
@@ -88,7 +92,6 @@ fun NewChatInputBar(
                         if (file != null && file.length() > 0) onSendMedia(file, mediaMode)
                         else file?.let { MediaRecorderHelper.secureDelete(it) }
                     } else {
-                        // VIDEO: flip state → VideoNoteRecorder handles stop + onFileReady
                         recordState = RecordState.IDLE
                     }
                 }
@@ -114,7 +117,6 @@ fun NewChatInputBar(
             videoNoteCancelled = false
             showVideoRecorder = true
             recordState = RecordState.RECORDING
-            // CameraX recording starts in VideoNoteRecorder composable
         } else {
             val needed = mutableListOf<String>()
             if (!hasAudio) needed += Manifest.permission.RECORD_AUDIO
@@ -131,7 +133,6 @@ fun NewChatInputBar(
             if (file != null && file.length() > 0) onSendMedia(file, mediaMode)
             else file?.let { MediaRecorderHelper.secureDelete(it) }
         }
-        // VIDEO: VideoNoteRecorder.onFileReady handles sending
     }
 
     val cancelRecording = {
@@ -140,14 +141,20 @@ fun NewChatInputBar(
         if (mediaMode == MediaMode.VOICE) recorderHelper.cancel()
     }
 
+    val ada = MaterialTheme.adaColors
+
     // ── Layout ─────────────────────────────────────────────────────────
-    Column(modifier = modifier) {
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .background(ada.navSurface),
+    ) {
         // Circular CameraX preview + recorder overlay for video notes
         if (showVideoRecorder) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(bottom = 8.dp),
+                    .padding(vertical = 8.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 VideoNoteRecorder(
@@ -167,103 +174,217 @@ fun NewChatInputBar(
 
         Row(
             modifier = Modifier
-                .padding(horizontal = 8.dp, vertical = 4.dp)
-                .fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.Bottom,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             if (recordState == RecordState.IDLE) {
-                IconButton(onClick = onAttach, modifier = Modifier.size(36.dp)) {
-                    Icon(Icons.Default.AttachFile, contentDescription = "Attach", modifier = Modifier.size(20.dp))
-                }
-                IconButton(onClick = {
-                    ttlSecs = when (ttlSecs) {
-                        null -> 30        // 30s
-                        30 -> 3600        // 1h
-                        3600 -> 86400     // 24h
-                        else -> null      // Off
-                    }
-                }, modifier = Modifier.size(36.dp)) {
-                    val icon = if (ttlSecs != null) Icons.Default.Timer else Icons.Default.TimerOff
-                    val color = if (ttlSecs != null) MaterialTheme.colorScheme.primary else LocalContentColor.current.copy(alpha = 0.5f)
-                    Icon(icon, contentDescription = "TTL", tint = color, modifier = Modifier.size(20.dp))
-                }
-                TextField(
-                    value = text,
-                    onValueChange = onTextChanged,
+                // Floating capsule composer
+                Surface(
                     modifier = Modifier
                         .weight(1f)
-                        .heightIn(max = 120.dp),
-                    placeholder = {
-                        val hint = if (ttlSecs != null) {
-                            val label = when (ttlSecs) {
-                                30 -> "30s"
-                                3600 -> "1h"
-                                86400 -> "24h"
-                                else -> ""
+                        .heightIn(min = 44.dp, max = 136.dp),
+                    shape = RoundedCornerShape(22.dp),
+                    color = ada.composerBg,
+                    border = BorderStroke(1.dp, ada.composerBorder),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 4.dp, end = 6.dp, top = 2.dp, bottom = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        IconButton(
+                            onClick = onAttach,
+                            modifier = Modifier.size(38.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.AttachFile,
+                                contentDescription = stringResource(R.string.chat_action_attach),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(vertical = 10.dp, horizontal = 2.dp),
+                            contentAlignment = Alignment.CenterStart,
+                        ) {
+                            if (text.isEmpty()) {
+                                Text(
+                                    text = stringResource(R.string.chat_input_hint),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                                )
                             }
-                            stringResource(R.string.chat_input_hint) + " (ttl: $label)"
-                        } else stringResource(R.string.chat_input_hint)
-                        Text(hint)
-                    },
-                    maxLines = 4,
-                    shape = RoundedCornerShape(24.dp),
-                    colors = androidx.compose.material3.TextFieldDefaults.colors(
-                        focusedIndicatorColor = androidx.compose.ui.graphics.Color.Transparent,
-                        unfocusedIndicatorColor = androidx.compose.ui.graphics.Color.Transparent,
-                        disabledIndicatorColor = androidx.compose.ui.graphics.Color.Transparent,
-                        focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                        unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                    )
-                )
-                Spacer(Modifier.width(4.dp))
+                            BasicTextField(
+                                value = text,
+                                onValueChange = onTextChanged,
+                                modifier = Modifier.fillMaxWidth(),
+                                textStyle = MaterialTheme.typography.bodyMedium.copy(
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                ),
+                                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                maxLines = 5,
+                            )
+                        }
+
+                        // Compact disappearing-message timer control
+                        val ttlLabel = when (ttlSecs) {
+                            30 -> "30s"
+                            3600 -> "1h"
+                            86400 -> "24h"
+                            else -> null
+                        }
+                        if (ttlLabel != null) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                                modifier = Modifier
+                                    .padding(start = 4.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable {
+                                        ttlSecs = when (ttlSecs) {
+                                            30 -> 3600
+                                            3600 -> 86400
+                                            else -> null
+                                        }
+                                    },
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Timer,
+                                        contentDescription = "TTL",
+                                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        modifier = Modifier.size(13.dp),
+                                    )
+                                    Text(
+                                        text = ttlLabel,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    )
+                                }
+                            }
+                        } else {
+                            IconButton(
+                                onClick = { ttlSecs = 30 },
+                                modifier = Modifier.size(34.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Timer,
+                                    contentDescription = "TTL",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                                    modifier = Modifier.size(19.dp),
+                                )
+                            }
+                        }
+                    }
+                }
             } else {
-                // Recording indicator bar
+                // Recording indicator capsule
                 val mins = recordingSeconds / 60
                 val secs = recordingSeconds % 60
                 val timeStr = "%d:%02d".format(mins, secs)
 
-                Row(
+                Surface(
                     modifier = Modifier
                         .weight(1f)
-                        .background(MaterialTheme.colorScheme.errorContainer, RoundedCornerShape(24.dp))
-                        .padding(12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                        .heightIn(min = 44.dp),
+                    shape = RoundedCornerShape(22.dp),
+                    color = ada.statusErrorBg,
+                    border = BorderStroke(1.dp, ada.statusErrorDot.copy(alpha = 0.35f)),
                 ) {
-                    val icon = if (mediaMode == MediaMode.VOICE) Icons.Default.Mic else Icons.Default.Videocam
-                    Icon(icon, null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(20.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text(timeStr, color = MaterialTheme.colorScheme.onErrorContainer, modifier = Modifier.weight(1f))
-
-                    if (recordState == RecordState.LOCKED) {
-                        IconButton(onClick = cancelRecording) {
-                            Icon(Icons.Default.Cancel, null, tint = MaterialTheme.colorScheme.error)
-                        }
-                        IconButton(onClick = stopAndSend) {
-                            Icon(Icons.AutoMirrored.Filled.Send, null, tint = MaterialTheme.colorScheme.primary)
-                        }
-                    } else {
-                        Text(
-                            stringResource(R.string.chat_swipe_cancel_lock_hint),
-                            color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.6f),
-                            style = MaterialTheme.typography.labelSmall,
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(ada.statusErrorDot),
                         )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = timeStr,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = ada.statusErrorFg,
+                            modifier = Modifier.weight(1f),
+                        )
+
+                        if (recordState == RecordState.LOCKED) {
+                            IconButton(
+                                onClick = cancelRecording,
+                                modifier = Modifier.size(32.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = stringResource(R.string.button_cancel),
+                                    tint = ada.statusErrorFg,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                            Spacer(Modifier.width(4.dp))
+                            FilledIconButton(
+                                onClick = stopAndSend,
+                                modifier = Modifier.size(34.dp),
+                                colors = IconButtonDefaults.filledIconButtonColors(
+                                    containerColor = MaterialTheme.colorScheme.primary,
+                                    contentColor = MaterialTheme.colorScheme.onPrimary,
+                                ),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.Send,
+                                    contentDescription = stringResource(R.string.chat_action_send),
+                                    modifier = Modifier.size(17.dp),
+                                )
+                            }
+                        } else {
+                            Text(
+                                text = stringResource(R.string.chat_swipe_cancel_lock_hint),
+                                color = ada.statusErrorFg.copy(alpha = 0.75f),
+                                style = MaterialTheme.typography.labelSmall,
+                            )
+                        }
                     }
                 }
-                Spacer(Modifier.width(4.dp))
             }
 
+            // Primary action button: Send or Voice/Video recorder
             if (text.isNotBlank() && recordState == RecordState.IDLE) {
-                FilledIconButton(onClick = { onSendText(ttlSecs) }) {
-                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = stringResource(R.string.chat_action_send))
+                FilledIconButton(
+                    onClick = { onSendText(ttlSecs) },
+                    modifier = Modifier.size(44.dp),
+                    shape = CircleShape,
+                    colors = IconButtonDefaults.filledIconButtonColors(
+                        containerColor = MaterialTheme.colorScheme.primary,
+                        contentColor = MaterialTheme.colorScheme.onPrimary,
+                    ),
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.Send,
+                        contentDescription = stringResource(R.string.chat_action_send),
+                        modifier = Modifier.size(20.dp),
+                    )
                 }
             } else if (recordState != RecordState.LOCKED) {
                 val vcConfig = LocalViewConfiguration.current
                 Box(
                     modifier = Modifier
-                        .size(40.dp)
+                        .size(44.dp)
                         .clip(CircleShape)
                         .background(
-                            if (recordState == RecordState.IDLE) MaterialTheme.colorScheme.primaryContainer
+                            if (recordState == RecordState.IDLE) MaterialTheme.colorScheme.surfaceVariant
                             else MaterialTheme.colorScheme.error,
                         )
                         .pointerInput(mediaMode) {
@@ -320,16 +441,16 @@ fun NewChatInputBar(
                         },
                     contentAlignment = Alignment.Center,
                 ) {
-                    val icon = if (mediaMode == MediaMode.VOICE) Icons.Default.Mic else Icons.Default.Videocam
+                    val icon = if (mediaMode == MediaMode.VOICE) Icons.Outlined.Mic else Icons.Outlined.Videocam
                     Icon(
-                        icon,
-                        contentDescription = "Voice/Video Message",
-                        tint = if (recordState == RecordState.IDLE) MaterialTheme.colorScheme.onPrimaryContainer
+                        imageVector = icon,
+                        contentDescription = stringResource(R.string.chat_action_voice_message),
+                        tint = if (recordState == RecordState.IDLE) MaterialTheme.colorScheme.onSurfaceVariant
                         else MaterialTheme.colorScheme.onError,
+                        modifier = Modifier.size(21.dp),
                     )
                 }
             }
         }
     }
 }
-

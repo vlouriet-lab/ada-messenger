@@ -5,49 +5,65 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use parking_lot::RwLock;
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
+use std::time::{SystemTime, UNIX_EPOCH};
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
-/// Derive a deterministic X25519 SPK for a given rotation epoch from the Ed25519
-/// signing key seed via HKDF-SHA256.
-///
-/// Epoch 0 is backward-compatible with the original `ada/spk-derive/v1` derivation.
-/// Each subsequent epoch produces a completely independent key.
-fn derive_spk_for_epoch(seed: &[u8; 32], epoch: u32) -> x25519_dalek::StaticSecret {
-    use hkdf::Hkdf;
-    use sha2::Sha256;
-    let hk = Hkdf::<Sha256>::new(None, seed);
-    // Embed the epoch in the info string so each epoch gets a distinct key.
-    // Epoch 0 keeps the original label for backward compatibility.
-    let info = if epoch == 0 {
-        "ada/spk-derive/v1".to_string()
-    } else {
-        format!("ada/spk-derive/epoch/{}", epoch)
-    };
-    let mut spk_bytes = [0u8; 32];
-    // 32-byte output — infallible (see hkdf_derive comment in symmetric.rs).
-    let _ = hk.expand(info.as_bytes(), &mut spk_bytes);
-    x25519_dalek::StaticSecret::from(spk_bytes)
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
-/// Derive a deterministic ML-KEM-768 key pair for a given rotation epoch from the Ed25519
-/// signing key seed via HKDF-SHA256.
-fn derive_pq_spk_for_epoch(seed: &[u8; 32], epoch: u32) -> (MlKem768PublicKey, MlKem768SecretKey) {
-    use hkdf::Hkdf;
-    use sha2::Sha256;
-    let hk = Hkdf::<Sha256>::new(None, seed);
-    let info = format!("ada/pq-spk-derive/epoch/{}", epoch);
-    let mut pq_seed = [0u8; 32];
-    let _ = hk.expand(info.as_bytes(), &mut pq_seed);
-    MlKem768::keygen_from_seed(&pq_seed).expect("ML-KEM-768 deterministic keygen")
+/// Generate a fresh, cryptographically independent X25519 SPK + ML-KEM-768 PQ-SPK
+/// pair from the OS CSPRNG. Unlike deterministic HKDF derivation from the Ed25519
+/// identity key, compromising the long-term identity key cannot derive past or
+/// future SPKs (true forward secrecy for X3DH / PQXDH pre-keys).
+fn generate_random_spk_bundle(signing_key: &SigningKey, epoch: u32) -> SpkBundle {
+    let spk_secret = x25519_dalek::StaticSecret::random_from_rng(OsRng);
+    let spk_public = x25519_dalek::PublicKey::from(&spk_secret).to_bytes();
+    let spk_signature = sign_spk(signing_key, &spk_public);
+    let (pq_public, pq_secret) = MlKem768::keygen().expect("OS RNG ML-KEM-768 keygen must succeed");
+    let pq_signature = sign_pq_spk(signing_key, &pq_public.0);
+    SpkBundle {
+        epoch,
+        secret: spk_secret,
+        public: spk_public,
+        signature: spk_signature,
+        pq_secret,
+        pq_public,
+        pq_signature,
+        created_at: now_secs(),
+    }
+}
+
+/// Serialisable export of a signed pre-key pair (X25519 + ML-KEM-768) for
+/// encrypted persistence in `keys.db` and grace-window retention after rotation.
+#[derive(Clone, Serialize, Deserialize, ZeroizeOnDrop)]
+pub struct SpkStateExport {
+    #[zeroize(skip)]
+    pub epoch: u32,
+    pub secret: [u8; 32],
+    #[zeroize(skip)]
+    pub public: [u8; 32],
+    #[zeroize(skip)]
+    pub signature: Vec<u8>,
+    pub pq_secret: Vec<u8>,
+    #[zeroize(skip)]
+    pub pq_public: Vec<u8>,
+    #[zeroize(skip)]
+    pub pq_signature: Vec<u8>,
+    #[zeroize(skip)]
+    pub created_at: u64,
 }
 
 /// The current signed pre-key state. Wrapped in `RwLock` inside `Identity`
 /// so the SPK can be rotated without requiring `mut` on the `Arc<Identity>`.
 pub struct SpkBundle {
-    /// Rotation epoch counter. Persisted in `IdentityExport` and incremented
-    /// each time `Identity::rotate_spk()` is called.
+    /// Rotation epoch counter. Persisted in `keys.db` and incremented each time
+    /// `Identity::rotate_spk()` is called.
     pub epoch: u32,
-    /// Current X25519 SPK secret (zeroized on drop via manual Drop).
+    /// Current X25519 SPK secret (zeroized on drop via x25519-dalek).
     pub secret: x25519_dalek::StaticSecret,
     /// Current X25519 SPK public key.
     pub public: [u8; 32],
@@ -59,6 +75,8 @@ pub struct SpkBundle {
     pub pq_public: MlKem768PublicKey,
     /// Ed25519 signature of `pq_public` by the identity signing key.
     pub pq_signature: Vec<u8>,
+    /// Unix timestamp (seconds) when this SPK pair was generated.
+    pub created_at: u64,
 }
 
 impl Drop for SpkBundle {
@@ -142,27 +160,14 @@ impl Identity {
     pub fn generate(display_name: &str) -> Self {
         let signing_key = SigningKey::generate(&mut OsRng);
         let dh_key = x25519_dalek::StaticSecret::random_from_rng(OsRng);
-        let seed = signing_key.to_bytes();
-        let spk_secret = derive_spk_for_epoch(&seed, 0);
-        let spk_public = x25519_dalek::PublicKey::from(&spk_secret).to_bytes();
-        let spk_signature = sign_spk(&signing_key, &spk_public);
-        let (pq_public, pq_secret) = derive_pq_spk_for_epoch(&seed, 0);
-        let pq_signature = sign_pq_spk(&signing_key, &pq_public.0);
+        let spk_bundle = generate_random_spk_bundle(&signing_key, 0);
         let peer_id = PeerId(*signing_key.verifying_key().as_bytes());
         Identity {
             peer_id,
             display_name: display_name.to_string(),
             signing_key,
             dh_key,
-            spk: RwLock::new(SpkBundle {
-                epoch: 0,
-                secret: spk_secret,
-                public: spk_public,
-                signature: spk_signature,
-                pq_secret,
-                pq_public,
-                pq_signature,
-            }),
+            spk: RwLock::new(spk_bundle),
         }
     }
 
@@ -207,30 +212,75 @@ impl Identity {
         self.spk.read().pq_signature.clone()
     }
 
-    /// Rotate the signed pre-key (both classical X25519 and ML-KEM-768) to a new epoch.
-    ///
-    /// Call this approximately every 7–30 days. After rotation, call
-    /// `ADACore::republish_bundle()` to update the DHT with the new SPK.
-    /// The old SPKs are zeroized when the `SpkBundle` is replaced.
-    pub fn rotate_spk(&self) {
-        let seed = self.signing_key.to_bytes();
+    /// Export the current SPK + PQ-SPK state for encrypted persistence or grace-window retention.
+    pub fn export_spk_state(&self) -> SpkStateExport {
+        let r = self.spk.read();
+        SpkStateExport {
+            epoch: r.epoch,
+            secret: r.secret.to_bytes(),
+            public: r.public,
+            signature: r.signature.clone(),
+            pq_secret: r.pq_secret.0.clone(),
+            pq_public: r.pq_public.0.clone(),
+            pq_signature: r.pq_signature.clone(),
+            created_at: r.created_at,
+        }
+    }
+
+    /// Install a previously persisted SPK + PQ-SPK state (loaded from encrypted `keys.db`).
+    pub fn install_spk_state(&self, state: &SpkStateExport) -> Result<()> {
+        if state.pq_public.len() != crate::crypto::pq::ML_KEM_768_EK_LEN
+            || state.pq_secret.len() != crate::crypto::pq::ML_KEM_768_DK_LEN
+            || state.signature.len() != 64
+            || state.pq_signature.len() != 64
+        {
+            return Err(ADAError::Crypto(
+                "Persisted SPK state has invalid key or signature length".into(),
+            ));
+        }
+        let secret = x25519_dalek::StaticSecret::from(state.secret);
+        let computed_pub = x25519_dalek::PublicKey::from(&secret).to_bytes();
+        if computed_pub != state.public {
+            return Err(ADAError::Crypto(
+                "Persisted SPK public key does not match secret key".into(),
+            ));
+        }
         let mut w = self.spk.write();
-        let new_epoch = w.epoch.saturating_add(1);
-        let new_secret = derive_spk_for_epoch(&seed, new_epoch);
-        let new_public = x25519_dalek::PublicKey::from(&new_secret).to_bytes();
-        let new_sig = sign_spk(&self.signing_key, &new_public);
-        let (new_pq_pub, new_pq_sec) = derive_pq_spk_for_epoch(&seed, new_epoch);
-        let new_pq_sig = sign_pq_spk(&self.signing_key, &new_pq_pub.0);
         *w = SpkBundle {
-            epoch: new_epoch,
-            secret: new_secret,
-            public: new_public,
-            signature: new_sig,
-            pq_secret: new_pq_sec,
-            pq_public: new_pq_pub,
-            pq_signature: new_pq_sig,
+            epoch: state.epoch,
+            secret,
+            public: state.public,
+            signature: state.signature.clone(),
+            pq_secret: MlKem768SecretKey(state.pq_secret.clone()),
+            pq_public: MlKem768PublicKey(state.pq_public.clone()),
+            pq_signature: state.pq_signature.clone(),
+            created_at: state.created_at,
         };
-        tracing::info!("[identity] SPK and PQ-SPK rotated to epoch {}", new_epoch);
+        Ok(())
+    }
+
+    /// Rotate the signed pre-key (both classical X25519 and ML-KEM-768) to a fresh
+    /// CSPRNG-generated pair at `epoch + 1`, returning the *previous* SPK state so
+    /// the caller can retain it for the grace window and zeroize/purge it afterwards.
+    pub fn rotate_spk(&self) -> SpkStateExport {
+        let mut w = self.spk.write();
+        let previous = SpkStateExport {
+            epoch: w.epoch,
+            secret: w.secret.to_bytes(),
+            public: w.public,
+            signature: w.signature.clone(),
+            pq_secret: w.pq_secret.0.clone(),
+            pq_public: w.pq_public.0.clone(),
+            pq_signature: w.pq_signature.clone(),
+            created_at: w.created_at,
+        };
+        let new_epoch = w.epoch.saturating_add(1);
+        *w = generate_random_spk_bundle(&self.signing_key, new_epoch);
+        tracing::info!(
+            "[identity] SPK and PQ-SPK rotated to random epoch {}",
+            new_epoch
+        );
+        previous
     }
 
     pub fn sign(&self, message: &[u8]) -> Vec<u8> {
@@ -276,31 +326,20 @@ impl Identity {
         }
     }
 
-    /// Restore identity from an export
+    /// Restore identity from an export.
+    /// Generates a fresh random SPK/PQ-SPK initially; `ADACore` immediately restores
+    /// the persisted SPK/PQ-SPK state from encrypted `keys.db` via `PreKeyManager::load_or_init`.
     pub fn import_secret(export: IdentityExport) -> Result<Self> {
         let signing_key = SigningKey::from_bytes(&export.signing_key_bytes);
         let dh_key = x25519_dalek::StaticSecret::from(export.dh_key_bytes);
-        let spk_secret = derive_spk_for_epoch(&export.signing_key_bytes, export.spk_epoch);
-        let spk_public = x25519_dalek::PublicKey::from(&spk_secret).to_bytes();
-        let spk_signature = sign_spk(&signing_key, &spk_public);
-        let (pq_public, pq_secret) =
-            derive_pq_spk_for_epoch(&export.signing_key_bytes, export.spk_epoch);
-        let pq_signature = sign_pq_spk(&signing_key, &pq_public.0);
+        let spk_bundle = generate_random_spk_bundle(&signing_key, export.spk_epoch);
         let peer_id = PeerId(*signing_key.verifying_key().as_bytes());
         Ok(Identity {
             peer_id,
             display_name: export.display_name.clone(),
             signing_key,
             dh_key,
-            spk: RwLock::new(SpkBundle {
-                epoch: export.spk_epoch,
-                secret: spk_secret,
-                public: spk_public,
-                signature: spk_signature,
-                pq_secret,
-                pq_public,
-                pq_signature,
-            }),
+            spk: RwLock::new(spk_bundle),
         })
     }
 
@@ -310,7 +349,8 @@ impl Identity {
     /// keypairs are identical — the `PeerId` bytes are also the iroh `NodeId` bytes.
     /// This means no additional key exchange or storage is needed.
     pub fn iroh_secret_key(&self) -> iroh::SecretKey {
-        iroh::SecretKey::from_bytes(&self.signing_key.to_bytes())
+        let seed = Zeroizing::new(self.signing_key.to_bytes());
+        iroh::SecretKey::from_bytes(&seed)
     }
 }
 

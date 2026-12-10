@@ -109,14 +109,15 @@ impl MlKem768 {
             )));
         }
 
-        let dk_array: [u8; ML_KEM_768_DK_LEN] = dk.0.as_slice().try_into().map_err(|_| {
+        let dk_raw: [u8; ML_KEM_768_DK_LEN] = dk.0.as_slice().try_into().map_err(|_| {
             ADAError::Crypto("Failed to convert DK slice to fixed array".to_string())
         })?;
+        let dk_array = zeroize::Zeroizing::new(dk_raw);
         let ct_array: [u8; ML_KEM_768_CT_LEN] = ct.0.as_slice().try_into().map_err(|_| {
             ADAError::Crypto("Failed to convert CT slice to fixed array".to_string())
         })?;
 
-        let decaps_key = ml_kem_768::DecapsKey::try_from_bytes(dk_array)
+        let decaps_key = ml_kem_768::DecapsKey::try_from_bytes(*dk_array)
             .map_err(|e| ADAError::Crypto(format!("Invalid ML-KEM-768 DK bytes: {e:?}")))?;
 
         let ciphertext = ml_kem_768::CipherText::try_from_bytes(ct_array)

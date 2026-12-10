@@ -27,8 +27,10 @@ object NotificationHelper {
         hasVideo: Boolean,
         showContent: Boolean,
     ) {
+        if (AdaCoreHolder.isInCleanMode) return
         try {
             val callIntent = Intent(context, com.ada.messenger.MainActivity::class.java).apply {
+                putExtra(com.ada.messenger.MainActivity.EXTRA_INTERNAL_AUTH, com.ada.messenger.MainActivity.INTERNAL_INTENT_TOKEN)
                 putExtra(com.ada.messenger.MainActivity.EXTRA_OPEN_CALL, true)
                 putExtra(com.ada.messenger.MainActivity.EXTRA_CALL_ID, callIdHex)
                 putExtra(com.ada.messenger.MainActivity.EXTRA_CALL_PEER, peerIdB64)
@@ -53,6 +55,7 @@ object NotificationHelper {
 
             // Direct answer action button
             val answerIntent = Intent(context, com.ada.messenger.MainActivity::class.java).apply {
+                putExtra(com.ada.messenger.MainActivity.EXTRA_INTERNAL_AUTH, com.ada.messenger.MainActivity.INTERNAL_INTENT_TOKEN)
                 putExtra(com.ada.messenger.MainActivity.EXTRA_OPEN_CALL, true)
                 putExtra(com.ada.messenger.MainActivity.EXTRA_ANSWER_NOW, true)
                 putExtra(com.ada.messenger.MainActivity.EXTRA_CALL_ID, callIdHex)
@@ -117,8 +120,10 @@ object NotificationHelper {
         convId: String,
         showContent: Boolean,
     ) {
+        if (AdaCoreHolder.isInCleanMode) return
         try {
             val deepLinkIntent = Intent(context, com.ada.messenger.MainActivity::class.java).apply {
+                putExtra(com.ada.messenger.MainActivity.EXTRA_INTERNAL_AUTH, com.ada.messenger.MainActivity.INTERNAL_INTENT_TOKEN)
                 putExtra(com.ada.messenger.MainActivity.EXTRA_OPEN_CONV, convId)
                 putExtra(com.ada.messenger.MainActivity.EXTRA_OPEN_CONV_NAME, from)
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP

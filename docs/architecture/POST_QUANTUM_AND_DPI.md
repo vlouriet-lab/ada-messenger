@@ -1,147 +1,116 @@
-# Архитектура: Постквантовая криптография (PQ) и защита от DPI в ADA Messenger
+# Архитектура: Постквантовая криптография (PQ) и защита от DPI (`DpiMorpher v2`)
 
-## 1. Введение и цели
-
-Данный документ описывает реализацию постквантовой криптографии (Post-Quantum Cryptography, PQC) и маскировки сетевого трафика (DPI Morpher) в ADA Messenger.
-
-### Ключевые требования
-1. **Защита от Harvest-Now-Decrypt-Later (HNDL)**: противники, перехватывающие и сохраняющие зашифрованный трафик сегодня, не смогут расшифровать его в будущем с появлением квантовых компьютеров (алгоритм Шора).
-2. **NIST FIPS 203 ML-KEM-768**: использование стандартизированного решёточного механизма инкапсуляции ключей (Category 3 / эквивалент AES-192).
-3. **Бесшовная деривация из Pattern Auth**: постквантовые ключи детерминированно выводятся из мастер-сида графического пароля (Argon2id), не требуя от пользователя дополнительных действий.
-4. **Маскировка DPI (DpiMorpher) и Cloudflare Bridge**: двухуровневая защита от цензуры: полиморфный обфускатор `DpiMorpher` для P2P-трафика (формат записей TLS 1.3, корзины длин и потоковое HKDF-маскирование) плюс резервный шлюз `Cloudflare Worker Bridge` с полноценным доверенным сертификатом TLS 1.3 под жесткую цензуру.
-5. **Сохранение чистоты транспорта**: строго `iroh-only` QUIC-транспорт без использования `libp2p`.
+> **Актуализировано:** Декабрь 2026 (отражает реальную кодовую базу после Этапов 0–6)  
+> **Формальная спецификация с байтовыми раскладками:** [docs/audits/CRYPTO_SPEC.md](../audits/CRYPTO_SPEC.md)
 
 ---
 
-## 2. Постквантовая криптография (`ada-core::crypto::pq`)
+## 1. Цели и архитектурные принципы
 
-### 2.1 Выбор алгоритма и параметры
-- **Алгоритм**: NIST FIPS 203 ML-KEM-768 (крейт `fips203`).
-- **Размеры ключей и структур**:
-  - Публичный ключ инкапсуляции ($EK$): **1184 байта**
-  - Секретный ключ декапсуляции ($DK$): **2400 байт** (защищён автоматическим затиранием `ZeroizeOnDrop`)
-  - Шифротекст ($CT$): **1088 байт**
-  - Общий секрет ($SS$): **32 байта**
+1. **Защита от Harvest-Now-Decrypt-Later (HNDL):** гибридное согласование ключей **X25519 + NIST FIPS 203 ML-KEM-768** (PQXDH) и постквантовый храповик **SPQR**.
+2. **Истинная Forward Secrecy pre-keys:** X25519 SPK и ML-KEM-768 PQ-SPK генерируются из `OsRng` независимо от долгосрочного мастер-ключа.
+3. **Аутентифицированная маскировка DPI (`DpiMorpher v2` / `ada-obfs-v2`):** полный отказ от устаревшего неаутентифицированного XOR-маскирования v1 в пользу **ChaCha20-Poly1305 AEAD**, эфемерного **X25519 Forward-Secret** рукопожатия, строгой фрагментации **RFC 8446 §5.1** ($\le 16\,384$ Б) и защиты от активного зондирования.
+4. **Независимость от инфраструктуры автора (`Author-Independence`):** любые мосты (`ada-bridge-node`) и Cloudflare Workers (`cf-workers/`) разворачиваются самими пользователями или независимыми операторами сообщества через [Community Operator Kit](../../operator-kit/README.md).
+5. **Чистота транспорта:** `iroh` 0.96.1 (QUIC) + `iroh-gossip` 0.96.0 без `libp2p`.
 
-### 2.2 Детерминированная деривация из графического ключа
-В [ada-core/src/identity.rs](../../ada-core/src/identity.rs):
+---
+
+## 2. Постквантовая криптография (`ada-core::crypto::pq`, `x3dh`, `ratchet`)
+
+### 2.1 Параметры ML-KEM-768
+* **Библиотека:** `fips203 = "0.4"` (NIST FIPS 203, Category 3 / эквивалент AES-192).
+* **Размеры структур:**
+  * Encapsulation Key ($EK$): **1184 байта**
+  * Decapsulation Key ($DK$): **2400 байт** (автоматическое затирание `ZeroizeOnDrop`)
+  * Ciphertext ($CT$): **1088 байт**
+  * Shared Secret ($SS$): **32 байта**
+
+### 2.2 Иерархия ключей и независимые Pre-Keys
+В [ada-core/src/pattern_auth.rs](../../ada-core/src/pattern_auth.rs) и [ada-core/src/identity.rs](../../ada-core/src/identity.rs):
 ```text
-Pattern Auth (16 ячеек x 5 цветов, 85.9 бит энтропии)
-  ↓ Argon2id (64 MiB, t=3, p=1)
-master_seed (32 байта)
-  ├─ HKDF("ada/signing-key/v1")         → Ed25519 Identity Key (32 B)
-  ├─ HKDF("ada/dh-key/v2")              → X25519 Identity Key (32 B)
-  ├─ HKDF("ada/pq-spk-derive/epoch/N")  → 32-байтный seed → ML-KEM-768 Keypair
-  └─ HKDF("ada/db-key/v1")              → SQLCipher Storage Key (32 B)
+Pattern Auth (8×8, 16 ячеек, 5 цветов, >= 3 цвета, до 85.9 бит энтропии)
+  ↓ Argon2id v0x13 (64 MiB, t=3, p=1, salt = ada_identity.salt [32 B])
+master_seed (32 B)
+  ├─ HKDF-SHA256("ada/signing-key/v1") → Ed25519 Identity Key (PeerId)
+  ├─ HKDF-SHA256("ada/dh-key/v2")      → X25519 Identity Key (IK)
+  └─ HKDF-SHA256("ada/db-enc-key/v1")  → SQLCipher DB Key (32 B)
+
+Независимо из OsRng (сохраняются зашифрованными в keys.db, окно ротации):
+  ├─ X25519 SPK    + Ed25519 подпись "ADA-SPK-v1:" || spk_public
+  ├─ ML-KEM-768    + Ed25519 подпись "ADA-PQSPK-v1:" || pq_spk_public
+  └─ X25519 OPK[100]
 ```
 
-### 2.3 PQXDH (Post-Quantum Extended Triple Diffie-Hellman)
-В [ada-core/src/crypto/x3dh.rs](../../ada-core/src/crypto/x3dh.rs):
-- `PreKeyBundle` расширен полями:
-  - `pq_spk_public: Option<Vec<u8>>` (ML-KEM-768 EK)
-  - `pq_spk_signature: Option<Vec<u8>>` (Ed25519 подпись над публичным ключом KEM)
-- **Гибридный расчет общего секрета**:
-  $$\text{IKM} = [0\text{xFF}; 32] \parallel \text{DH}_1 \parallel \text{DH}_2 \parallel \text{DH}_3 \parallel [\text{DH}_4] \parallel \text{PQ\_SharedSecret}$$
-  где `PQ_SharedSecret` — результат инкапсуляции/декапсуляции ML-KEM-768.
-- Полученный 32-байтный результат инициализирует Double Ratchet.
+### 2.3 PQXDH и защита от даунгрейда
+В [ada-core/src/crypto/x3dh.rs](../../ada-core/src/crypto/x3dh.rs) и [ada-core/src/messaging/session.rs](../../ada-core/src/messaging/session.rs):
+* Карточка контакта v4 защищена канонической Ed25519-подписью `ADA-CARD-BUNDLE-v4:` над `(version, peer_id, active_ik, spk_public, pq_spk_public, opk_public, opk_id)` — невозможна подмена `IK` или удаление `pq_spk_public` в транзите.
+* **Гибридный секрет PQXDH:**
+  $$\text{IKM} = [0\text{xFF}; 32] \parallel \text{DH}_1 \parallel \text{DH}_2 \parallel \text{DH}_3 \parallel [\text{DH}_4] \parallel \text{PQ\_SS}$$
+  $$\text{SK} = \text{HKDF-SHA256}(\text{salt}=\text{"ADA-PQXDH-salt-v1"}, \text{IKM}, \text{info}=\text{"ADA-PQXDH-v1"})$$
+* Первое сообщение привязано через Associated Data `ADA-X3DH-AD-v1: || sender || recipient || alice_ik || bob_ik` (защита от Unknown Key-Share и cross-peer relabeling).
+* `DecryptPolicy::require_pq` блокирует принудительный откат на классический X3DH для контактов с известным PQ-ключом; `x3dh_seen` предотвращает повтор рукопожатия.
 
 ### 2.4 Гибридный Double Ratchet (SPQR)
 В [ada-core/src/crypto/ratchet.rs](../../ada-core/src/crypto/ratchet.rs):
-- При каждом асимметричном шаге (смене направления диалога):
-  - Генерируется новая пара ML-KEM-768.
-  - Следующее поколение корневого ключа обновляется с подмешиванием как классического X25519 DH, так и декапсулированного секрета ML-KEM:
-    $$\text{RootKey}_{i+1}, \text{ChainKey}_{i+1} = \text{HKDF}(\text{RootKey}_i, \text{DH\_Out} \parallel \text{PQ\_Out})$$
-- При последовательных сообщениях одного отправителя KEM-ключи повторно не генерируются (работают симметричные KDF-шаги), что предотвращает оверхед по трафику.
+* При каждой смене направления диалога (DH ratchet step) обновляются оба компонента: X25519 и ML-KEM-768:
+  $$\text{RootKey}_{i+1}, \text{ChainKey}_{i+1} = \text{HKDF-SHA256}(\text{salt}=\text{RootKey}_i, \text{DH\_Out} \parallel \text{PQ\_Out}, \text{info}=\text{"ADA-PQ-RootKDF-v1"})$$
+* Каждое сообщение шифруется **AES-256-GCM** с привязкой заголовка и внешнего `AD` (`ADA-DR-AD-v1: || sender || recipient`).
+* Расшифровка выполняется транзакционно (на копии состояния): невалидный или поддельный пакет никогда не повреждает состояние храповика. Лимиты анти-DoS: `MAX_SKIP = 256` на шаг, `MAX_SKIPPED_KEYS_TOTAL = 1024` на сессию (FIFO-вытеснение с `zeroize`).
 
 ---
 
-## 3. Маскировка трафика и обход цензуры (`DpiMorpher` и Cloudflare Bridge)
-
-В системе реализована **двухуровневая (эшелонированная) защита от сетевой цензуры**:
+## 3. Эшелонированный обход цензуры (`DpiMorpher v2` и Community Bridges)
 
 ```text
 ┌────────────────────────────────────────────────────────────────────────┐
-│             1-й ЭШЕЛОН: DpiMorpher (ada-core/src/network/dpi.rs)       │
-│  • Назначение: P2P-трафик и Iroh DERP-реле без центральных серверов   │
-│  • Механизм: формат записей TLS 1.3 Record + HKDF-SHA256 маскирование  │
-│  • Защита: от пассивного DPI, сигнатурного анализа и корзин длин      │
+│   1-й ЭШЕЛОН: DpiMorpher v2 / ada-obfs-v2 (network/dpi.rs, obfs4.rs)   │
+│  • ChaCha20-Poly1305 AEAD + X25519 Forward-Secret handshake            │
+│  • Строгие TLS 1.3 записи <= 16 384 Б (RFC 8446 §5.1) + Bucket Padding │
+│  • 60s окно свежести + bounded replay cache (anti-active-probing)      │
 └───────────────────────────────────┬────────────────────────────────────┘
-                                    │
-       При агрессивных блокировках (Active Probing / ковровый бан UDP)
-                                    │
+                                    │ При ковровом бане UDP/QUIC или активных зондах
                                     ▼
 ┌────────────────────────────────────────────────────────────────────────┐
-│     2-й ЭШЕЛОН: Cloudflare Worker Bridge (cf-workers/serverless-bridge)│
-│  • Назначение: обход глубокой фильтрации государственного уровня (ТСПУ)│
-│  • Механизм: WebSocket over TLS (wss://) / HTTP POST на порт 443      │
-│  • Сертификат: настоящий X.509 от Google Trust Services / DigiCert     │
-│  • Защита: полная неотличимость от легального веб-серфинга             │
+│   2-й ЭШЕЛОН: Свои / комьюнити-мосты (ada-bridge-node / cf-workers/)   │
+│  • WebSocket over TLS (wss://, порт 443) + HTTP Mailbox                │
+│  • Настоящий X.509 сертификат домена оператора или Cloudflare CDN      │
+│  • Поддержка M-of-N кворумных подписанных манифестов                   │
+└───────────────────────────────────┬────────────────────────────────────┘
+                                    │ При полном отключении интернета (шатдаун)
+                                    ▼
+┌────────────────────────────────────────────────────────────────────────┐
+│   3-й ЭШЕЛОН: Off-Grid Radio Mesh & LAN P2P (network/mesh_radio.rs)    │
+│  • BLE Coded PHY (S=8) + L2CAP CoC, Wi-Fi Aware NAN, LAN UDP Multicast │
+│  • Ротируемые подписанные маяки BeaconV2 + персистентный SQLite DTN    │
 └────────────────────────────────────────────────────────────────────────┘
 ```
 
-### 3.1 1-й эшелон: Полиморфный `DpiMorpher` (P2P и реле)
+### 3.1 `DpiMorpher v2` и потоковый `DpiMorpherStream` (`ada-obfs-v2`)
 
-В [ada-core/src/network/dpi.rs](../../ada-core/src/network/dpi.rs):
+В [ada-core/src/network/dpi.rs](../../ada-core/src/network/dpi.rs) и [ada-core/src/bridge/obfs4.rs](../../ada-core/src/bridge/obfs4.rs):
 
-1. **Мимикрия под TLS 1.3 Record Layer:**
-   Каждый кадр оборачивается в формат записи TLS 1.3 Application Data:
-   - Заголовок записи: `0x17 0x03 0x03` (23 = Application Data, 3, 3 = TLS 1.2 legacy version per RFC 8446).
-   - 2 байта длины записи (Big-Endian).
-   - 16 байт криптографической соли (`OsRng`).
-   - Замаскированное тело полезной нагрузки и паддинг.
+1. **Отказ от XOR и нулевых ключей:**
+   * Старая схема v1 (XOR-маскирование + `u16` длина до 64 KiB + слабые/нулевые ключи) полностью заменена на **ChaCha20-Poly1305 AEAD**.
+   * Нулевые ключи `[0u8; 32]` отвергаются на уровне конструкторов (`try_from_key`, `connect_client`, `accept_server`).
+2. **Аутентифицированное Forward-Secret рукопожатие (`DpiMorpherStream`):**
+   * Клиент и сервер обмениваются 517-байтными записями TLS 1.3 (`0x17 0x03 0x03 0x02 0x00 || salt[16] || AEAD_ct[496]`).
+   * Ключи рукопожатия выводятся из per-bridge PSK + свежих солей (`ada/dpi-morpher-v2/hs-c2s`, `ada/dpi-morpher-v2/hs-s2c`), внутри передаются эфемерные публичные ключи X25519 и Unix-время.
+   * Сервер проверяет свежесть метки времени ($\le 60\text{ с}$) и ограниченную таблицу повторов (`HandshakeReplayCache`, 4096 записей) **до отправки любых ответных байтов** — активные зонды и replay-атаки получают тихий обрыв/decoy без оракула.
+   * Сессионные направленные ключи (`ada/dpi-morpher-v2/c2s`, `ada/dpi-morpher-v2/s2c`) выводятся из `PSK || X25519_DH` (с проверкой на ненулевой вклад DH).
+3. **Записи RFC 8446 §5.1 и дискретные корзины:**
+   * Любая запись на проводе имеет тело строго $\le 16\,384$ Б; полезная нагрузка до 4 МиБ прозрачно фрагментируется на последовательность записей с монотонной нумерацией.
+   * AAD каждого кадра покрывает `[5-байтный заголовок TLS || 8-байтный big-endian seq]`, предотвращая перестановку, обрезку и подмену длины.
+   * Дискретные корзины: `512, 1024, 2048, 3072, ..., 16384` Б; профили таймингов `TimingProfile::BurstSafe` (0–3 мс) и `TimingProfile::BrowserLike` (3–20 мс).
+4. **Честное ограничение `BrowserTlsProfile`:**
+   * Для TLS-мостов используется `rustls` с ALPN `["h2", "http/1.1"]`. Полноценная побайтовая подмена JA3/JA4 ClientHello с GREASE (uTLS/BoringSSL) в `rustls` недоступна и честно зафиксирована как ограничение — если цензор фильтрует именно отпечаток `rustls`, используйте внешний туннель (Tor / WARP / Sing-box / Xray) поверх системного VPN ([operator-kit/EXTERNAL_TUNNELS_GUIDE.md](../../operator-kit/EXTERNAL_TUNNELS_GUIDE.md)).
 
-2. **Потоковое маскирование (HKDF-SHA256 Stream Mask):**
-   Чтобы в потоке не было постоянных открытых заголовков ADA или повторяющихся паттернов, длина и полезная нагрузка XOR-маскируются псевдослучайной гаммой:
-   $$\text{Mask} = \text{HKDF-Expand}(\text{PRK} = \text{HKDF-Extract}(\text{Salt}, \text{Key}), \text{"ADA-DPI-TLS-STREAM-v1"}, \text{Length})$$
-   Каждый пакет получает новую соль, благодаря чему даже одинаковые сообщения выглядят как совершенно разные потоки криптографического шума с максимальной энтропией ($\approx 7.99$ бит/байт).
+### 3.2 Сводная таблица устойчивости к DPI
 
-3. **Дискретное квантование размеров (Bucket Padding):**
-   Для нейтрализации статистического анализа длин пакетов (Traffic Fingerprinting) размер любого кадра выравнивается по фиксированным корзинам:
-   $$\text{BucketSizes} = \{512, 1024, 2048, 3072, 4096, \dots\}$$
-   Свободный остаток заполняется криптографическим шумом (`OsRng`).
-
-4. **Границы P2P-обфускации:**
-   * `DpiMorpher` не требует серверов и работает на уровне отдельных пакетов.
-   * Он надежно нейтрализует пассивные анализаторы, проверку сигнатур и классификацию по длинам пакетов.
-   * **Но это не полноценный веб-сервер:** у смартфона в сотовой сети нет собственного домена и закрытого ключа от сертификата X.509. Если цензор выполняет активное зондирование (шлет проверочный запрос на сокет), он обнаружит отсутствие полноценного TLS-хэндшейка.
-
----
-
-### 3.2 2-й эшелон: Cloudflare Worker Bridge (Полноценный TLS 1.3)
-
-В [cf-workers/serverless-bridge-worker/index.js](../../cf-workers/serverless-bridge-worker/index.js):
-
-* Если интернет-провайдер или национальный фаервол (ТСПУ) начинает блокировать любой неизвестный UDP/QUIC-трафик, мессенджер задействует **Cloudflare Serverless Bridge**.
-* **Настоящие доверенные сертификаты:** Соединение устанавливается с пограничным узлом Cloudflare CDN по протоколу **WebSocket over TLS (`wss://`)** через стандартный порт **443**.
-* Сертификат выдается аккредитованными мировыми центрами сертификации (Google Trust Services / DigiCert) и принадлежит инфраструктуре Cloudflare.
-* Со стороны ТСПУ и провайдера это соединение является **100% валидным веб-трафиком HTTPS**. Заблокировать его изолированно, без блокировки самого сервиса Cloudflare, невозможно.
-* Внутри этого легального TLS-туннеля передаются сквозным образом зашифрованные пакеты ADA (ML-KEM-768 + Double Ratchet).
-
----
-
-### 3.3 Сводная таблица устойчивости к методам цензуры
-
-| Метод цензуры / DPI | Что видит цензор в DpiMorpher? | Как реагирует ADA? |
+| Метод цензуры / DPI | Защита в ADA | Эшелон |
 | :--- | :--- | :--- |
-| **Сигнатурный анализ пакетов** | Заголовок TLS 1.3 (`0x17 0x03 0x03`), внутри белый шум (HKDF) | **Обходится 1-м эшелоном** (нет сигнатур ADA) |
-| **Анализ длин пакетов (ML Fingerprint)** | Строго дискретные размеры (512, 1024, 2048 B...) | **Обходится 1-м эшелоном** (Bucket Padding) |
-| **Энтропийный анализ** | Равномерная энтропия $\approx 7.99$ бит/байт | **Обходится 1-м эшелоном** (CSPRNG шум) |
-| **Активное зондирование сокета (Active Probing)** | Сокет P2P не отдает веб-страницу и сертификат X.509 | **Переключение на 2-й эшелон** (Cloudflare Worker TLS) |
-| **Ковровая блокировка UDP / QUIC** | Пакеты UDP отбрасываются оператором | **Переключение на 2-й эшелон** (TCP/WebSocket порт 443) |
-| **Полное отключение интернета (Шатдаун)** | Отсутствие внешних маршрутов | **Переключение на 3-й эшелон** (Off-Grid Radio Mesh) |
-
----
-
-## 4. Графическая аутентификация: 5 цветов и палитра
-
-В [ada-core/src/pattern_auth.rs](../../ada-core/src/pattern_auth.rs), [PatternBoardView.kt (Android)](../../android-app/app/src/main/java/com/ada/messenger/ui/components/PatternBoardView.kt), [PatternBoardView.kt (Desktop)](../../android-app/desktopApp/src/commonMain/kotlin/com/ada/messenger/desktop/ui/components/PatternBoardView.kt):
-
-- Число цветов увеличено с 3 до **5** (`PATTERN_COLORS = 5`).
-- **Сравнение энтропии**:
-  - 3 цвета: $C(64, 16) \times 3^{16} \approx 2.10 \times 10^{22} \approx \mathbf{74.2\text{ бита}}$
-  - 5 цветов: $C(64, 16) \times 5^{16} \approx 7.45 \times 10^{25} \approx \mathbf{85.9\text{ бита}}$
-  - Рост сложности полного перебора: в **3 545 раз** ($+11.8$ бит сырой энтропии).
-- **UX палитры (`PatternColorPalette`)**:
-  - Под сеткой 8×8 отображается палитра из 5 цветов.
-  - **1 тап**: установка выбранного цвета, повторный тап того же цвета — мгновенное стирание, тап другим цветом — мгновенная перекраска.
-  - Устранена проблема 5-кратного циклического кликанья для удаления ячейки.
+| **Сигнатурный анализ и манипуляции с кадрами** | TLS 1.3 заголовок `0x17 0x03 0x03` + ChaCha20-Poly1305 AEAD с AAD | 1-й (`DpiMorpher v2`) |
+| **Статистический анализ длин пакетов** | Дискретные корзины `512..16384` Б + RFC 8446 §5.1 фрагментация | 1-й (`DpiMorpher v2`) |
+| **Активное зондирование и replay рукопожатия** | PSK-аутентифицированный X25519 FS handshake + окно 60с + replay cache + decoy | 1-й (`DpiMorpherStream`) |
+| **Ковровая блокировка UDP/QUIC** | Собственный `ada-bridge-node` или Cloudflare Worker (`wss://`, порт 443) + HTTP Mailbox | 2-й (Community Bridges) |
+| **Фильтрация по отпечатку `rustls` ClientHello** | Внешний VPN / Tor / WARP (без привязки к серверам проекта) | Внешний туннель |
+| **Полный шатдаун интернета** | BLE Coded PHY + Wi-Fi Aware NAN + LAN Multicast + DTN | 3-й (Off-Grid Radio Mesh) |

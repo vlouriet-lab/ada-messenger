@@ -576,7 +576,7 @@ websocket ada-edge.example.workers.dev:443 fp=1111111111111111111111111111111111
     <string name="unknown_contact_action_save">В контакты</string>
     <string name="unknown_contact_action_block">Блок</string>
     <string name="call_self_view_label">Вы</string>
-    <string name="group_mesh_p2p_notice">Группы работают полностью децентрализованно (P2P Mesh). Лимит 16 участников гарантирует стабильность связи и экономит заряд батареи.</string>
+    <string name="group_mesh_p2p_notice">Группы работают полностью децентрализованно (P2P Mesh с автодосинхронизацией пропусков). Групповые звонки поддерживают до 6 участников в сетке 2×3.</string>
     <string name="chat_file_saved">Файл сохранён</string>
     <string name="chat_file_save_failed">Не удалось сохранить файл</string>
 </resources>

@@ -45,8 +45,99 @@ fn runtime() -> &'static Runtime {
 
 const CALLBACK_POLL_TIMEOUT_MS: u32 = 250;
 const COMPLETED_TRANSFER_CACHE_DIR: &str = "completed_transfers";
+const COMPLETED_TRANSFER_CACHE_MAGIC: &[u8; 4] = b"ADTC";
 const MAX_COMPLETED_TRANSFER_CACHE_ENTRIES: usize = 64;
 const MAX_COMPLETED_TRANSFER_CACHE_BYTES: u64 = 512 * 1024 * 1024;
+
+fn generate_ephemeral_transfer_cache_key() -> zeroize::Zeroizing<[u8; 32]> {
+    use rand::RngCore;
+    let mut key = zeroize::Zeroizing::new([0u8; 32]);
+    rand::rngs::OsRng.fill_bytes(&mut *key);
+    key
+}
+
+fn secure_remove_file(path: &std::path::Path) {
+    use std::io::{Seek, SeekFrom, Write};
+    if let Ok(meta) = std::fs::metadata(path) {
+        let len = meta.len();
+        if len > 0 {
+            if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(path) {
+                let _ = f.seek(SeekFrom::Start(0));
+                let zeros = [0u8; 65536];
+                let mut remaining = len;
+                while remaining > 0 {
+                    let chunk = (remaining as usize).min(zeros.len());
+                    if f.write_all(&zeros[..chunk]).is_err() {
+                        break;
+                    }
+                    remaining -= chunk as u64;
+                }
+                let _ = f.sync_all();
+            }
+        }
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+fn encrypt_transfer_cache_blob(
+    key: &[u8; 32],
+    transfer_id_hex: &str,
+    plaintext: &[u8],
+) -> std::result::Result<Vec<u8>, String> {
+    use chacha20poly1305::{
+        aead::{Aead, KeyInit, Payload},
+        XChaCha20Poly1305, XNonce,
+    };
+    use rand::RngCore;
+
+    let mut nonce_bytes = [0u8; 24];
+    rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
+    let cipher = XChaCha20Poly1305::new(key.into());
+    let mut aad = Vec::with_capacity(4 + transfer_id_hex.len());
+    aad.extend_from_slice(COMPLETED_TRANSFER_CACHE_MAGIC);
+    aad.extend_from_slice(transfer_id_hex.as_bytes());
+    let ct = cipher
+        .encrypt(
+            XNonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: plaintext,
+                aad: &aad,
+            },
+        )
+        .map_err(|e| format!("transfer cache encrypt failed: {e}"))?;
+    let mut out = Vec::with_capacity(4 + 24 + ct.len());
+    out.extend_from_slice(COMPLETED_TRANSFER_CACHE_MAGIC);
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+fn decrypt_transfer_cache_blob(
+    key: &[u8; 32],
+    transfer_id_hex: &str,
+    blob: &[u8],
+) -> std::result::Result<Vec<u8>, String> {
+    use chacha20poly1305::{
+        aead::{Aead, KeyInit, Payload},
+        XChaCha20Poly1305, XNonce,
+    };
+    if blob.len() < 4 + 24 + 16 || &blob[..4] != COMPLETED_TRANSFER_CACHE_MAGIC {
+        return Err("invalid encrypted transfer cache header".into());
+    }
+    let cipher = XChaCha20Poly1305::new(key.into());
+    let mut aad = Vec::with_capacity(4 + transfer_id_hex.len());
+    aad.extend_from_slice(COMPLETED_TRANSFER_CACHE_MAGIC);
+    aad.extend_from_slice(transfer_id_hex.as_bytes());
+    cipher
+        .decrypt(
+            XNonce::from_slice(&blob[4..28]),
+            Payload {
+                msg: &blob[28..],
+                aad: &aad,
+            },
+        )
+        .map_err(|e| format!("transfer cache decrypt failed: {e}"))
+}
 
 unsafe fn read_connection_profile_arg(
     connection_profile: *const c_char,
@@ -100,7 +191,7 @@ fn prune_completed_transfer_cache(map: &mut HashMap<String, CompletedTransferCac
             break;
         };
         if let Some(entry) = map.remove(&oldest_key) {
-            let _ = std::fs::remove_file(entry.path);
+            secure_remove_file(&entry.path);
         }
     }
 
@@ -117,7 +208,7 @@ fn prune_completed_transfer_cache(map: &mut HashMap<String, CompletedTransferCac
             break;
         };
         if let Some(entry) = map.remove(&oldest_key) {
-            let _ = std::fs::remove_file(entry.path);
+            secure_remove_file(&entry.path);
         }
     }
 }
@@ -136,21 +227,29 @@ fn cache_completed_inbound_transfer(
         return;
     }
 
+    let encrypted = match encrypt_transfer_cache_blob(&handle.transfer_cache_key, &transfer_id_hex, data) {
+        Ok(ct) => ct,
+        Err(e) => {
+            tracing::warn!("completed transfer cache: {}", e);
+            return;
+        }
+    };
+
     let now_ms = unix_time_ms();
     let tmp_path = cache_dir.join(format!("{}.{}.tmp", transfer_id_hex, now_ms));
     let final_path = cache_dir.join(format!("{}.bin", transfer_id_hex));
 
-    if let Err(e) = std::fs::write(&tmp_path, data) {
+    if let Err(e) = std::fs::write(&tmp_path, &encrypted) {
         tracing::warn!("completed transfer cache: write failed: {}", e);
-        let _ = std::fs::remove_file(&tmp_path);
+        secure_remove_file(&tmp_path);
         return;
     }
     if final_path.exists() {
-        let _ = std::fs::remove_file(&final_path);
+        secure_remove_file(&final_path);
     }
     if let Err(e) = std::fs::rename(&tmp_path, &final_path) {
         tracing::warn!("completed transfer cache: rename failed: {}", e);
-        let _ = std::fs::remove_file(&tmp_path);
+        secure_remove_file(&tmp_path);
         return;
     }
 
@@ -159,13 +258,13 @@ fn cache_completed_inbound_transfer(
         file_name,
         mime_type,
         file_size,
-        cached_bytes: data.len() as u64,
+        cached_bytes: encrypted.len() as u64,
         cached_at_ms: now_ms,
     };
 
     if let Ok(mut map) = handle.completed_transfers.lock() {
         if let Some(old_entry) = map.insert(transfer_id_hex, entry) {
-            let _ = std::fs::remove_file(old_entry.path);
+            secure_remove_file(&old_entry.path);
         }
         prune_completed_transfer_cache(&mut map);
     }
@@ -174,7 +273,7 @@ fn cache_completed_inbound_transfer(
 fn clear_completed_transfer_cache(handle: &AdaCoreHandle) {
     if let Ok(mut map) = handle.completed_transfers.lock() {
         for (_, entry) in map.drain() {
-            let _ = std::fs::remove_file(entry.path);
+            secure_remove_file(&entry.path);
         }
     }
 }
@@ -192,6 +291,8 @@ fn stop_event_callback_worker(handle: &AdaCoreHandle) {
 /// Opaque handle to an ADACore instance
 pub struct AdaCoreHandle {
     pub(crate) inner: Arc<ADACore>,
+    /// Ephemeral per-handle key encrypting `completed_transfers/*.bin` on disk.
+    transfer_cache_key: zeroize::Zeroizing<[u8; 32]>,
     /// Cache of completed inbound transfers: transfer_id_hex -> temp file + metadata.
     completed_transfers: std::sync::Mutex<HashMap<String, CompletedTransferCacheEntry>>,
     // parking_lot::Mutex does not poison on panic — eliminates unwrap() abort risk in FFI
@@ -211,10 +312,22 @@ impl AdaCoreHandle {
     pub(crate) fn take_last_error(&self) -> Option<String> {
         self.last_error.lock().take()
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(inner: Arc<ADACore>) -> Self {
+        Self {
+            inner,
+            transfer_cache_key: generate_ephemeral_transfer_cache_key(),
+            completed_transfers: std::sync::Mutex::new(HashMap::new()),
+            event_callback: parking_lot::Mutex::new(None),
+            last_error: parking_lot::Mutex::new(None),
+        }
+    }
 }
 
 /// Result code returned by FFI functions
 #[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdaResult {
     Ok = 0,
     Error = 1,
@@ -278,6 +391,7 @@ pub unsafe extern "C" fn ada_core_create_with_profile(
         Ok(c) => match runtime().block_on(async { c.start().await }) {
             Ok(()) => Box::into_raw(Box::new(AdaCoreHandle {
                 inner: c,
+                transfer_cache_key: generate_ephemeral_transfer_cache_key(),
                 completed_transfers: std::sync::Mutex::new(std::collections::HashMap::new()),
                 event_callback: parking_lot::Mutex::new(None),
                 last_error: parking_lot::Mutex::new(None),
@@ -461,22 +575,55 @@ pub unsafe extern "C" fn ada_mesh_radio_process_frame(
     })
 }
 
-/// Generate compact 14-byte beacon for discovery broadcasts.
-/// Returns number of bytes written, or < 0 on error.
+/// Generate signed rotating BeaconV2 (111 bytes) for discovery broadcasts.
+/// Returns number of bytes written, or < 0 on error (including buffer too small).
 #[no_mangle]
 pub unsafe extern "C" fn ada_mesh_radio_generate_beacon(
     handle: *const AdaCoreHandle,
     out_buf: *mut u8,
     max_len: usize,
 ) -> i32 {
-    if handle.is_null() || out_buf.is_null() || max_len < 14 {
+    if handle.is_null() || out_buf.is_null() {
         return -1;
     }
     let h = &*handle;
     let beacon = h.inner.generate_mesh_beacon();
-    let copy_len = beacon.len().min(max_len);
-    std::ptr::copy_nonoverlapping(beacon.as_ptr(), out_buf, copy_len);
-    copy_len as i32
+    if max_len < beacon.len() {
+        return -2;
+    }
+    std::ptr::copy_nonoverlapping(beacon.as_ptr(), out_buf, beacon.len());
+    beacon.len() as i32
+}
+
+/// Enable or disable multi-hop epidemic DTN relay forwarding in `MeshRadioRouter`.
+#[no_mangle]
+pub unsafe extern "C" fn ada_mesh_radio_set_dtn_relay(
+    handle: *const AdaCoreHandle,
+    enabled: i32,
+) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    let h = &*handle;
+    h.inner.set_mesh_dtn_relay_enabled(enabled != 0);
+    0
+}
+
+/// Return a JSON array of active authenticated radio routes.
+/// Caller must free the returned string with `ada_string_free`.
+#[no_mangle]
+pub unsafe extern "C" fn ada_mesh_radio_list_routes(
+    handle: *const AdaCoreHandle,
+) -> *mut c_char {
+    if handle.is_null() {
+        return std::ptr::null_mut();
+    }
+    let h = &*handle;
+    let json = h.inner.list_mesh_radio_routes_json();
+    match CString::new(json) {
+        Ok(c) => c.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
 }
 
 /// Registers peer public key to 4-byte short ID mapping.
@@ -588,28 +735,12 @@ pub unsafe extern "C" fn ada_export_identity_json(
     }
 }
 
-/// Free a C string previously returned by an `ada_*` function (e.g. `ada_get_peer_id`,
-/// `ada_export_identity_json`).
-///
-/// # Safety
-/// `ptr` must have been allocated by Rust's `CString::into_raw()`.  Passing any
-/// other pointer is undefined behaviour.  Passing NULL is safe (no-op).
-#[no_mangle]
-pub unsafe extern "C" fn ada_free_string(ptr: *mut c_char) {
-    if !ptr.is_null() {
-        drop(CString::from_raw(ptr));
-    }
-}
-
-/// Send a text message
-///
-/// # Safety
 /// Export a full device snapshot as JSON.
 ///
 /// The snapshot contains identity secret material, contacts, ratchet session
 /// states, and recent messages — everything needed to pair a desktop.
 /// Returns a heap-allocated null-terminated UTF-8 string on success, or NULL
-/// on failure.  The caller must free the string via `ada_free_string`.
+/// on failure.  The caller must free the string via `ada_string_free`.
 ///
 /// # Safety
 /// `handle` must be a valid non-null pointer returned by `ada_core_create*`.
@@ -765,6 +896,7 @@ pub unsafe extern "C" fn ada_create_from_snapshot_with_pattern(
             });
             Box::into_raw(Box::new(AdaCoreHandle {
                 inner: c,
+                transfer_cache_key: generate_ephemeral_transfer_cache_key(),
                 completed_transfers: std::sync::Mutex::new(std::collections::HashMap::new()),
                 event_callback: parking_lot::Mutex::new(None),
                 last_error: parking_lot::Mutex::new(None),
@@ -781,7 +913,7 @@ pub unsafe extern "C" fn ada_create_from_snapshot_with_pattern(
 
 /// Return the hex-encoded 32-byte link key for the device sync channel.
 /// Returns NULL if no link key is configured (device not paired).
-/// The caller must free the returned C string with `ada_free_string`.
+/// The caller must free the returned C string with `ada_string_free`.
 #[no_mangle]
 pub unsafe extern "C" fn ada_get_link_key_hex(handle: *const AdaCoreHandle) -> *mut c_char {
     if handle.is_null() {
@@ -818,7 +950,7 @@ pub unsafe extern "C" fn ada_store_linked_device_sync_url(
 }
 
 /// Return the stored HTTP sync URL of the linked device, or NULL if none.
-/// The caller must free the returned string with `ada_free_string`.
+/// The caller must free the returned string with `ada_string_free`.
 #[no_mangle]
 pub unsafe extern "C" fn ada_get_linked_device_sync_url(
     handle: *const AdaCoreHandle,
@@ -872,7 +1004,7 @@ pub unsafe extern "C" fn ada_handle_sync_push(
 ///
 /// `msg_json` — UTF-8 JSON serialised `ChatMessage` (from the KV store).
 /// Returns the sealed bytes as a base64 string (for HTTP transport) or NULL on error.
-/// The caller must free with `ada_free_string`.
+/// The caller must free with `ada_string_free`.
 #[no_mangle]
 pub unsafe extern "C" fn ada_seal_sync_push_json(
     handle: *const AdaCoreHandle,
@@ -1029,7 +1161,9 @@ pub unsafe extern "C" fn ada_send_ephemeral_text(
 #[no_mangle]
 pub unsafe extern "C" fn ada_string_free(s: *mut c_char) {
     if !s.is_null() {
-        drop(CString::from_raw(s));
+        let mut bytes = CString::from_raw(s).into_bytes_with_nul();
+        use zeroize::Zeroize;
+        bytes.zeroize();
     }
 }
 
@@ -1240,6 +1374,8 @@ pub unsafe extern "C" fn ada_set_event_callback(
                     crate::api::ADAEvent::ContactUpdated(_) => 15,
                     crate::api::ADAEvent::BlobAvailable { .. } => 16,
                     crate::api::ADAEvent::ContactKeyChanged { .. } => 17,
+                    crate::api::ADAEvent::CallFailed { .. } => 18,
+                    crate::api::ADAEvent::CallUnavailable { .. } => 19,
                     _ => 0,
                 };
 
@@ -1529,6 +1665,8 @@ fn is_hidden_protocol_message(kind: &crate::messaging::types::MessageKind) -> bo
             | crate::messaging::types::MessageKind::SyncResponse { .. }
             | crate::messaging::types::MessageKind::Reaction { .. }
             | crate::messaging::types::MessageKind::IrohHint { .. }
+            | crate::messaging::types::MessageKind::BlobKey { .. }
+            | crate::messaging::types::MessageKind::DirectP2pSignal { .. }
     )
 }
 
@@ -2019,6 +2157,8 @@ pub unsafe extern "C" fn ada_get_messages_json(
                     crate::messaging::types::MessageKind::SyncRequest { .. } => return None,
                     crate::messaging::types::MessageKind::SyncResponse { .. } => return None,
                     crate::messaging::types::MessageKind::Reaction { .. } => return None,
+                    crate::messaging::types::MessageKind::BlobKey { .. } => return None,
+                    crate::messaging::types::MessageKind::DirectP2pSignal { .. } => return None,
                 };
             let status = match &m.status {
                 crate::messaging::types::MessageStatus::Sending => "sending",
@@ -2543,14 +2683,23 @@ fn event_to_json(event: &crate::api::ADAEvent, core: Option<&crate::api::ADACore
             state,
             answer_sdp,
         } => {
-            use crate::media::call::CallState;
-            let state_str = match state {
-                CallState::Ringing => "Ringing",
-                CallState::IncomingRinging => "IncomingRinging",
-                CallState::Connecting => "Connecting",
-                CallState::Active { .. } => "Active",
-                CallState::Ended { .. } => "Ended",
-                CallState::Failed(_) => "Failed",
+            use crate::media::call::{CallState, EndReason};
+            let (state_str, reason_str) = match state {
+                CallState::Ringing => ("Ringing", None),
+                CallState::IncomingRinging => ("IncomingRinging", None),
+                CallState::Connecting => ("Connecting", None),
+                CallState::Active { .. } => ("Active", None),
+                CallState::Ended { reason, .. } => (
+                    "Ended",
+                    Some(match reason {
+                        EndReason::HungUp => "hung_up".to_string(),
+                        EndReason::Rejected => "rejected".to_string(),
+                        EndReason::Busy => "busy".to_string(),
+                        EndReason::NetworkError => "failed".to_string(),
+                        EndReason::Timeout => "timeout".to_string(),
+                    }),
+                ),
+                CallState::Failed(msg) => ("Failed", Some(msg.clone())),
             };
             let mut obj = serde_json::json!({
                 "type": "CallStateChanged",
@@ -2559,6 +2708,9 @@ fn event_to_json(event: &crate::api::ADAEvent, core: Option<&crate::api::ADACore
                 "has_video": has_video,
                 "state": state_str,
             });
+            if let Some(reason) = reason_str {
+                obj["reason"] = serde_json::Value::String(reason);
+            }
             if let Some(sdp) = answer_sdp {
                 obj["answer_sdp"] = serde_json::Value::String(sdp.clone());
             }
@@ -2568,6 +2720,30 @@ fn event_to_json(event: &crate::api::ADAEvent, core: Option<&crate::api::ADACore
             );
             obj
         }
+        ADAEvent::CallFailed {
+            call_id,
+            peer,
+            has_video,
+            reason,
+        } => serde_json::json!({
+            "type": "CallFailed",
+            "call_id": hex::encode(call_id),
+            "peer": peer.to_base64(),
+            "has_video": has_video,
+            "reason": reason,
+        }),
+        ADAEvent::CallUnavailable {
+            peer,
+            has_video,
+            reason,
+            detail,
+        } => serde_json::json!({
+            "type": "CallUnavailable",
+            "peer": peer.to_base64(),
+            "has_video": has_video,
+            "reason": reason,
+            "detail": detail,
+        }),
         ADAEvent::Error(e) => serde_json::json!({"type": "Error", "message": e}),
         ADAEvent::BlobAvailable {
             from,
@@ -2800,20 +2976,23 @@ pub unsafe extern "C" fn ada_get_active_calls_json(handle: *const AdaCoreHandle)
     }
     let h = &*handle;
     let calls = runtime().block_on(async { h.inner.get_active_calls().await });
-    let arr: Vec<serde_json::Value> = calls
-        .iter()
-        .map(|call| {
+    let arr: Vec<serde_json::Value> = runtime().block_on(async {
+        let mut out = Vec::with_capacity(calls.len());
+        for call in &calls {
+            let media_route = h.inner.effective_media_route(&call.peer).await;
             let mut obj = serde_json::json!({
                 "call_id": hex::encode(call.call_id),
                 "peer": call.peer.to_base64(),
                 "has_video": call.has_video,
                 "outgoing": call.is_outgoing,
                 "state": format!("{:?}", call.state),
+                "media_route": media_route,
             });
             append_group_call_room_fields(&mut obj, call.room.clone());
-            obj
-        })
-        .collect();
+            out.push(obj);
+        }
+        out
+    });
     let json = serde_json::to_string(&arr).unwrap_or_else(|_| "[]".to_string());
     match CString::new(json) {
         Ok(s) => s.into_raw(),
@@ -3212,21 +3391,31 @@ pub unsafe extern "C" fn ada_save_transfer_to_file(
         None => return AdaResult::Error,
     };
 
-    // Copy bytes to the given path (parent dir must already exist).
-    if let Err(e) = std::fs::copy(&entry.path, &path_str) {
-        tracing::warn!(
-            "ada_save_transfer_to_file: copy to {} failed: {}",
-            path_str,
-            e
-        );
+    // Decrypt encrypted cache file and write plaintext to the destination path.
+    let encrypted_blob = match std::fs::read(&entry.path) {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::warn!("ada_save_transfer_to_file: cache read failed: {}", e);
+            return AdaResult::Error;
+        }
+    };
+    let plaintext = match decrypt_transfer_cache_blob(&h.transfer_cache_key, &tid_str, &encrypted_blob) {
+        Ok(pt) => pt,
+        Err(e) => {
+            tracing::warn!("ada_save_transfer_to_file: {}", e);
+            return AdaResult::Error;
+        }
+    };
+    if let Err(e) = std::fs::write(&path_str, &plaintext) {
+        tracing::warn!("ada_save_transfer_to_file: destination write failed: {}", e);
         return AdaResult::Error;
     }
 
-    // Copy succeeded: now remove the cache entry and its temp file.
+    // Write succeeded: securely wipe and remove the temporary encrypted cache file.
     if let Ok(mut map) = h.completed_transfers.lock() {
         map.remove(&tid_str);
     }
-    let _ = std::fs::remove_file(&entry.path);
+    secure_remove_file(&entry.path);
 
     let meta = serde_json::json!({
         "file_name": entry.file_name,
@@ -3455,6 +3644,99 @@ pub unsafe extern "C" fn ada_is_peer_direct_p2p_allowed(
     h.inner.is_peer_direct_p2p_allowed(peer)
 }
 
+/// Set the per-contact Direct P2P policy: `"never"`, `"ask_per_session"`,
+/// or `"always_for_media_and_files"` (requires verified contact).
+///
+/// # Safety: `handle`, `peer_id_b64`, and `policy` must be valid pointers.
+#[no_mangle]
+pub unsafe extern "C" fn ada_set_peer_direct_p2p_policy(
+    handle: *const AdaCoreHandle,
+    peer_id_b64: *const c_char,
+    policy: *const c_char,
+) -> AdaResult {
+    if handle.is_null() || peer_id_b64.is_null() || policy.is_null() {
+        return AdaResult::InvalidArg;
+    }
+    let policy_str = match CStr::from_ptr(policy).to_str() {
+        Ok(s) => s,
+        Err(_) => return AdaResult::InvalidArg,
+    };
+    let Some(parsed) = crate::api::DirectP2pPolicy::from_str_key(policy_str) else {
+        return AdaResult::InvalidArg;
+    };
+    contact_security_action(handle, peer_id_b64, |core, peer| {
+        core.set_peer_direct_p2p_policy(peer, parsed)
+    })
+}
+
+/// Return runtime Direct P2P status and actual route (`"relay"` / `"direct_p2p"`) for one peer as JSON.
+/// Caller must free with `ada_string_free`.
+///
+/// # Safety: `handle` and `peer_id_b64` must be valid pointers.
+#[no_mangle]
+pub unsafe extern "C" fn ada_get_direct_p2p_status_json(
+    handle: *const AdaCoreHandle,
+    peer_id_b64: *const c_char,
+) -> *mut c_char {
+    if handle.is_null() || peer_id_b64.is_null() {
+        return std::ptr::null_mut();
+    }
+    let h = &*handle;
+    let peer = match CStr::from_ptr(peer_id_b64).to_str() {
+        Ok(s) => s.to_string(),
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let json = runtime().block_on(async { h.inner.get_direct_p2p_status_json(&peer).await });
+    match CString::new(json) {
+        Ok(s) => s.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// Consent to an ephemeral Direct P2P grant for the active call/file session with `peer_id_b64`.
+///
+/// # Safety: `handle` and `peer_id_b64` must be valid pointers.
+#[no_mangle]
+pub unsafe extern "C" fn ada_grant_ephemeral_direct_p2p(
+    handle: *const AdaCoreHandle,
+    peer_id_b64: *const c_char,
+) -> AdaResult {
+    if handle.is_null() || peer_id_b64.is_null() {
+        return AdaResult::InvalidArg;
+    }
+    let h = &*handle;
+    let peer = match CStr::from_ptr(peer_id_b64).to_str() {
+        Ok(s) => s.to_string(),
+        Err(_) => return AdaResult::InvalidArg,
+    };
+    match runtime().block_on(async { h.inner.grant_ephemeral_direct_p2p(&peer).await }) {
+        Ok(()) => AdaResult::Ok,
+        Err(_) => AdaResult::Error,
+    }
+}
+
+/// Revoke an active ephemeral Direct P2P grant with `peer_id_b64`.
+///
+/// # Safety: `handle` and `peer_id_b64` must be valid pointers.
+#[no_mangle]
+pub unsafe extern "C" fn ada_revoke_ephemeral_direct_p2p(
+    handle: *const AdaCoreHandle,
+    peer_id_b64: *const c_char,
+) -> AdaResult {
+    if handle.is_null() || peer_id_b64.is_null() {
+        return AdaResult::InvalidArg;
+    }
+    let h = &*handle;
+    let peer = match CStr::from_ptr(peer_id_b64).to_str() {
+        Ok(s) => s.to_string(),
+        Err(_) => return AdaResult::InvalidArg,
+    };
+    match runtime().block_on(async { h.inner.revoke_ephemeral_direct_p2p(&peer).await }) {
+        Ok(()) => AdaResult::Ok,
+        Err(_) => AdaResult::Error,
+    }
+}
+
 /// Adopt a pending identity-key change after the user confirmed the new safety number.
 ///
 /// # Safety: `handle` valid; `peer_id_b64` a valid null-terminated UTF-8 string.
@@ -3561,16 +3843,22 @@ pub unsafe extern "C" fn ada_set_bridge_mode(
     handle: *mut AdaCoreHandle,
     mode_str: *const c_char,
 ) -> AdaResult {
-    if handle.is_null() {
-        return AdaResult::NotInitialized;
-    }
-    let h = &*handle;
-    let mode = match CStr::from_ptr(mode_str).to_str() {
-        Ok(s) => s.to_string(),
-        Err(_) => return AdaResult::InvalidArg,
-    };
-    runtime().block_on(async { h.inner.set_bridge_mode_str(&mode).await });
-    AdaResult::Ok
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return AdaResult::NotInitialized;
+        }
+        if mode_str.is_null() {
+            return AdaResult::InvalidArg;
+        }
+        let h = &*handle;
+        let mode = match CStr::from_ptr(mode_str).to_str() {
+            Ok(s) => s.to_string(),
+            Err(_) => return AdaResult::InvalidArg,
+        };
+        runtime().block_on(async { h.inner.set_bridge_mode_str(&mode).await });
+        AdaResult::Ok
+    }))
+    .unwrap_or(AdaResult::Error)
 }
 
 /// Import a signed bridge manifest JSON payload and optionally pin a trusted public key.
@@ -3687,6 +3975,101 @@ pub unsafe extern "C" fn ada_import_bridge_manifest_url(
             h.set_last_error(error.to_string());
             AdaResult::Error
         }
+    }
+}
+
+/// List all trusted manifest publishers (builtin + user-added, excluding revoked) as JSON.
+/// Caller must free with `ada_string_free`.
+///
+/// # Safety: `handle` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn ada_list_trusted_manifest_publishers_json(
+    handle: *const AdaCoreHandle,
+) -> *mut c_char {
+    if handle.is_null() {
+        return std::ptr::null_mut();
+    }
+    let h = &*handle;
+    match CString::new(h.inner.list_trusted_manifest_publishers_json()) {
+        Ok(s) => s.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// Add (or re-trust) a manifest publisher public key (32-byte hex).
+///
+/// # Safety: `handle` and `public_key_hex` must be valid pointers.
+#[no_mangle]
+pub unsafe extern "C" fn ada_add_trusted_manifest_publisher(
+    handle: *const AdaCoreHandle,
+    public_key_hex: *const c_char,
+) -> AdaResult {
+    if handle.is_null() || public_key_hex.is_null() {
+        return AdaResult::InvalidArg;
+    }
+    let h = &*handle;
+    h.clear_last_error();
+    let key = match CStr::from_ptr(public_key_hex).to_str() {
+        Ok(s) => s.trim(),
+        Err(_) => return AdaResult::InvalidArg,
+    };
+    match h.inner.add_trusted_manifest_publisher(key) {
+        Ok(()) => AdaResult::Ok,
+        Err(error) => {
+            h.set_last_error(error.to_string());
+            AdaResult::Error
+        }
+    }
+}
+
+/// Revoke ANY trusted manifest publisher key (including builtin keys) and remove its bridges.
+///
+/// # Safety: `handle` and `public_key_hex` must be valid pointers.
+#[no_mangle]
+pub unsafe extern "C" fn ada_remove_trusted_manifest_publisher(
+    handle: *const AdaCoreHandle,
+    public_key_hex: *const c_char,
+) -> AdaResult {
+    if handle.is_null() || public_key_hex.is_null() {
+        return AdaResult::InvalidArg;
+    }
+    let h = &*handle;
+    h.clear_last_error();
+    let key = match CStr::from_ptr(public_key_hex).to_str() {
+        Ok(s) => s.trim().to_string(),
+        Err(_) => return AdaResult::InvalidArg,
+    };
+    match runtime().block_on(async { h.inner.remove_trusted_manifest_publisher(&key).await }) {
+        Ok(()) => AdaResult::Ok,
+        Err(error) => {
+            h.set_last_error(error.to_string());
+            AdaResult::Error
+        }
+    }
+}
+
+/// Preview a candidate signed manifest JSON for user confirmation without applying or trusting it.
+/// Caller must free with `ada_string_free`.
+///
+/// # Safety: `handle` and `manifest_json` must be valid pointers.
+#[no_mangle]
+pub unsafe extern "C" fn ada_preview_bridge_manifest_json(
+    handle: *const AdaCoreHandle,
+    manifest_json: *const c_char,
+) -> *mut c_char {
+    if handle.is_null() || manifest_json.is_null() {
+        return std::ptr::null_mut();
+    }
+    let h = &*handle;
+    let json_str = match CStr::from_ptr(manifest_json).to_str() {
+        Ok(s) => s,
+        Err(_) => return std::ptr::null_mut(),
+    };
+    match h.inner.preview_bridge_manifest_json(json_str) {
+        Ok(preview) => CString::new(preview)
+            .map(|s| s.into_raw())
+            .unwrap_or(std::ptr::null_mut()),
+        Err(_) => std::ptr::null_mut(),
     }
 }
 
@@ -3822,6 +4205,7 @@ pub unsafe extern "C" fn ada_create_from_pattern_with_profile(
             });
             Box::into_raw(Box::new(AdaCoreHandle {
                 inner: c,
+                transfer_cache_key: generate_ephemeral_transfer_cache_key(),
                 completed_transfers: std::sync::Mutex::new(std::collections::HashMap::new()),
                 event_callback: parking_lot::Mutex::new(None),
                 last_error: parking_lot::Mutex::new(None),
@@ -3901,6 +4285,8 @@ pub unsafe extern "C" fn ada_pattern_validate_registration(
 pub unsafe extern "C" fn ada_bytes_free(ptr: *mut u8, len: usize) {
     if !ptr.is_null() && len > 0 {
         let slice = std::slice::from_raw_parts_mut(ptr, len);
+        use zeroize::Zeroize;
+        slice.zeroize();
         let _ = Box::from_raw(slice as *mut [u8]);
     }
 }
@@ -4041,6 +4427,284 @@ pub unsafe extern "C" fn ada_dpapi_unprotect(
     }
 }
 
+/// Validate PIN / passphrase strength per Stage 2.1 rules.
+/// Returns a heap-allocated JSON string (`{"valid":bool,"weak_length_warning":bool,"reason":string|null}`).
+/// Caller must free via `ada_string_free`.
+#[no_mangle]
+pub unsafe extern "C" fn ada_pin_validate_strength(
+    pin: *const c_char,
+    allow_legacy_4_digit: c_int,
+) -> *mut c_char {
+    if pin.is_null() {
+        return std::ptr::null_mut();
+    }
+    let pin_str = match CStr::from_ptr(pin).to_str() {
+        Ok(s) => s,
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let report = crate::crypto::pin_vault::validate_pin_strength(pin_str, allow_legacy_4_digit != 0);
+    let Ok(json) = serde_json::to_string(&report) else {
+        return std::ptr::null_mut();
+    };
+    match CString::new(json) {
+        Ok(c) => c.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// Seal a 3-slot Plausible Deniability ADPV3 vault bundle (Real + Clean/Dummy + Kill/Dummy)
+/// with device-calibrated Argon2id parameters (~650 ms total across all 3 slots).
+/// Caller must free the returned buffer with `ada_bytes_free`.
+#[no_mangle]
+pub unsafe extern "C" fn ada_pin_vault_seal_bundle(
+    real_pin: *const c_char,
+    clean_pin: *const c_char,
+    kill_pin: *const c_char,
+    anchor: *const u8,
+    anchor_len: usize,
+    real_cells: *const u8,
+    real_cells_len: usize,
+    is_desktop: c_int,
+    out_len: *mut usize,
+) -> *mut u8 {
+    if real_pin.is_null()
+        || anchor.is_null()
+        || anchor_len != 32
+        || real_cells.is_null()
+        || real_cells_len != 32
+        || out_len.is_null()
+    {
+        return std::ptr::null_mut();
+    }
+    let real_pin_str = match CStr::from_ptr(real_pin).to_str() {
+        Ok(s) => s,
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let clean_pin_opt = if clean_pin.is_null() {
+        None
+    } else {
+        match CStr::from_ptr(clean_pin).to_str() {
+            Ok(s) if !s.trim().is_empty() => Some(s),
+            Ok(_) => None,
+            Err(_) => return std::ptr::null_mut(),
+        }
+    };
+    let kill_pin_opt = if kill_pin.is_null() {
+        None
+    } else {
+        match CStr::from_ptr(kill_pin).to_str() {
+            Ok(s) if !s.trim().is_empty() => Some(s),
+            Ok(_) => None,
+            Err(_) => return std::ptr::null_mut(),
+        }
+    };
+    let anchor_arr: &[u8; 32] = match std::slice::from_raw_parts(anchor, 32).try_into() {
+        Ok(a) => a,
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let cells_arr: &[u8; 32] = match std::slice::from_raw_parts(real_cells, 32).try_into() {
+        Ok(a) => a,
+        Err(_) => return std::ptr::null_mut(),
+    };
+
+    // Calibrate per-slot Argon2id so verifying all 3 slots totals ~500-800 ms.
+    let cfg = crate::crypto::pin_vault::calibrate_argon2_params(220, is_desktop != 0);
+    match crate::crypto::pin_vault::seal_bundle(
+        real_pin_str,
+        clean_pin_opt,
+        kill_pin_opt,
+        anchor_arr,
+        cells_arr,
+        cfg,
+    ) {
+        Ok(sealed) => {
+            *out_len = sealed.len();
+            let mut boxed = sealed.into_boxed_slice();
+            let ptr = boxed.as_mut_ptr();
+            std::mem::forget(boxed);
+            ptr
+        }
+        Err(e) => {
+            log::error!("ada_pin_vault_seal_bundle failed: {e:?}");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Unseal a 3-slot Plausible Deniability ADPV3 vault bundle.
+/// Evaluates all 3 slots without short-circuiting.
+/// Returns JSON: `{"role":"real"|"clean"|"kill"|"none","cells_b64":string|null}`.
+/// Caller must free via `ada_string_free`.
+#[no_mangle]
+pub unsafe extern "C" fn ada_pin_vault_unseal_bundle(
+    pin: *const c_char,
+    anchor: *const u8,
+    anchor_len: usize,
+    bundle: *const u8,
+    bundle_len: usize,
+) -> *mut c_char {
+    use base64::Engine as _;
+    if pin.is_null() || anchor.is_null() || anchor_len != 32 || bundle.is_null() || bundle_len < 7 {
+        return std::ptr::null_mut();
+    }
+    let pin_str = match CStr::from_ptr(pin).to_str() {
+        Ok(s) => s,
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let anchor_arr: &[u8; 32] = match std::slice::from_raw_parts(anchor, 32).try_into() {
+        Ok(a) => a,
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let bundle_slice = std::slice::from_raw_parts(bundle, bundle_len);
+    match crate::crypto::pin_vault::unseal_bundle(pin_str, anchor_arr, bundle_slice) {
+        Ok(res) => {
+            let cells_b64 = res
+                .real_cells
+                .as_ref()
+                .map(|c| base64::engine::general_purpose::STANDARD.encode(&**c));
+            let json = serde_json::json!({
+                "role": res.role,
+                "cells_b64": cells_b64,
+            })
+            .to_string();
+            match CString::new(json) {
+                Ok(c) => c.into_raw(),
+                Err(_) => std::ptr::null_mut(),
+            }
+        }
+        Err(e) => {
+            log::error!("ada_pin_vault_unseal_bundle failed: {e:?}");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Protect desktop protocol anchor via TPM 2.0 (NCrypt) -> DPAPI + Entropy (NO plaintext fallback).
+/// Caller must free returned bytes via `ada_bytes_free` and `*out_backend` (if non-null) via `ada_string_free`.
+#[no_mangle]
+pub unsafe extern "C" fn ada_desktop_anchor_protect(
+    plaintext: *const u8,
+    plaintext_len: usize,
+    profile_salt: *const u8,
+    profile_salt_len: usize,
+    out_len: *mut usize,
+    out_backend: *mut *mut c_char,
+) -> *mut u8 {
+    if plaintext.is_null() || plaintext_len == 0 || out_len.is_null() {
+        return std::ptr::null_mut();
+    }
+    let pt = std::slice::from_raw_parts(plaintext, plaintext_len);
+    let salt = if profile_salt.is_null() || profile_salt_len == 0 {
+        &[][..]
+    } else {
+        std::slice::from_raw_parts(profile_salt, profile_salt_len)
+    };
+    match crate::crypto::dpapi::protect_desktop_anchor(pt, salt) {
+        Ok((blob, backend)) => {
+            if !out_backend.is_null() {
+                if let Ok(c) = CString::new(backend.as_str()) {
+                    *out_backend = c.into_raw();
+                }
+            }
+            *out_len = blob.len();
+            let mut boxed = blob.into_boxed_slice();
+            let ptr = boxed.as_mut_ptr();
+            std::mem::forget(boxed);
+            ptr
+        }
+        Err(e) => {
+            log::error!("ada_desktop_anchor_protect failed: {e:?}");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Unprotect desktop protocol anchor (`ADTM` TPM 2.0, `ADDP` DPAPI+entropy, or legacy DPAPI).
+/// Caller must free returned bytes via `ada_bytes_free` and `*out_backend` (if non-null) via `ada_string_free`.
+#[no_mangle]
+pub unsafe extern "C" fn ada_desktop_anchor_unprotect(
+    blob: *const u8,
+    blob_len: usize,
+    profile_salt: *const u8,
+    profile_salt_len: usize,
+    out_len: *mut usize,
+    out_backend: *mut *mut c_char,
+) -> *mut u8 {
+    if blob.is_null() || blob_len == 0 || out_len.is_null() {
+        return std::ptr::null_mut();
+    }
+    let blob_slice = std::slice::from_raw_parts(blob, blob_len);
+    let salt = if profile_salt.is_null() || profile_salt_len == 0 {
+        &[][..]
+    } else {
+        std::slice::from_raw_parts(profile_salt, profile_salt_len)
+    };
+    match crate::crypto::dpapi::unprotect_desktop_anchor(blob_slice, salt) {
+        Ok((pt, backend)) => {
+            if !out_backend.is_null() {
+                if let Ok(c) = CString::new(backend.as_str()) {
+                    *out_backend = c.into_raw();
+                }
+            }
+            *out_len = pt.len();
+            let mut boxed = pt.into_boxed_slice();
+            let ptr = boxed.as_mut_ptr();
+            std::mem::forget(boxed);
+            ptr
+        }
+        Err(e) => {
+            log::error!("ada_desktop_anchor_unprotect failed: {e:?}");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Delete persisted Windows TPM 2.0 anchor key (for Crypto-Shredding / Kill PIN / Wipe).
+/// Returns 1 if deleted, 0 otherwise.
+#[no_mangle]
+pub unsafe extern "C" fn ada_desktop_anchor_delete_tpm() -> c_int {
+    if crate::crypto::dpapi::delete_desktop_tpm_anchor_key() {
+        1
+    } else {
+        0
+    }
+}
+
+/// Enable Windows process hardening (`HeapEnableTerminationOnCorruption`).
+/// Returns 1 on success, 0 otherwise.
+#[no_mangle]
+pub unsafe extern "C" fn ada_windows_harden_process() -> c_int {
+    if crate::crypto::dpapi::windows_harden_process() {
+        1
+    } else {
+        0
+    }
+}
+
+/// Enable or disable `WDA_EXCLUDEFROMCAPTURE` on all top-level windows of the current process.
+/// Returns the number of top-level windows updated.
+#[no_mangle]
+pub unsafe extern "C" fn ada_windows_set_capture_protection(enabled: c_int) -> c_uint {
+    crate::crypto::dpapi::windows_set_capture_protection(enabled != 0)
+}
+
+/// Execute `PRAGMA wal_checkpoint(TRUNCATE)` on both SQLCipher databases (`keys.db` and `messages.db`)
+/// before reading them for encrypted Recovery Bundle export.
+#[no_mangle]
+pub unsafe extern "C" fn ada_checkpoint_databases(handle: *const AdaCoreHandle) -> AdaResult {
+    if handle.is_null() {
+        return AdaResult::NotInitialized;
+    }
+    let h = &*handle;
+    match h.inner.checkpoint_databases() {
+        Ok(()) => AdaResult::Ok,
+        Err(e) => {
+            log::error!("ada_checkpoint_databases failed: {e:?}");
+            AdaResult::Error
+        }
+    }
+}
+
 
 /// Save a peer's public bundle from the QR contact card JSON.
 ///
@@ -4090,11 +4754,18 @@ pub unsafe extern "C" fn ada_add_contact_json(
         None => return AdaResult::InvalidArg,
     };
 
+    if card.v < 2 {
+        tracing::warn!(
+            "ada_add_contact_json: rejecting unsigned v{} contact card",
+            card.v
+        );
+        return AdaResult::InvalidArg;
+    }
+
     // Decode IK (X25519 DH public).
-    // v3 cards include `ephemeral_ik` вЂ” a per-contact X25519 key that provides
-    // SimpleX-style unlinkability.  When present it MUST be used as IK_B instead
+    // v3+ cards may include `ephemeral_ik` — a per-contact X25519 key that provides
+    // SimpleX-style unlinkability. When present it MUST be used as IK_B instead
     // of the long-term `ik`, so each incognito session uses a different key.
-    // v2: use `ik`.  v1 fallback: use peer_id bytes (X3DH will fail until DHT bundle arrives).
     let dh_public: [u8; 32] = if card.v >= 3 && !card.ephemeral_ik.is_empty() {
         match b64
             .decode(&card.ephemeral_ik)
@@ -4105,9 +4776,7 @@ pub unsafe extern "C" fn ada_add_contact_json(
             None => return AdaResult::InvalidArg,
         }
     } else if card.ik.is_empty() {
-        // v1 card: no IK вЂ” use peer_id bytes as a degraded fallback.
-        // X3DH won't be possible until the peer publishes a fresh bundle via DHT.
-        peer_id_bytes
+        return AdaResult::InvalidArg;
     } else {
         match b64.decode(&card.ik).ok().and_then(|v| v.try_into().ok()) {
             Some(b) => b,
@@ -4115,32 +4784,21 @@ pub unsafe extern "C" fn ada_add_contact_json(
         }
     };
 
-    // Decode SPK signature вЂ” required for bundle verification
-    let spk_signature: Vec<u8> = if card.spk_sig.is_empty() {
-        Vec::new()
-    } else {
-        match b64.decode(&card.spk_sig) {
-            Ok(b) => b,
-            Err(_) => return AdaResult::InvalidArg,
-        }
-    };
-
-    // M-2 fix: verify SPK signature at import time (defense-in-depth; also verified
-    // again in x3dh_send on first use).  A card with an invalid or zero-length
-    // spk_sig is rejected early вЂ” gives the user an immediate error rather than
-    // a cryptic "session failed" on the first message.
-    //
-    // v1 cards have no spk_sig вЂ” skip verification there.  For v2/v3 the sig
-    // MUST be present and valid.
-    if card.v >= 2 {
-        if spk_signature.len() != 64 {
+    // Decode SPK signature — mandatory for v2+ cards.
+    let spk_signature: Vec<u8> = match b64.decode(&card.spk_sig) {
+        Ok(b) if b.len() == 64 => b,
+        Ok(b) => {
             tracing::warn!(
                 "ada_add_contact_json: v{} card has invalid spk_sig length {}",
                 card.v,
-                spk_signature.len()
+                b.len()
             );
             return AdaResult::InvalidArg;
         }
+        Err(_) => return AdaResult::InvalidArg,
+    };
+
+    {
         let tmp_bundle_for_verify = crate::crypto::x3dh::PreKeyBundle {
             ik_public: dh_public,
             spk_public,
@@ -4163,20 +4821,46 @@ pub unsafe extern "C" fn ada_add_contact_json(
     }
 
     // Decode optional one-time pre-key from the card (DH4 forward secrecy).
-    let (opk_public, opk_id) = if !card.opk.is_empty() && !card.opk_id.is_empty() {
-        let opk_bytes: Option<[u8; 32]> =
-            b64.decode(&card.opk).ok().and_then(|v| v.try_into().ok());
-        let opk_id_val: Option<u32> = card.opk_id.parse().ok();
-        match (opk_bytes, opk_id_val) {
-            (Some(pub_bytes), Some(id)) => (Some(pub_bytes), Some(id)),
-            _ => (None, None),
-        }
+    // Reject half-present or malformed OPK fields instead of silently stripping them.
+    if card.opk.is_empty() != card.opk_id.is_empty() {
+        tracing::warn!("ada_add_contact_json: half-present opk/opk_id rejected");
+        return AdaResult::InvalidArg;
+    }
+    let (opk_public, opk_id) = if !card.opk.is_empty() {
+        let opk_bytes: [u8; 32] = match b64.decode(&card.opk).ok().and_then(|v| v.try_into().ok()) {
+            Some(b) => b,
+            None => {
+                tracing::warn!("ada_add_contact_json: invalid opk encoding/length");
+                return AdaResult::InvalidArg;
+            }
+        };
+        let opk_id_val: u32 = match card.opk_id.parse() {
+            Ok(id) => id,
+            Err(_) => {
+                tracing::warn!("ada_add_contact_json: invalid opk_id");
+                return AdaResult::InvalidArg;
+            }
+        };
+        (Some(opk_bytes), Some(opk_id_val))
     } else {
         (None, None)
     };
 
-    // Decode optional post-quantum ML-KEM-768 signed pre-key from the card
-    let (pq_spk_public, pq_spk_signature) = if !card.pq_spk.is_empty() && !card.pq_spk_sig.is_empty() {
+    // Decode post-quantum ML-KEM-768 signed pre-key from the card.
+    // Reject half-present PQ fields; require PQ fields on v4+ cards so a MITM
+    // cannot silently strip post-quantum protection from modern cards.
+    if card.pq_spk.is_empty() != card.pq_spk_sig.is_empty() {
+        tracing::warn!("ada_add_contact_json: half-present pq_spk/pq_spk_sig rejected");
+        return AdaResult::InvalidArg;
+    }
+    if card.v >= 4 && card.pq_spk.is_empty() {
+        tracing::warn!(
+            "ada_add_contact_json: v{} card missing mandatory pq_spk/pq_spk_sig",
+            card.v
+        );
+        return AdaResult::InvalidArg;
+    }
+    let (pq_spk_public, pq_spk_signature) = if !card.pq_spk.is_empty() {
         let pq_bytes = match b64.decode(&card.pq_spk) {
             Ok(b) if b.len() == crate::crypto::pq::ML_KEM_768_EK_LEN => b,
             _ => {
@@ -4191,7 +4875,8 @@ pub unsafe extern "C" fn ada_add_contact_json(
                 return AdaResult::InvalidArg;
             }
         };
-        if crate::crypto::x3dh::verify_pq_spk_signature(&peer_id_bytes, &pq_bytes, &pq_sig).is_err() {
+        if crate::crypto::x3dh::verify_pq_spk_signature(&peer_id_bytes, &pq_bytes, &pq_sig).is_err()
+        {
             tracing::warn!(
                 "ada_add_contact_json: pq_spk_sig verification failed for peer {}",
                 card.id
@@ -4203,11 +4888,7 @@ pub unsafe extern "C" fn ada_add_contact_json(
         (None, None)
     };
 
-    // v4 cards bind the X3DH identity key to the Ed25519 identity.  `spk_sig` alone
-    // is not enough: it covers the signed pre-key, so a rewritten card could swap
-    // `dh_public` with a valid `spk_sig` and conduct a man-in-the-middle.  For v4+
-    // the binding is mandatory; older cards are accepted but stay unauthenticated
-    // (TOFU only), which `get_contact_security_json` reports.
+    // v4 cards bind the X3DH identity key to the Ed25519 identity.
     let ik_signature: Option<Vec<u8>> = if card.ik_sig.is_empty() {
         None
     } else {
@@ -4237,6 +4918,44 @@ pub unsafe extern "C" fn ada_add_contact_json(
         {
             tracing::warn!(
                 "ada_add_contact_json: ik_sig verification failed for peer {} — identity key substitution rejected",
+                card.id
+            );
+            return AdaResult::InvalidArg;
+        }
+    }
+
+    // Verify canonical full-bundle signature covering version, peer_id, active IK,
+    // SPK, PQ-SPK, and optional OPK + OPK ID. Mandatory on v4+ cards (prevents
+    // OPK substitution, field mix-and-match, and version stripping).
+    if card.v >= 4 && card.bundle_sig.is_empty() {
+        tracing::warn!(
+            "ada_add_contact_json: v{} card missing mandatory bundle_sig",
+            card.v
+        );
+        return AdaResult::InvalidArg;
+    }
+    if !card.bundle_sig.is_empty() {
+        let bundle_sig_bytes = match b64.decode(&card.bundle_sig) {
+            Ok(bytes) if bytes.len() == 64 => bytes,
+            _ => {
+                tracing::warn!("ada_add_contact_json: malformed bundle_sig");
+                return AdaResult::InvalidArg;
+            }
+        };
+        if crate::crypto::x3dh::verify_contact_bundle_signature(
+            &peer_id_bytes,
+            card.v,
+            &dh_public,
+            &spk_public,
+            pq_spk_public.as_deref(),
+            opk_public.as_ref(),
+            opk_id,
+            &bundle_sig_bytes,
+        )
+        .is_err()
+        {
+            tracing::warn!(
+                "ada_add_contact_json: bundle_sig verification failed for peer {}",
                 card.id
             );
             return AdaResult::InvalidArg;
@@ -4310,6 +5029,62 @@ pub unsafe extern "C" fn ada_add_relay_node(
     };
     match runtime().block_on(async { h.inner.add_relay_node(&url_str).await }) {
         Ok(_) => AdaResult::Ok,
+        Err(_) => AdaResult::Error,
+    }
+}
+
+/// Remove a custom DERP relay node URL at runtime.
+///
+/// # Safety: `handle` and `relay_url` must be valid pointers.
+#[no_mangle]
+pub unsafe extern "C" fn ada_remove_relay_node(
+    handle: *const AdaCoreHandle,
+    relay_url: *const c_char,
+) -> AdaResult {
+    if handle.is_null() || relay_url.is_null() {
+        return AdaResult::NotInitialized;
+    }
+    let h = &*handle;
+    let url_str = match CStr::from_ptr(relay_url).to_str() {
+        Ok(s) => s.to_string(),
+        Err(_) => return AdaResult::InvalidArg,
+    };
+    match runtime().block_on(async { h.inner.remove_relay_node(&url_str).await }) {
+        Ok(_) => AdaResult::Ok,
+        Err(_) => AdaResult::Error,
+    }
+}
+
+/// List configured custom DERP relays and default n0 toggle as JSON.
+/// Caller must free with `ada_string_free`.
+///
+/// # Safety: `handle` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn ada_list_relay_nodes_json(handle: *const AdaCoreHandle) -> *mut c_char {
+    if handle.is_null() {
+        return std::ptr::null_mut();
+    }
+    let h = &*handle;
+    match CString::new(h.inner.list_relay_nodes_json()) {
+        Ok(s) => s.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// Enable (`enabled != 0`) or disable (`enabled == 0`) default n0 DERP relays.
+///
+/// # Safety: `handle` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn ada_set_use_default_relays(
+    handle: *const AdaCoreHandle,
+    enabled: c_int,
+) -> AdaResult {
+    if handle.is_null() {
+        return AdaResult::NotInitialized;
+    }
+    let h = &*handle;
+    match runtime().block_on(async { h.inner.set_use_default_relays(enabled != 0).await }) {
+        Ok(()) => AdaResult::Ok,
         Err(_) => AdaResult::Error,
     }
 }
@@ -4698,6 +5473,51 @@ pub unsafe extern "C" fn ada_invite_to_group(
     }
 }
 
+/// Remove (kick) a member from a group and rotate sender keys (Owner/Admin only).
+/// Returns 0 on success.
+///
+/// # Safety
+/// All pointer arguments must be valid null-terminated UTF-8 strings.
+#[no_mangle]
+pub unsafe extern "C" fn ada_remove_group_member(
+    handle: *const AdaCoreHandle,
+    group_id_hex: *const c_char,
+    peer_id_b64: *const c_char,
+) -> AdaResult {
+    if handle.is_null() {
+        return AdaResult::NotInitialized;
+    }
+    if group_id_hex.is_null() || peer_id_b64.is_null() {
+        return AdaResult::InvalidArg;
+    }
+    let h = &*handle;
+    let hex_str = match CStr::from_ptr(group_id_hex).to_str() {
+        Ok(s) => s,
+        Err(_) => return AdaResult::InvalidArg,
+    };
+    let peer_str = match CStr::from_ptr(peer_id_b64).to_str() {
+        Ok(s) => s,
+        Err(_) => return AdaResult::InvalidArg,
+    };
+    let bytes = match hex::decode(hex_str) {
+        Ok(b) if b.len() == 16 => b,
+        _ => return AdaResult::InvalidArg,
+    };
+    let mut gid = [0u8; 16];
+    gid.copy_from_slice(&bytes);
+    let peer = match crate::identity::PeerId::from_base64(peer_str) {
+        Ok(p) => p,
+        Err(_) => return AdaResult::InvalidArg,
+    };
+    match runtime().block_on(async { h.inner.remove_group_member(gid, &peer).await }) {
+        Ok(_) => AdaResult::Ok,
+        Err(err) => {
+            h.set_last_error(err.to_string());
+            AdaResult::Error
+        }
+    }
+}
+
 /// Leave a group.
 /// Returns 0 on success.
 ///
@@ -5021,32 +5841,31 @@ pub unsafe extern "C" fn ada_start_webrtc_proxy(
     handle: *const AdaCoreHandle,
     peer_b64: *const c_char,
 ) -> u16 {
-    let core = match Some((*handle).inner.clone()) {
-        Some(c) => c,
-        None => return 0,
-    };
-    let peer_str = match std::ffi::CStr::from_ptr(peer_b64).to_str() {
-        Ok(s) => s,
-        Err(_) => return 0,
-    };
-    let peer = match crate::identity::PeerId::from_base64(peer_str) {
-        Ok(p) => p,
-        Err(_) => return 0,
-    };
-
-    // We block since FFI calls are mostly sync or we don't return future
-    // For start proxy we need the result (the port) immediately to feed to Android WebRTC
-    // So we use tokio block_on inside the FFI boundary
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    rt.block_on(async {
-        match core.start_webrtc_proxy(peer).await {
-            Ok(port) => port,
-            Err(_) => 0,
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() || peer_b64.is_null() {
+            return 0;
         }
-    })
+        let core = (*handle).inner.clone();
+        let peer_str = match std::ffi::CStr::from_ptr(peer_b64).to_str() {
+            Ok(s) => s,
+            Err(_) => return 0,
+        };
+        let peer = match crate::identity::PeerId::from_base64(peer_str) {
+            Ok(p) => p,
+            Err(_) => return 0,
+        };
+
+        // Run on the shared long-lived global Tokio runtime so background UDP
+        // proxy forwarding tasks spawned inside `start_webrtc_proxy` stay alive
+        // after this FFI call returns (unlike a temporary local runtime).
+        runtime().block_on(async {
+            match core.start_webrtc_proxy(peer).await {
+                Ok(port) => port,
+                Err(_) => 0,
+            }
+        })
+    }))
+    .unwrap_or(0)
 }
 
 #[no_mangle]
@@ -5054,20 +5873,22 @@ pub unsafe extern "C" fn ada_stop_webrtc_proxy(
     handle: *const AdaCoreHandle,
     peer_b64: *const c_char,
 ) {
-    let core = match Some((*handle).inner.clone()) {
-        Some(c) => c,
-        None => return,
-    };
-    let peer_str = match std::ffi::CStr::from_ptr(peer_b64).to_str() {
-        Ok(s) => s,
-        Err(_) => return,
-    };
-    let peer = match crate::identity::PeerId::from_base64(peer_str) {
-        Ok(p) => p,
-        Err(_) => return,
-    };
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() || peer_b64.is_null() {
+            return;
+        }
+        let core = (*handle).inner.clone();
+        let peer_str = match std::ffi::CStr::from_ptr(peer_b64).to_str() {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        let peer = match crate::identity::PeerId::from_base64(peer_str) {
+            Ok(p) => p,
+            Err(_) => return,
+        };
 
-    core.stop_webrtc_proxy(&peer);
+        core.stop_webrtc_proxy(&peer);
+    }));
 }
 
 #[cfg(test)]
@@ -5100,5 +5921,51 @@ mod tests {
         );
 
         unsafe { ada_core_free(handle) };
+    }
+
+    #[test]
+    fn ffi_null_pointers_and_webrtc_proxy_lifecycle_are_safe() {
+        // Null pointers must return safe error values without crashing/UB.
+        unsafe {
+            assert_eq!(ada_start_webrtc_proxy(std::ptr::null(), std::ptr::null()), 0);
+            ada_stop_webrtc_proxy(std::ptr::null(), std::ptr::null());
+            assert_eq!(
+                ada_set_bridge_mode(std::ptr::null_mut(), std::ptr::null()),
+                AdaResult::NotInitialized
+            );
+            assert_eq!(
+                ada_add_contact_json(std::ptr::null(), std::ptr::null()),
+                AdaResult::NotInitialized
+            );
+            ada_bytes_free(std::ptr::null_mut(), 0);
+            ada_string_free(std::ptr::null_mut());
+        }
+
+        // Valid handle + null string pointers must return InvalidArg / 0 safely.
+        let temp_dir = tempfile::tempdir().expect("temp dir should be created");
+        let display_name = CString::new("ffi-null-test").unwrap();
+        let data_dir =
+            CString::new(temp_dir.path().to_string_lossy().into_owned()).unwrap();
+        let handle = unsafe { ada_core_create(display_name.as_ptr(), data_dir.as_ptr()) };
+        assert!(!handle.is_null());
+
+        unsafe {
+            assert_eq!(
+                ada_set_bridge_mode(handle, std::ptr::null()),
+                AdaResult::InvalidArg
+            );
+            assert_eq!(ada_start_webrtc_proxy(handle, std::ptr::null()), 0);
+            ada_stop_webrtc_proxy(handle, std::ptr::null());
+        }
+
+        // Start & stop WebRtcProxy on the shared long-lived runtime (does not abort proxy task).
+        let peer = crate::identity::Identity::generate("Peer");
+        let peer_c = CString::new(peer.peer_id.to_base64()).unwrap();
+        let port = unsafe { ada_start_webrtc_proxy(handle, peer_c.as_ptr()) };
+        assert!(port > 0, "ada_start_webrtc_proxy should bind an ephemeral UDP port");
+        unsafe {
+            ada_stop_webrtc_proxy(handle, peer_c.as_ptr());
+            ada_core_free(handle);
+        }
     }
 }

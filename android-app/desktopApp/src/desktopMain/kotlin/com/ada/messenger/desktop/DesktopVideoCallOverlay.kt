@@ -3,6 +3,7 @@ package com.ada.messenger.desktop
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -10,6 +11,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -28,14 +31,15 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.awt.SwingPanel
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toComposeImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -46,6 +50,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CallEnd
 import androidx.compose.material.icons.filled.CloseFullscreen
 import androidx.compose.material.icons.filled.FlipCameraAndroid
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.OpenInFull
@@ -60,11 +65,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import com.ada.messenger.desktop.core.DesktopVideoCallUiState
 import com.ada.messenger.desktop.model.DesktopActiveCall
-import java.awt.Graphics
-import java.awt.Graphics2D
-import java.awt.RenderingHints
+import com.ada.messenger.desktop.ui.components.InitialsAvatar
 import java.awt.image.BufferedImage
-import javax.swing.JPanel
 import kotlinx.coroutines.delay
 
 private const val CONTROLS_AUTO_HIDE_DELAY_MS = 2800L
@@ -77,6 +79,7 @@ fun DesktopVideoCallOverlay(
     onSetLocalAudioEnabled: (Boolean) -> Unit,
     onSetLocalVideoEnabled: (Boolean) -> Unit,
     onCycleAudioOutput: () -> Unit,
+    onCycleAudioInput: () -> Unit = {},
     onCycleVideoDevice: () -> Unit,
     onToggleScreenShare: () -> Unit,
     onHangup: () -> Unit,
@@ -116,6 +119,7 @@ fun DesktopVideoCallOverlay(
         "Источник видео не найден"
     }
     val audioSummary = videoState.activeAudioOutputLabel?.let { "Выход: ${compactLabel(it)}" } ?: "Выход: системный"
+    val micSummary = videoState.activeAudioInputLabel?.let { "Микрофон: ${compactLabel(it)}" }
     val collapsedFrame = videoState.remoteFrame ?: videoState.localFrame
 
     val revealControls by rememberUpdatedState(
@@ -170,17 +174,82 @@ fun DesktopVideoCallOverlay(
         return
     }
 
+    val isGroupGrid = activeCall.groupId != null || activeCall.participants.size >= 2
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(Color(0xFF02060B)),
     ) {
-        VideoFrameSurface(
-            image = videoState.remoteFrame,
-            placeholder = remotePlaceholder,
-            modifier = Modifier.fillMaxSize(),
-            scaleMode = VideoScaleMode.Crop,
-        )
+        if (isGroupGrid) {
+            // Unified 2x2 / 2x3 Skia grid for group video calls (up to 6 participants)
+            val remoteList = activeCall.participants.distinct().take(5)
+                .ifEmpty { listOfNotNull(activeCall.peerId.takeIf { it.isNotBlank() }) }
+            val cells: List<String?> = remoteList + listOf(null) // null = self-view
+            val rows = cells.chunked(if (cells.size <= 4) 2 else 3)
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 24.dp, vertical = 128.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                rows.forEach { rowItems ->
+                    Row(
+                        modifier = Modifier.weight(1f).fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        rowItems.forEachIndexed { idx, cellPeer ->
+                            if (cellPeer == null) {
+                                Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                                    VideoFrameSurface(
+                                        image = videoState.localFrame,
+                                        placeholder = localPlaceholder.ifBlank { "Вы" },
+                                        modifier = Modifier.fillMaxSize(),
+                                        scaleMode = VideoScaleMode.Crop,
+                                    )
+                                    MiniStatusChip(
+                                        text = if (videoState.isScreenSharing) "Ваш экран" else "Вы",
+                                        modifier = Modifier.align(Alignment.BottomStart).padding(10.dp),
+                                    )
+                                }
+                            } else {
+                                val isPrimary = idx == 0 && cellPeer == remoteList.firstOrNull()
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxHeight()
+                                        .clip(RoundedCornerShape(22.dp))
+                                        .background(Color(0xFF0B141E))
+                                        .border(1.dp, Color(0xFF213447), RoundedCornerShape(22.dp)),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    if (isPrimary && videoState.remoteFrame != null) {
+                                        VideoFrameSurface(
+                                            image = videoState.remoteFrame,
+                                            placeholder = remotePlaceholder,
+                                            modifier = Modifier.fillMaxSize(),
+                                            scaleMode = VideoScaleMode.Crop,
+                                        )
+                                    } else {
+                                        InitialsAvatar(name = cellPeer.take(8), size = 76.dp, fontSize = 28.sp)
+                                    }
+                                    MiniStatusChip(
+                                        text = cellPeer.take(10) + "…",
+                                        modifier = Modifier.align(Alignment.BottomStart).padding(10.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            VideoFrameSurface(
+                image = videoState.remoteFrame,
+                placeholder = remotePlaceholder,
+                modifier = Modifier.fillMaxSize(),
+                scaleMode = VideoScaleMode.Crop,
+            )
+        }
 
         Box(
             modifier = Modifier
@@ -201,7 +270,7 @@ fun DesktopVideoCallOverlay(
                 },
         )
 
-        if (localPreviewVisible) {
+        if (localPreviewVisible && !isGroupGrid) {
             Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
@@ -257,8 +326,17 @@ fun DesktopVideoCallOverlay(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 StatusChip(
-                    text = if (videoState.remoteFrame != null) "Видео активно" else "Прямой видеозвонок",
-                    accent = if (videoState.remoteFrame != null) Color(0xFF57D17A) else Color(0xFF7CB7FF),
+                    text = when {
+                        videoState.isReconnecting -> "Переподключение…"
+                        activeCall.groupId != null -> "Групповой видеозвонок (${(activeCall.participants.size + 1).coerceAtMost(6)}/6)"
+                        videoState.remoteFrame != null -> "Видео активно"
+                        else -> "Прямой видеозвонок"
+                    },
+                    accent = when {
+                        videoState.isReconnecting -> Color(0xFFFFC857)
+                        videoState.remoteFrame != null -> Color(0xFF57D17A)
+                        else -> Color(0xFF7CB7FF)
+                    },
                 )
                 Text(
                     text = activeCall.displayName,
@@ -280,6 +358,7 @@ fun DesktopVideoCallOverlay(
                 ) {
                     InfoChip(text = sourceSummary)
                     InfoChip(text = audioSummary)
+                    micSummary?.let { InfoChip(text = it) }
                 }
             }
         }
@@ -339,6 +418,13 @@ fun DesktopVideoCallOverlay(
                         enabled = videoState.audioOutputCount > 1,
                         onClick = onCycleAudioOutput,
                     )
+                    if (videoState.audioInputCount > 1) {
+                        RoundControlButton(
+                            icon = Icons.Default.GraphicEq,
+                            label = "Вход",
+                            onClick = onCycleAudioInput,
+                        )
+                    }
                     RoundControlButton(
                         icon = if (localPreviewVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
                         label = if (localPreviewVisible) "Скрыть себя" else "Показать себя",
@@ -576,9 +662,12 @@ private fun CompactIconButton(
 }
 
 @Composable
-private fun MiniStatusChip(text: String) {
+private fun MiniStatusChip(
+    text: String,
+    modifier: Modifier = Modifier,
+) {
     Box(
-        modifier = Modifier
+        modifier = modifier
             .clip(RoundedCornerShape(999.dp))
             .background(Color(0xB0121D28))
             .border(1.dp, Color(0x55344759), RoundedCornerShape(999.dp))
@@ -647,24 +736,23 @@ private fun VideoFrameSurface(
     scaleMode: VideoScaleMode = VideoScaleMode.Fit,
 ) {
     val surfaceShape = RoundedCornerShape(22.dp)
+    val composeBitmap = remember(image) {
+        image?.let { runCatching { it.toComposeImageBitmap() }.getOrNull() }
+    }
     Box(
         modifier = modifier
             .clip(surfaceShape)
             .background(Color(0xFF02060B))
             .border(1.dp, Color(0xFF1B2632), surfaceShape),
     ) {
-        SwingPanel(
-            factory = { VideoCanvasPanel() },
-            modifier = Modifier.fillMaxSize(),
-            background = Color(0xFF02060B),
-            update = { panel ->
-                panel.currentImage = image
-                panel.scaleMode = scaleMode
-                panel.repaint()
-            },
-        )
-
-        if (image == null) {
+        if (composeBitmap != null) {
+            Image(
+                bitmap = composeBitmap,
+                contentDescription = null,
+                contentScale = if (scaleMode == VideoScaleMode.Crop) ContentScale.Crop else ContentScale.Fit,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -679,39 +767,6 @@ private fun VideoFrameSurface(
                     modifier = Modifier.padding(horizontal = 24.dp),
                 )
             }
-        }
-    }
-}
-
-private class VideoCanvasPanel : JPanel() {
-    var currentImage: BufferedImage? = null
-    var scaleMode: VideoScaleMode = VideoScaleMode.Fit
-
-    override fun paintComponent(graphics: Graphics) {
-        super.paintComponent(graphics)
-        val g2 = graphics.create() as Graphics2D
-        try {
-            g2.color = java.awt.Color(0x02, 0x06, 0x0B)
-            g2.fillRect(0, 0, width, height)
-            g2.setRenderingHint(
-                RenderingHints.KEY_INTERPOLATION,
-                RenderingHints.VALUE_INTERPOLATION_BILINEAR,
-            )
-            val image = currentImage ?: return
-            val widthRatio = width.toDouble() / image.width.toDouble()
-            val heightRatio = height.toDouble() / image.height.toDouble()
-            val scale = if (scaleMode == VideoScaleMode.Crop) {
-                maxOf(widthRatio, heightRatio)
-            } else {
-                minOf(widthRatio, heightRatio)
-            }
-            val drawWidth = (image.width * scale).toInt().coerceAtLeast(1)
-            val drawHeight = (image.height * scale).toInt().coerceAtLeast(1)
-            val drawX = (width - drawWidth) / 2
-            val drawY = (height - drawHeight) / 2
-            g2.drawImage(image, drawX, drawY, drawWidth, drawHeight, null)
-        } finally {
-            g2.dispose()
         }
     }
 }

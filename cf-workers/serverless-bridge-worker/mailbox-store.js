@@ -55,6 +55,7 @@ export function rowToEnvelope(row) {
 
 export const DEFAULT_LIMITS = {
   maxQueuePerPeer: 256,
+  maxTotalQueued: 8192,
   maxPullPerRequest: 64,
   maxWireBytes: 4 * 1024 * 1024,
   mailboxTtlMs: DEFAULT_MAILBOX_TTL_MS,
@@ -122,6 +123,8 @@ export class MailboxStore {
     if (fields.wireHex.length / 2 > this.limits.maxWireBytes) {
       throw Object.assign(new Error("bridge envelope exceeds size limit"), { status: 413 });
     }
+    const clampedExpiryMs = envelopeExpiryMs(envelope, nowMs, this.limits.mailboxTtlMs);
+    const clampedExpirySecs = Math.floor(clampedExpiryMs / 1000);
     const cursor = this.sql.exec(
       `INSERT OR IGNORE INTO mailbox
          (recipient_hex, message_id_hex, sender_hex, lane, wire_hex,
@@ -132,11 +135,19 @@ export class MailboxStore {
       fields.senderHex,
       envelope.lane,
       fields.wireHex,
-      fields.createdAtMs > 0 ? fields.createdAtMs : nowMs,
-      envelopeExpiryMs(envelope, nowMs, this.limits.mailboxTtlMs),
-      fields.expiresAt,
+      // Always stamp created_at_ms on the server so clients cannot spoof ordering or age metrics.
+      nowMs,
+      clampedExpiryMs,
+      clampedExpirySecs,
     );
     return cursor.rowsWritten ?? 0;
+  }
+
+  totalQueued(nowMs = Date.now()) {
+    const row = this.sql
+      .exec("SELECT COUNT(*) AS total FROM mailbox WHERE expires_at_ms > ?", nowMs)
+      .toArray()[0];
+    return Number(row?.total || 0);
   }
 
   hasEnvelope(recipientHex, messageIdHex) {

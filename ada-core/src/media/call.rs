@@ -352,7 +352,7 @@ impl CallManager {
         Ok(answer_sdp)
     }
 
-    /// Hang up a call
+    /// Hang up a call (local user action).
     pub async fn hangup(&self, call_id: CallId) -> Result<()> {
         let mut calls = self.calls.write().await;
         if let Some(call) = calls.get(&call_id) {
@@ -378,7 +378,51 @@ impl CallManager {
         Ok(())
     }
 
-    /// Set remote SDP (answer received)
+    /// Hang up a call in response to a remote peer's `Hangup` signal.
+    /// Enforces `call.peer == *from` so a third party cannot tear down someone else's call.
+    /// Returns `Ok(Some((has_video, is_outgoing, duration_secs)))` if the call existed and matched,
+    /// `Ok(None)` if no call with `call_id` exists, or `Err` if `from` does not match `call.peer`.
+    pub async fn hangup_from_peer(
+        &self,
+        call_id: CallId,
+        from: &PeerId,
+    ) -> Result<Option<(bool, bool, u64)>> {
+        let mut calls = self.calls.write().await;
+        let Some(call) = calls.get(&call_id) else {
+            return Ok(None);
+        };
+        if call.peer != *from {
+            return Err(ADAError::Media(format!(
+                "Unauthorized hangup for call {} from peer {} (expected {})",
+                hex::encode(call_id),
+                from,
+                call.peer
+            )));
+        }
+        let duration = match *call.connected_at.read().await {
+            Some(t) => unix_now().saturating_sub(t),
+            None => 0,
+        };
+        let has_video = call.has_video;
+        let is_outgoing = matches!(call.direction, CallDirection::Outgoing);
+        call.transition(CallState::Ended {
+            duration_secs: duration,
+            reason: EndReason::HungUp,
+        })
+        .await;
+        let _ = self
+            .event_tx
+            .send(CallEvent::CallEnded {
+                call_id,
+                reason: EndReason::HungUp,
+                duration_secs: duration,
+            })
+            .await;
+        calls.remove(&call_id);
+        Ok(Some((has_video, is_outgoing, duration)))
+    }
+
+    /// Set remote SDP (answer received, local/unauthenticated helper kept for unit tests).
     pub async fn set_remote_sdp(&self, call_id: CallId, sdp: String) -> Result<()> {
         validate_sdp(&sdp)?;
         let calls = self.calls.read().await;
@@ -399,13 +443,79 @@ impl CallManager {
         Ok(())
     }
 
-    /// Add ICE candidate from remote peer
+    /// Set remote SDP from a network peer, enforcing `call.peer == *from`.
+    pub async fn set_remote_sdp_from_peer(
+        &self,
+        call_id: CallId,
+        from: &PeerId,
+        sdp: String,
+    ) -> Result<()> {
+        validate_sdp(&sdp)?;
+        let calls = self.calls.read().await;
+        let call = calls
+            .get(&call_id)
+            .ok_or(ADAError::Media("Call not found".into()))?;
+        if call.peer != *from {
+            return Err(ADAError::Media(format!(
+                "Unauthorized remote SDP for call {} from peer {} (expected {})",
+                hex::encode(call_id),
+                from,
+                call.peer
+            )));
+        }
+        *call.remote_sdp.write().await = Some(sdp);
+        *call.connected_at.write().await = Some(unix_now());
+        call.transition(CallState::Active {
+            started_at: unix_now(),
+            has_video: call.has_video,
+        })
+        .await;
+        let _ = self
+            .event_tx
+            .send(CallEvent::CallConnected { call_id })
+            .await;
+        Ok(())
+    }
+
+    /// Add ICE candidate from remote peer (internal helper).
     pub async fn add_ice_candidate(&self, call_id: CallId, candidate: IceCandidate) -> Result<()> {
         let calls = self.calls.read().await;
         if let Some(call) = calls.get(&call_id) {
             call.add_ice_candidate(candidate).await;
         }
         Ok(())
+    }
+
+    /// Add ICE candidate from a network peer, enforcing `call.peer == *from`.
+    pub async fn add_ice_candidate_from_peer(
+        &self,
+        call_id: CallId,
+        from: &PeerId,
+        candidate: IceCandidate,
+    ) -> Result<()> {
+        let calls = self.calls.read().await;
+        let call = calls
+            .get(&call_id)
+            .ok_or(ADAError::Media("Call not found".into()))?;
+        if call.peer != *from {
+            return Err(ADAError::Media(format!(
+                "Unauthorized ICE candidate for call {} from peer {}",
+                hex::encode(call_id),
+                from
+            )));
+        }
+        call.add_ice_candidate(candidate).await;
+        Ok(())
+    }
+
+    /// Returns `true` iff `call_id` exists in `CallManager` and belongs to `from`.
+    pub async fn verify_call_peer(&self, call_id: CallId, from: &PeerId) -> bool {
+        self.calls
+            .read()
+            .await
+            .get(&call_id)
+            .map(|c| c.peer == *from)
+            .unwrap_or(false)
     }
 
     pub async fn active_calls(&self) -> Vec<CallId> {
@@ -461,33 +571,59 @@ impl CallManager {
         }
         0
     }
+}
 
-    /// Check for timed-out ringing and connecting calls.
-    ///
-    /// Call periodically (e.g. every few seconds) to ensure unanswered calls
-    /// don't linger indefinitely. Ringing calls are ended after
-    /// [`RING_TIMEOUT_SECS`] and connecting calls after an additional
-    /// [`ICE_TIMEOUT_SECS`].
-    pub async fn check_timeouts(&self) -> usize {
+/// Metadata returned for each call cleaned up by `check_timeouts_detailed`.
+#[derive(Clone, Debug)]
+pub struct TimedOutCall {
+    pub call_id: CallId,
+    pub peer: PeerId,
+    pub has_video: bool,
+    pub is_outgoing: bool,
+    pub reason: EndReason,
+    pub reason_detail: String,
+}
+
+impl CallManager {
+    /// Check for timed-out ringing and connecting calls, returning full metadata
+    /// so the caller can persist `call_log` entries ("missed"/"timeout") and emit
+    /// UI events (`CallStateChanged` / `CallFailed`).
+    pub async fn check_timeouts_detailed(&self) -> Vec<TimedOutCall> {
         let now = unix_now();
         let calls = self.calls.read().await;
         let mut timed_out = Vec::new();
 
         for (&id, call) in calls.iter() {
             let state = call.state.read().await.clone();
+            let is_outgoing = matches!(call.direction, CallDirection::Outgoing);
             match state {
                 CallState::Ringing | CallState::IncomingRinging => {
                     if now.saturating_sub(call.created_at) >= RING_TIMEOUT_SECS {
-                        timed_out.push((id, "Ring timeout".to_string(), EndReason::Timeout));
+                        let detail = if is_outgoing {
+                            "No answer (ring timeout)".to_string()
+                        } else {
+                            "Missed incoming call".to_string()
+                        };
+                        timed_out.push(TimedOutCall {
+                            call_id: id,
+                            peer: call.peer.clone(),
+                            has_video: call.has_video,
+                            is_outgoing,
+                            reason: EndReason::Timeout,
+                            reason_detail: detail,
+                        });
                     }
                 }
                 CallState::Connecting => {
                     if now.saturating_sub(call.created_at) >= RING_TIMEOUT_SECS + ICE_TIMEOUT_SECS {
-                        timed_out.push((
-                            id,
-                            "ICE negotiation timeout".to_string(),
-                            EndReason::Timeout,
-                        ));
+                        timed_out.push(TimedOutCall {
+                            call_id: id,
+                            peer: call.peer.clone(),
+                            has_video: call.has_video,
+                            is_outgoing,
+                            reason: EndReason::Timeout,
+                            reason_detail: "ICE negotiation timeout".to_string(),
+                        });
                     }
                 }
                 _ => {}
@@ -495,32 +631,39 @@ impl CallManager {
         }
         drop(calls);
 
-        let count = timed_out.len();
-        for (id, reason_str, reason) in timed_out {
-            // Use a write lock so timed-out calls are removed from the map immediately.
-            // Without removal, Ended calls accumulate and a late re-invite for the same
-            // call_id would be rejected as a "duplicate" by handle_incoming.
+        for entry in &timed_out {
             let mut calls = self.calls.write().await;
-            if let Some(call) = calls.get(&id) {
+            if let Some(call) = calls.get(&entry.call_id) {
                 call.transition(CallState::Ended {
                     duration_secs: 0,
-                    reason: reason.clone(),
+                    reason: entry.reason.clone(),
                 })
                 .await;
             }
-            calls.remove(&id);
+            calls.remove(&entry.call_id);
             drop(calls);
             let _ = self
                 .event_tx
                 .send(CallEvent::CallEnded {
-                    call_id: id,
-                    reason,
+                    call_id: entry.call_id,
+                    reason: entry.reason.clone(),
                     duration_secs: 0,
                 })
                 .await;
-            tracing::info!("[call] {} for call {:?}", reason_str, hex::encode(id));
+            tracing::info!(
+                "[call] {} for call {:?}",
+                entry.reason_detail,
+                hex::encode(entry.call_id)
+            );
         }
-        count
+        timed_out
+    }
+}
+
+impl CallManager {
+    /// Check for timed-out ringing and connecting calls.
+    pub async fn check_timeouts(&self) -> usize {
+        self.check_timeouts_detailed().await.len()
     }
 }
 

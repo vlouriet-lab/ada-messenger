@@ -338,10 +338,7 @@ impl BridgeConnection {
             Self::Obfs4(s) => s.send(data).await,
             Self::WebSocket(s) => s.send(data).await,
             Self::DomainFront(s) => s.send(data).await,
-            Self::Meek(s) => {
-                s.round_trip(data).await?;
-                Ok(())
-            }
+            Self::Meek(s) => s.send_frame_bytes(data).await,
             Self::Tcp(s) => {
                 use tokio::io::AsyncWriteExt;
                 s.write_all(data)
@@ -383,7 +380,7 @@ impl BridgeConnection {
                 buf.truncate(n);
                 Ok(buf)
             }
-            Self::Meek(s) => s.round_trip(&[]).await,
+            Self::Meek(s) => s.recv_frame_bytes().await,
             Self::Tcp(s) => {
                 use tokio::io::AsyncReadExt;
                 let mut buf = vec![0u8; 65536];
@@ -416,11 +413,18 @@ impl BridgeConnection {
     }
 }
 
-/// Bridge manager with connectivity probing and fallback
+/// TTL cache durations for bridge health probes (Stage 5).
+/// Avoids re-probing every bridge on every single send/reconnect attempt.
+pub const BRIDGE_HEALTH_REACHABLE_TTL_MS: u64 = 30_000;
+pub const BRIDGE_HEALTH_UNREACHABLE_TTL_MS: u64 = 15_000;
+
+/// Bridge manager with connectivity probing, TTL health cache, and fallback
 pub struct BridgeManager {
     bridges: Vec<BridgeConfig>,
     /// Which bridges are currently reachable
     reachability: HashMap<String, bool>,
+    /// Timestamp (ms) when each bridge's reachability was last verified or updated.
+    reachability_checked_at_ms: HashMap<String, u64>,
     /// Repeated failures temporarily trip a simple circuit breaker.
     failure_counts: HashMap<String, u8>,
     cooldown_until_ms: HashMap<String, u64>,
@@ -432,6 +436,8 @@ pub struct BridgeManager {
     /// Unix-second timestamp of the last reputation update per bridge.
     /// Used by `apply_decay` to account for elapsed time when loading scores.
     reputation_updated_at: HashMap<String, i64>,
+    /// Local peer ID hex (64 chars) sent via `X-Ada-Peer` for sharded DO bridges.
+    local_peer_id_hex: Option<String>,
 }
 
 impl BridgeManager {
@@ -439,12 +445,18 @@ impl BridgeManager {
         BridgeManager {
             bridges: Vec::new(),
             reachability: HashMap::new(),
+            reachability_checked_at_ms: HashMap::new(),
             failure_counts: HashMap::new(),
             cooldown_until_ms: HashMap::new(),
             current_mode: ObfuscationMode::Auto,
             reputation_scores: HashMap::new(),
             reputation_updated_at: HashMap::new(),
+            local_peer_id_hex: None,
         }
+    }
+
+    pub fn set_local_peer_id(&mut self, peer_id: &[u8; 32]) {
+        self.local_peer_id_hex = Some(hex::encode(peer_id));
     }
 
     pub fn add_bridge(&mut self, bridge: BridgeConfig) {
@@ -478,8 +490,11 @@ impl BridgeManager {
                     && std::mem::discriminant(&candidate.protocol)
                         == std::mem::discriminant(&bridge.protocol))
         }) {
+            let id = existing.id.clone();
             *existing = bridge;
+            self.reachability_checked_at_ms.remove(&id);
         } else {
+            self.reachability_checked_at_ms.remove(&bridge.id);
             self.bridges.push(bridge);
         }
     }
@@ -504,15 +519,17 @@ impl BridgeManager {
 
     /// Mark a bridge as unreachable
     pub fn mark_failed(&mut self, id: &str) {
+        let now_ms = unix_now_ms();
         self.reachability.insert(id.to_string(), false);
+        self.reachability_checked_at_ms.insert(id.to_string(), now_ms);
         let failures = self.failure_counts.entry(id.to_string()).or_insert(0);
         *failures = failures.saturating_add(1);
         if *failures >= 3 {
             self.cooldown_until_ms
-                .insert(id.to_string(), unix_now_ms() + 30_000);
+                .insert(id.to_string(), now_ms + 30_000);
         }
         // Update reputation score.
-        let now_secs = (unix_now_ms() / 1000) as i64;
+        let now_secs = (now_ms / 1000) as i64;
         let prev = self.reputation_score_decayed(id, now_secs);
         let updated = relay_reputation::score_after_event(prev, false);
         self.reputation_scores.insert(id.to_string(), updated);
@@ -521,11 +538,13 @@ impl BridgeManager {
 
     /// Mark a bridge as reachable
     pub fn mark_reachable(&mut self, id: &str) {
+        let now_ms = unix_now_ms();
         self.reachability.insert(id.to_string(), true);
+        self.reachability_checked_at_ms.insert(id.to_string(), now_ms);
         self.failure_counts.remove(id);
         self.cooldown_until_ms.remove(id);
         // Update reputation score.
-        let now_secs = (unix_now_ms() / 1000) as i64;
+        let now_secs = (now_ms / 1000) as i64;
         let prev = self.reputation_score_decayed(id, now_secs);
         let updated = relay_reputation::score_after_event(prev, true);
         self.reputation_scores.insert(id.to_string(), updated);
@@ -643,13 +662,40 @@ impl BridgeManager {
             .collect()
     }
 
-    /// Probe all bridges and update reachability table.
-    /// All probes run concurrently — worst-case latency equals one probe timeout,
-    /// not N × timeout as with sequential probing.
+    fn is_health_cache_fresh(&self, bridge_id: &str, now_ms: u64) -> bool {
+        let Some(&checked_at) = self.reachability_checked_at_ms.get(bridge_id) else {
+            return false;
+        };
+        let ttl = if self.reachability.get(bridge_id).copied().unwrap_or(false) {
+            BRIDGE_HEALTH_REACHABLE_TTL_MS
+        } else {
+            BRIDGE_HEALTH_UNREACHABLE_TTL_MS
+        };
+        now_ms.saturating_sub(checked_at) < ttl
+    }
+
+    /// Invalidate the bridge health TTL cache (e.g. after network switch or manual refresh).
+    pub fn invalidate_health_cache(&mut self) {
+        self.reachability_checked_at_ms.clear();
+    }
+
+    /// Probe bridges whose cached health entry is missing or stale beyond TTL.
+    /// All stale probes run concurrently — fresh cached bridges incur zero extra latency.
     pub async fn probe_bridges(&mut self) {
+        self.probe_bridges_inner(false).await;
+    }
+
+    /// Force-probe every bridge regardless of TTL cache (used for explicit diagnostics).
+    pub async fn probe_bridges_force(&mut self) {
+        self.probe_bridges_inner(true).await;
+    }
+
+    async fn probe_bridges_inner(&mut self, force: bool) {
+        let now_ms = unix_now_ms();
         let tasks: Vec<_> = self
             .bridges
             .iter()
+            .filter(|b| force || !self.is_health_cache_fresh(&b.id, now_ms))
             .map(|b| {
                 let b = b.clone();
                 async move {
@@ -659,9 +705,15 @@ impl BridgeManager {
             })
             .collect();
 
+        if tasks.is_empty() {
+            return;
+        }
+
+        let finished_ms = unix_now_ms();
         for (id, reachable) in futures::future::join_all(tasks).await {
             self.reachability.insert(id.clone(), reachable);
-            tracing::debug!("Bridge {} reachable={}", id, reachable);
+            self.reachability_checked_at_ms.insert(id.clone(), finished_ms);
+            tracing::debug!("Bridge {} reachable={} (cached)", id, reachable);
         }
     }
 
@@ -715,21 +767,40 @@ impl BridgeManager {
             let addr = bridge.address.clone();
             let port = bridge.port;
             let protocol = bridge.protocol.clone();
-            let secret = bridge.shared_secret.unwrap_or([0u8; 32]);
 
             let connection = match &protocol {
-                BridgeProtocol::Obfs4 => {
-                    crate::bridge::obfs4::ObfsStream::connect_client(&addr, port, &secret)
+                BridgeProtocol::Obfs4 => match bridge.shared_secret {
+                    Some(secret) if secret != [0u8; 32] => {
+                        let timing = match self.current_mode {
+                            ObfuscationMode::TrafficShaping { .. }
+                            | ObfuscationMode::TlsMorpher { .. } => {
+                                crate::network::dpi::TimingProfile::BrowserLike
+                            }
+                            _ => crate::network::dpi::TimingProfile::BurstSafe,
+                        };
+                        crate::bridge::obfs4::ObfsStream::connect_client_with_profile(
+                            &addr, port, &secret, timing,
+                        )
                         .await
                         .map(BridgeConnection::Obfs4)
-                }
+                    }
+                    _ => Err(ADAError::Bridge(
+                        "obfs4/DpiMorpher v2 bridge requires non-zero shared_secret".into(),
+                    )),
+                },
                 BridgeProtocol::WebSocketTLS => {
                     let hostname = bridge.hostname.clone().unwrap_or_else(|| addr.clone());
-                    crate::bridge::ws_tunnel::WsTunnel::connect_with_options(
+                    let bearer_token = bridge
+                        .shared_secret
+                        .filter(|s| *s != [0u8; 32])
+                        .map(hex::encode);
+                    crate::bridge::ws_tunnel::WsTunnel::connect_with_auth(
                         &addr,
                         port,
                         &hostname,
                         bridge.insecure,
+                        bearer_token.as_deref(),
+                        self.local_peer_id_hex.as_deref(),
                     )
                     .await
                     .map(BridgeConnection::WebSocket)
@@ -787,6 +858,7 @@ fn protocol_score_for_mode(protocol: &BridgeProtocol, mode: &ObfuscationMode) ->
         (BridgeProtocol::DomainFronting { .. }, ObfuscationMode::DomainFronting { .. }) => 3,
         (BridgeProtocol::WebSocketTLS, ObfuscationMode::WebSocketTLS { .. }) => 3,
         (BridgeProtocol::Meek { .. }, ObfuscationMode::DomainFronting { .. }) => 2,
+        (BridgeProtocol::Obfs4, ObfuscationMode::TlsMorpher { .. }) => 3,
         (
             BridgeProtocol::Obfs4,
             ObfuscationMode::RandomPadding { .. } | ObfuscationMode::TrafficShaping { .. },
@@ -808,10 +880,12 @@ async fn probe_bridge(bridge: &BridgeConfig) -> bool {
             )
             .await
         }
-        BridgeProtocol::Obfs4 => {
-            let key = bridge.shared_secret.unwrap_or([0u8; 32]);
-            crate::bridge::obfs4::probe(&bridge.address, bridge.port, &key).await
-        }
+        BridgeProtocol::Obfs4 => match bridge.shared_secret {
+            Some(key) if key != [0u8; 32] => {
+                crate::bridge::obfs4::probe(&bridge.address, bridge.port, &key).await
+            }
+            _ => false,
+        },
         BridgeProtocol::DomainFronting { front_domain } => {
             crate::bridge::domain_front::probe_domain_front(
                 front_domain,
@@ -1145,5 +1219,19 @@ mod tests {
         assert_eq!(mismatch_score, 0);
         assert!(websocket_score > meek_score);
         assert!(meek_score > mismatch_score);
+    }
+
+    #[test]
+    fn bridge_health_ttl_cache_marks_fresh_and_invalidates() {
+        let mut mgr = BridgeManager::new();
+        let cfg = bridge("b-ttl-1", BridgeProtocol::WebSocketTLS, 100);
+        mgr.add_bridge(cfg);
+
+        let now = unix_now_ms();
+        assert!(!mgr.is_health_cache_fresh("b-ttl-1", now));
+        mgr.mark_reachable("b-ttl-1");
+        assert!(mgr.is_health_cache_fresh("b-ttl-1", unix_now_ms()));
+        mgr.invalidate_health_cache();
+        assert!(!mgr.is_health_cache_fresh("b-ttl-1", unix_now_ms()));
     }
 }

@@ -7,7 +7,9 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
+import com.ada.messenger.desktop.ui.theme.LocalDesktopColors
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -99,6 +101,7 @@ fun PatternRegistrationScreen(
         }
     }
 
+    val desktopColors = LocalDesktopColors.current
     Box(
         modifier = Modifier.fillMaxSize(),
         contentAlignment = Alignment.Center,
@@ -106,11 +109,12 @@ fun PatternRegistrationScreen(
         Card(
             modifier = Modifier
                 .fillMaxWidth()
-                .widthIn(max = 620.dp)
+                .widthIn(max = 580.dp)
                 .padding(16.dp),
-            shape = RoundedCornerShape(18.dp),
+            shape = RoundedCornerShape(20.dp),
+            border = BorderStroke(1.dp, desktopColors.hairline),
             colors = CardDefaults.cardColors(
-                containerColor = MaterialTheme.colorScheme.surface,
+                containerColor = desktopColors.cardSurface,
             ),
         ) {
             Column(
@@ -286,55 +290,55 @@ fun PatternRegistrationScreen(
                             verticalArrangement = Arrangement.spacedBy(16.dp),
                         ) {
                             StepHeader(
-                                title = "PIN для быстрого входа",
-                                subtitle = "Необязательно. Рисунок останется резервным способом входа.",
+                                title = "PIN v2 для быстрого входа",
+                                subtitle = "Необязательно. От 6 цифр (6–12) или буквенно-цифровой пароль (от 6 символов).",
                             )
                             OutlinedTextField(
                                 value = pin,
                                 onValueChange = {
-                                    if (it.length <= 4 && it.all(Char::isDigit)) {
+                                    if (it.length <= 64) {
                                         pin = it
                                         localError = null
                                         onClearError()
                                     }
                                 },
                                 modifier = Modifier.fillMaxWidth(),
-                                label = { Text("PIN-код") },
+                                label = { Text("PIN или пароль (от 6 символов)") },
                                 singleLine = true,
                                 visualTransformation = PasswordVisualTransformation(),
                                 keyboardOptions = KeyboardOptions(
-                                    keyboardType = KeyboardType.NumberPassword,
+                                    keyboardType = KeyboardType.Password,
                                     imeAction = ImeAction.Next,
                                 ),
                             )
                             OutlinedTextField(
                                 value = confirmPin,
                                 onValueChange = {
-                                    if (it.length <= 4 && it.all(Char::isDigit)) {
+                                    if (it.length <= 64) {
                                         confirmPin = it
                                         localError = null
                                         onClearError()
                                     }
                                 },
                                 modifier = Modifier.fillMaxWidth(),
-                                label = { Text("Повторите PIN") },
+                                label = { Text("Повторите PIN / пароль") },
                                 singleLine = true,
                                 visualTransformation = PasswordVisualTransformation(),
                                 keyboardOptions = KeyboardOptions(
-                                    keyboardType = KeyboardType.NumberPassword,
+                                    keyboardType = KeyboardType.Password,
                                     imeAction = ImeAction.Done,
                                 ),
                                 keyboardActions = KeyboardActions(onDone = {
                                     val trimmed = nickname.trim()
                                     when {
-                                        pin.length != 4 -> localError = "PIN должен быть ровно 4 цифры"
+                                        pin.trim().length < 6 -> localError = "PIN или пароль должен быть не короче 6 символов"
                                         confirmPin != pin -> localError = "PIN-коды не совпадают"
                                         trimmed.isBlank() -> localError = "Введите отображаемое имя"
                                         else -> {
                                             localError = null
                                             onClearError()
                                             step = RegStep.LOADING
-                                            onRegister(firstPattern.toPatternBytes(), trimmed, pin)
+                                            onRegister(firstPattern.toPatternBytes(), trimmed, pin.trim())
                                         }
                                     }
                                 }),
@@ -348,14 +352,14 @@ fun PatternRegistrationScreen(
                                 onPrimary = {
                                     val trimmed = nickname.trim()
                                     when {
-                                        pin.length != 4 -> localError = "PIN должен быть ровно 4 цифры"
+                                        pin.trim().length < 6 -> localError = "PIN или пароль должен быть не короче 6 символов"
                                         confirmPin != pin -> localError = "PIN-коды не совпадают"
                                         trimmed.isBlank() -> localError = "Введите отображаемое имя"
                                         else -> {
                                             localError = null
                                             onClearError()
                                             step = RegStep.LOADING
-                                            onRegister(firstPattern.toPatternBytes(), trimmed, pin)
+                                            onRegister(firstPattern.toPatternBytes(), trimmed, pin.trim())
                                         }
                                     }
                                 },

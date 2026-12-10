@@ -1,0 +1,32 @@
+# Copy to `Caddyfile` before running `docker compose up -d`.
+# Caddy automatically provisions and renews TLS 1.3 certificates via Let's Encrypt.
+# Access logs are disabled intentionally to avoid retaining user IP addresses.
+
+{
+	email {$ACME_EMAIL}
+	servers {
+		protocols h1 h2
+	}
+}
+
+{$ADA_BRIDGE_DOMAIN} {
+	# Zero IP access logs (metadata minimization)
+	log {
+		output discard
+	}
+
+	reverse_proxy ada-bridge-node:8787 {
+		# Do not forward unnecessary identifying headers
+		header_up -X-Forwarded-For
+	}
+}
+
+{$ADA_DERP_DOMAIN} {
+	log {
+		output discard
+	}
+
+	reverse_proxy iroh-relay:3340 {
+		header_up -X-Forwarded-For
+	}
+}

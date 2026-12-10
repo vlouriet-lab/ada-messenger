@@ -566,7 +566,7 @@
     <string name="unknown_contact_action_save">Add</string>
     <string name="unknown_contact_action_block">Block</string>
     <string name="call_self_view_label">You</string>
-    <string name="group_mesh_p2p_notice">Groups operate fully peer-to-peer (P2P Mesh). The 16-member limit ensures stability and saves battery.</string>
+    <string name="group_mesh_p2p_notice">Groups operate fully peer-to-peer (P2P Mesh) with Gap-Repair sync. Group calls support up to 6 participants in a 2×3 grid.</string>
     <string name="chat_file_saved">File saved</string>
     <string name="chat_file_save_failed">Failed to save file</string>
 </resources>

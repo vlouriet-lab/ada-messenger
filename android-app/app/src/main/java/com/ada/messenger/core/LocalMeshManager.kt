@@ -7,34 +7,66 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.wifi.aware.*
 import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pDevice
 import android.net.wifi.p2p.WifiP2pManager
+import android.net.wifi.p2p.nsd.WifiP2pDnsSdServiceInfo
+import android.net.wifi.p2p.nsd.WifiP2pDnsSdServiceRequest
 import android.os.Build
 import android.os.ParcelUuid
 import android.util.Log
 import kotlinx.coroutines.*
+import org.json.JSONArray
 import java.io.InputStream
 import java.net.Inet6Address
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
+import kotlin.random.Random
 
 /**
- * Manages Pure BLE (GATT + Coded PHY L2CAP CoC), Wi-Fi Aware (NAN),
- * and Wi-Fi Direct connections for Zero-Infrastructure Off-Grid Radio Mesh transport.
- * Bridged with Rust (`ada_receive_mesh_bytes` / `meshRadioProcessFrame`).
+ * Hardened Off-Grid Radio Mesh transport manager for Android (Stage 4):
+ *  - BLE Coded PHY (S=8) + L2CAP CoC & fallback BLE GATT
+ *  - Wi-Fi Aware (NAN) Discovery Messages (<= 240B) + auto-upgraded high-speed NAN Datapath (> 50 KB)
+ *  - Wi-Fi Direct via DNS-SD (`_ada_mesh._tcp`) with ServerSocket bound strictly to the P2P interface
+ *  - 5G Sidelink (PC5) passive hardware telemetry detection ONLY (clearly marked telemetry-only)
+ *
+ * Security invariants enforced in Stage 4:
+ *  1. Zero unauthenticated route overwrites: `peerRouteMap` is populated exclusively from
+ *     Rust's `meshRadioListRoutesJson()`, which requires an Ed25519-signed rotating `BeaconV2`
+ *     from a known contact.
+ *  2. Zero broadcast fanout to unrelated/foreign clients: `sendBytes` transmits ONLY to the
+ *     authenticated route bound to `peerB64`.
+ *  3. Single framing layer per transport (no double decoding): stream transports use
+ *     `MeshFrameCodec.Decoder` once and hand each decoded `CompactFrame` directly to
+ *     `onReceivedRadioBytes()`; datagram transports (NAN `sendMessage`) feed `onReceivedRadioBytes()`
+ *     directly without touching `MeshFrameCodec`.
+ *  4. Wi-Fi Direct binds strictly to `WifiP2pInfo.groupOwnerAddress` (never `0.0.0.0`) and only
+ *     connects to peers advertising `_ada_mesh._tcp` DNS-SD service with cooldown & concurrency caps.
+ *  5. `isDtnRelayEnabled` directly controls Rust multi-hop relay (`meshRadioSetDtnRelayEnabled`)
+ *     and Kotlin relay forwarding.
  */
 @SuppressLint("MissingPermission")
 class LocalMeshManager(private val context: Context, private val core: AdaCore?) {
 
+    enum class BatteryTier(val beaconIntervalMs: Long, val label: String) {
+        NORMAL(10_000L, "Обычный"),
+        ECO(30_000L, "Энергосбережение"),
+        CRITICAL(60_000L, "Критический заряд (<15%)"),
+    }
+
     companion object {
         private const val TAG = "LocalMeshManager"
-        private const val MAX_PENDING_PAYLOADS_PER_ROUTE = 32
         private const val DEFAULT_BLE_MTU = 23
         private const val REQUESTED_BLE_MTU = 517
         private const val GATT_WRITE_OVERHEAD = 3
@@ -43,8 +75,24 @@ class LocalMeshManager(private val context: Context, private val core: AdaCore?)
         const val TRANSPORT_WIFI_AWARE = 2
         const val TRANSPORT_CELLULAR_SIDELINK = 3
         const val TRANSPORT_LAN_MULTICAST = 4
+
         const val NAN_SERVICE_NAME = "ada_mesh_nan_v1"
-        
+        private const val WIFI_DIRECT_SERVICE_INSTANCE = "ada_mesh"
+        private const val WIFI_DIRECT_SERVICE_TYPE = "_ada_mesh._tcp"
+        private const val WIFI_DIRECT_PORT = 8888
+        private const val MAX_WIFI_DIRECT_SOCKETS = 8
+        private const val WIFI_DIRECT_CONNECT_COOLDOWN_MS = 60_000L
+
+        /** Auto-upgrade threshold to Wi-Fi Aware NAN Datapath for files / large payloads (50 KB). */
+        const val NAN_DATAPATH_THRESHOLD_BYTES = 50 * 1024
+        /** Safe payload ceiling for Wi-Fi Aware Discovery Session `sendMessage` (Android hard limit 255B). */
+        private const val NAN_DISCOVERY_MAX_FRAME_BYTES = 240
+
+        private const val FRAME_TYPE_BEACON = 0x01
+        private const val FRAME_TYPE_DATA_CONFIRM = 0x03
+        private const val FRAME_TYPE_DATA_NONCONF = 0x04
+        private const val FRAME_TYPE_ACK = 0x05
+
         @Volatile
         private var instance: LocalMeshManager? = null
 
@@ -56,8 +104,7 @@ class LocalMeshManager(private val context: Context, private val core: AdaCore?)
                 } ?: LocalMeshManager(context.applicationContext, core).also { instance = it }
             }
         }
-        
-        // Characteristic UUID for ADA Mesh
+
         val SERVICE_UUID: java.util.UUID = java.util.UUID.fromString("A0B1C2D3-E4F5-4A6B-8C9D-0123456789AB")
         val WRITE_CHAR_UUID: java.util.UUID = java.util.UUID.fromString("A0B1C2D3-E4F5-4A6B-8C9D-0123456789AC")
     }
@@ -67,9 +114,12 @@ class LocalMeshManager(private val context: Context, private val core: AdaCore?)
 
     private val bluetoothManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as android.bluetooth.BluetoothManager
     private val bluetoothAdapter = bluetoothManager.adapter
+    private val connectivityManager: ConnectivityManager? by lazy {
+        context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+    }
     private var gattServer: BluetoothGattServer? = null
-    
-    // Connected client devices we can send to
+
+    // Connected GATT client devices keyed by BLE MAC
     private val connectedClients = ConcurrentHashMap<String, BluetoothGatt>()
     private val bleMtuByRoute = ConcurrentHashMap<String, Int>()
     private val bleWriteLock = Any()
@@ -78,6 +128,8 @@ class LocalMeshManager(private val context: Context, private val core: AdaCore?)
 
     // --- BLE Coded PHY + L2CAP CoC ---
     private var l2capServerSocket: BluetoothServerSocket? = null
+    private var codedAdvCallback: AdvertisingSetCallback? = null
+    private var codedScanCallback: ScanCallback? = null
     private var allocatedPsm: Int = 0
     private val l2capSockets = ConcurrentHashMap<String, BluetoothSocket>()
     private val l2capWriteLocks = ConcurrentHashMap<String, Any>()
@@ -85,7 +137,7 @@ class LocalMeshManager(private val context: Context, private val core: AdaCore?)
     var isCodedPhyActive: Boolean = false
         private set
 
-    // --- Wi-Fi Aware (NAN) ---
+    // --- Wi-Fi Aware (NAN) Discovery + High-Speed NAN Datapath (>50 KB) ---
     private val wifiAwareManager: WifiAwareManager? by lazy {
         context.getSystemService(Context.WIFI_AWARE_SERVICE) as? WifiAwareManager
     }
@@ -93,41 +145,53 @@ class LocalMeshManager(private val context: Context, private val core: AdaCore?)
     private var nanPublishSession: PublishDiscoverySession? = null
     private var nanSubscribeSession: SubscribeDiscoverySession? = null
     private val nanPeersByRoute = ConcurrentHashMap<String, PeerHandle>()
+    private val nanPeerIsPublisher = ConcurrentHashMap<String, Boolean>()
+    private val nanDatapathSockets = ConcurrentHashMap<String, Socket>()
+    private val nanDatapathServers = CopyOnWriteArrayList<ServerSocket>()
+    private val nanNetworkCallbacks = ConcurrentHashMap<String, ConnectivityManager.NetworkCallback>()
+    private val nanPendingDatapathPayloads = ConcurrentHashMap<String, java.util.concurrent.ConcurrentLinkedQueue<ByteArray>>()
 
-    // --- 5G Sidelink (PC5) ---
+    // --- 5G Sidelink (PC5) — TELEMETRY-ONLY passive interface detection ---
     private var sidelinkMonitorJob: Job? = null
     @Volatile
     var detectedSidelinkInterface: String? = null
         private set
 
-    // Maps a peer's Base64 ID to their Bluetooth MAC or IP Address
+    // Authenticated routes synced EXCLUSIVELY from Rust's Ed25519-verified BeaconV2 table:
+    // Base64 PeerId -> authenticated routeId (MAC / nan_<hash> / P2P IP)
     private val peerRouteMap = ConcurrentHashMap<String, String>()
+    private val peerTransportMap = ConcurrentHashMap<String, Int>()
     private val routeStateLock = Any()
-    private val pendingRoutePayloads = HashMap<String, java.util.ArrayDeque<ByteArray>>()
     private val routeDecoders = HashMap<String, MeshFrameCodec.Decoder>()
     private val socketWriteLocks = ConcurrentHashMap<Socket, Any>()
 
+    @Volatile
     private var isRunning = false
+    @Volatile
+    private var currentBatteryTier: BatteryTier = BatteryTier.NORMAL
 
     /** True only when Wi-Fi Direct P2P channel successfully initialised (no hotspot conflict). */
     val isWifiDirectActive: Boolean get() = wifiP2pChannel != null
+    val isNanDatapathActive: Boolean get() = nanDatapathSockets.isNotEmpty()
 
-    // --- Wi-Fi Direct Variables ---
+    // --- Wi-Fi Direct Variables (DNS-SD scoped, P2P-interface bound) ---
     private val wifiP2pManager: WifiP2pManager? by lazy {
         context.getSystemService(Context.WIFI_P2P_SERVICE) as? WifiP2pManager
     }
     private var wifiP2pChannel: WifiP2pManager.Channel? = null
     private var p2pReceiver: BroadcastReceiver? = null
+    private var localP2pServiceInfo: WifiP2pDnsSdServiceInfo? = null
+    private var p2pServiceRequest: WifiP2pDnsSdServiceRequest? = null
+    private val p2pConnectLastAttemptMs = ConcurrentHashMap<String, Long>()
     private val intentFilter = IntentFilter().apply {
         addAction(WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION)
-        addAction(WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION)
         addAction(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION)
         addAction(WifiP2pManager.WIFI_P2P_THIS_DEVICE_CHANGED_ACTION)
     }
 
     private var serverSocket: ServerSocket? = null
-    private val activeSockets = java.util.concurrent.CopyOnWriteArrayList<Socket>()
-    private val p2pScope = CoroutineScope(Dispatchers.IO)
+    private val tcpSocketsByRoute = ConcurrentHashMap<String, Socket>()
+    private val p2pScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
     // --- Radio Mesh Preferences & Status ---
     private val meshPrefs = context.getSharedPreferences("ada_mesh", Context.MODE_PRIVATE)
@@ -148,6 +212,7 @@ class LocalMeshManager(private val context: Context, private val core: AdaCore?)
         val isWifiAwareSupported: Boolean,
         val isWifiDirectSupported: Boolean,
         val detectedSidelinkInterface: String?,
+        val isSidelinkTelemetryOnly: Boolean = true,
     )
 
     data class MeshRadioStatus(
@@ -155,6 +220,8 @@ class LocalMeshManager(private val context: Context, private val core: AdaCore?)
         val isCodedPhyActive: Boolean,
         val isWifiAwareActive: Boolean,
         val isWifiDirectActive: Boolean,
+        val isNanDatapathActive: Boolean,
+        val batteryTier: BatteryTier,
         val blePeerCount: Int,
         val wifiAwarePeerCount: Int,
         val wifiDirectPeerCount: Int,
@@ -183,6 +250,25 @@ class LocalMeshManager(private val context: Context, private val core: AdaCore?)
     fun setDtnRelayEnabled(enabled: Boolean) {
         isDtnRelayEnabled = enabled
         meshPrefs.edit().putBoolean("mesh_dtn_relay_enabled", enabled).apply()
+        activeCore()?.meshRadioSetDtnRelayEnabled(enabled)
+        Log.i(TAG, "DTN / multi-hop relay set to $enabled")
+    }
+
+    fun applyBatteryTier(tier: BatteryTier) {
+        if (currentBatteryTier == tier) return
+        currentBatteryTier = tier
+        if (!isRunning) return
+        try {
+            // Re-tune active BLE scan aggressiveness for Eco/Critical tiers while keeping passive RX alive
+            stopScanningOnly()
+            if (tier != BatteryTier.CRITICAL) {
+                startScanning()
+            } else {
+                Log.i(TAG, "Battery CRITICAL: paused active BLE scan; keeping passive RX & GATT/NAN open")
+            }
+        } catch (e: SecurityException) {
+            Log.w(TAG, "Battery tier scan update skipped: ${e.message}")
+        }
     }
 
     fun getCapabilities(): MeshRadioCapabilities {
@@ -192,8 +278,8 @@ class LocalMeshManager(private val context: Context, private val core: AdaCore?)
         val isBleCoded = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && (adapter?.isLeCodedPhySupported == true)
         val isL2capCoC = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
         val isWifiAware = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-                pm.hasSystemFeature(android.content.pm.PackageManager.FEATURE_WIFI_AWARE) &&
-                wifiAwareManager?.isAvailable == true
+            pm.hasSystemFeature(android.content.pm.PackageManager.FEATURE_WIFI_AWARE) &&
+            wifiAwareManager?.isAvailable == true
         val isWifiDirect = pm.hasSystemFeature(android.content.pm.PackageManager.FEATURE_WIFI_DIRECT)
         return MeshRadioCapabilities(
             isBleSupported = isBleSupported,
@@ -202,18 +288,22 @@ class LocalMeshManager(private val context: Context, private val core: AdaCore?)
             isWifiAwareSupported = isWifiAware,
             isWifiDirectSupported = isWifiDirect,
             detectedSidelinkInterface = detectedSidelinkInterface,
+            isSidelinkTelemetryOnly = true,
         )
     }
 
     fun getStatus(): MeshRadioStatus {
+        syncAuthenticatedRoutesFromCore()
         val blePeers = connectedClients.size + l2capSockets.size
         val nanPeers = nanPeersByRoute.size
-        val p2pPeers = activeSockets.size
+        val p2pPeers = tcpSocketsByRoute.size
         return MeshRadioStatus(
             isMeshRunning = isRunning,
             isCodedPhyActive = isCodedPhyActive,
             isWifiAwareActive = wifiAwareSession != null,
             isWifiDirectActive = isWifiDirectActive,
+            isNanDatapathActive = isNanDatapathActive,
+            batteryTier = currentBatteryTier,
             blePeerCount = blePeers,
             wifiAwarePeerCount = nanPeers,
             wifiDirectPeerCount = p2pPeers,
@@ -224,27 +314,31 @@ class LocalMeshManager(private val context: Context, private val core: AdaCore?)
 
     private fun updateCore(core: AdaCore?) {
         coreRef = core
+        core?.meshRadioSetDtnRelayEnabled(isDtnRelayEnabled)
     }
 
     private fun activeCore(): AdaCore? = AdaCoreHolder.instance ?: coreRef
 
     fun start() {
         if (isRunning) return
-        Log.d(TAG, "Starting LocalMeshManager (BLE Coded PHY, Wi-Fi Aware NAN, Wi-Fi Direct)")
+        Log.d(TAG, "Starting hardened LocalMeshManager (BLE Coded PHY, Wi-Fi Aware NAN + Datapath, Wi-Fi Direct DNS-SD)")
         isRunning = true
-        
+        activeCore()?.meshRadioSetDtnRelayEnabled(isDtnRelayEnabled)
+
         try {
             if (isCodedPhyEnabled) {
                 startBleCodedPhy()
             }
             startGattServer()
             startAdvertising()
-            startScanning()
+            if (currentBatteryTier != BatteryTier.CRITICAL) {
+                startScanning()
+            }
             if (isWifiAwareEnabled) {
                 startWifiAwareNan()
             }
             startWifiDirect()
-            startSidelinkMonitoring()
+            startSidelinkTelemetryMonitoring()
         } catch (e: SecurityException) {
             Log.e(TAG, "Missing Bluetooth/Wifi permissions", e)
         }
@@ -260,46 +354,100 @@ class LocalMeshManager(private val context: Context, private val core: AdaCore?)
             stopBleCodedPhy()
             stopWifiAwareNan()
             stopWifiDirect()
-            stopSidelinkMonitoring()
+            stopSidelinkTelemetryMonitoring()
         } catch (e: Exception) {
             Log.e(TAG, "Error stopping LocalMeshManager", e)
         }
         clearAllRouteState()
     }
 
-    private fun bufferPendingPayload(routeId: String, payload: ByteArray) {
-        synchronized(routeStateLock) {
-            val queue = pendingRoutePayloads.getOrPut(routeId) { java.util.ArrayDeque() }
-            if (queue.size >= MAX_PENDING_PAYLOADS_PER_ROUTE) {
-                queue.removeFirst()
-                Log.w(TAG, "Dropping oldest buffered mesh payload for route $routeId")
+    /**
+     * Broadcasts a fresh Ed25519-signed rotating `BeaconV2` over all open local radio links.
+     * Called periodically by `MeshRadioForegroundService` according to the Battery Governor.
+     */
+    fun broadcastSignedBeacon() {
+        if (!isRunning) return
+        val beacon = activeCore()?.meshRadioGenerateBeacon() ?: return
+        if (beacon.isEmpty()) return
+
+        // 1. Wi-Fi Aware NAN discovery peers (atomic datagram <= 240B; BeaconV2 is 111B)
+        nanPeersByRoute.forEach { (routeId, peerHandle) ->
+            val session = if (nanPeerIsPublisher[routeId] == true) nanPublishSession else nanSubscribeSession
+            runCatching {
+                (session ?: nanPublishSession ?: nanSubscribeSession)?.sendMessage(peerHandle, 1, beacon)
             }
-            queue.addLast(payload.copyOf())
+        }
+
+        val framed = MeshFrameCodec.encodePayload(beacon)
+
+        // 2. Active L2CAP CoC sockets
+        l2capSockets.keys.forEach { routeId ->
+            writeL2capFrame(routeId, framed)
+        }
+
+        // 3. Connected BLE GATT clients
+        connectedClients.values.forEach { gatt ->
+            runCatching { enqueueBleFrame(gatt, framed) }
+        }
+
+        // 4. Connected Wi-Fi Direct TCP sockets
+        p2pScope.launch {
+            tcpSocketsByRoute.forEach { (routeId, socket) ->
+                runCatching { writeTcpFrame(socket, framed, "signed BeaconV2") }
+                    .onFailure { closeTcpRoute(routeId, socket) }
+            }
         }
     }
 
-    private fun registerPeerRoute(peerId: String, routeId: String): List<ByteArray> {
-        synchronized(routeStateLock) {
-            val previousPeer = peerRouteMap.entries.find { it.value == routeId }?.key
-            if (previousPeer != null && previousPeer != peerId) {
-                peerRouteMap.remove(previousPeer)
+    /**
+     * Synchronizes `peerRouteMap` strictly from Rust's cryptographically authenticated route table
+     * (`meshRadioListRoutesJson()`). Unauthenticated handshakes can NEVER inject or overwrite entries.
+     */
+    private fun syncAuthenticatedRoutesFromCore() {
+        val json = activeCore()?.meshRadioListRoutesJson() ?: return
+        runCatching {
+            val arr = JSONArray(json)
+            val freshRoutes = HashMap<String, String>(arr.length())
+            val freshTransports = HashMap<String, Int>(arr.length())
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val peerId = obj.optString("peer_id", "")
+                val hwAddr = obj.optString("hw_addr", "")
+                val transport = obj.optInt("transport", TRANSPORT_BLE_CODED)
+                if (peerId.isNotBlank() && hwAddr.isNotBlank()) {
+                    // Prefer higher-bandwidth transport (NAN > LAN/Wi-Fi Direct > BLE) if peer has multiple routes
+                    val prevTransport = freshTransports[peerId]
+                    if (prevTransport == null || transportPriority(transport) > transportPriority(prevTransport)) {
+                        freshRoutes[peerId] = hwAddr
+                        freshTransports[peerId] = transport
+                    }
+                }
             }
-            peerRouteMap[peerId] = routeId
-            return pendingRoutePayloads.remove(routeId)?.toList().orEmpty()
+            synchronized(routeStateLock) {
+                peerRouteMap.clear()
+                peerRouteMap.putAll(freshRoutes)
+                peerTransportMap.clear()
+                peerTransportMap.putAll(freshTransports)
+            }
+        }.onFailure {
+            Log.d(TAG, "syncAuthenticatedRoutesFromCore parse error: ${it.message}")
         }
     }
 
-    private fun findPeerForRoute(routeId: String): String? = synchronized(routeStateLock) {
-        peerRouteMap.entries.find { it.value == routeId }?.key
+    private fun transportPriority(transport: Int): Int = when (transport) {
+        TRANSPORT_WIFI_AWARE -> 3
+        TRANSPORT_LAN_MULTICAST -> 2
+        TRANSPORT_BLE_CODED -> 1
+        else -> 0
     }
 
     private fun clearRoute(routeId: String): String? {
         synchronized(routeStateLock) {
-            pendingRoutePayloads.remove(routeId)
             routeDecoders.remove(routeId)
             val disconnectedPeer = peerRouteMap.entries.find { it.value == routeId }?.key
             if (disconnectedPeer != null) {
                 peerRouteMap.remove(disconnectedPeer)
+                peerTransportMap.remove(disconnectedPeer)
             }
             bleMtuByRoute.remove(routeId)
             synchronized(bleWriteLock) {
@@ -312,9 +460,9 @@ class LocalMeshManager(private val context: Context, private val core: AdaCore?)
 
     private fun clearAllRouteState() {
         synchronized(routeStateLock) {
-            pendingRoutePayloads.clear()
             routeDecoders.clear()
             peerRouteMap.clear()
+            peerTransportMap.clear()
         }
         bleMtuByRoute.clear()
         synchronized(bleWriteLock) {
@@ -323,7 +471,7 @@ class LocalMeshManager(private val context: Context, private val core: AdaCore?)
         }
     }
 
-    private fun decodeTransportFrames(routeId: String, bytes: ByteArray): List<MeshFrameCodec.MeshFrame> {
+    private fun decodeStreamFrames(routeId: String, bytes: ByteArray): List<MeshFrameCodec.MeshFrame> {
         synchronized(routeStateLock) {
             return routeDecoders.getOrPut(routeId) { MeshFrameCodec.Decoder() }.append(bytes)
         }
@@ -364,7 +512,7 @@ class LocalMeshManager(private val context: Context, private val core: AdaCore?)
                 return
             }
 
-            val started = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+            val started = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 @Suppress("DEPRECATION")
                 gatt.writeCharacteristic(characteristic, chunk, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) ==
                     android.bluetooth.BluetoothStatusCodes.SUCCESS
@@ -385,11 +533,7 @@ class LocalMeshManager(private val context: Context, private val core: AdaCore?)
     }
 
     private fun failBleWrites(routeId: String, message: String, error: Throwable? = null) {
-        if (error != null) {
-            Log.e(TAG, message, error)
-        } else {
-            Log.e(TAG, message)
-        }
+        if (error != null) Log.e(TAG, message, error) else Log.e(TAG, message)
         synchronized(bleWriteLock) {
             bleWriteQueues.remove(routeId)
             bleWriteInFlight.remove(routeId)
@@ -403,34 +547,116 @@ class LocalMeshManager(private val context: Context, private val core: AdaCore?)
             out.write(frame)
             out.flush()
         }
-        Log.d(TAG, "Sent $label to ${socket.inetAddress.hostAddress}")
+        Log.d(TAG, "Sent $label to ${socket.inetAddress?.hostAddress}")
     }
 
-    private fun handleHandshakeFrame(routeId: String, payload: ByteArray) {
-        val remotePeerId = MeshFrameCodec.decodeHandshakePeerId(payload).trim()
-        if (remotePeerId.isBlank()) {
-            Log.w(TAG, "Ignoring empty mesh handshake on route $routeId")
-            return
-        }
-
-        Log.d(TAG, "Handshake received! Mapping $remotePeerId to route $routeId")
-        val bufferedPayloads = registerPeerRoute(remotePeerId, routeId)
-        activeCore()?.receiveMeshBytes(remotePeerId, ByteArray(0))
-        bufferedPayloads.forEach { bufferedPayload ->
-            Log.d(TAG, "Draining buffered mesh payload (${bufferedPayload.size} bytes) for $remotePeerId")
-            activeCore()?.receiveMeshBytes(remotePeerId, bufferedPayload)
+    private fun closeTcpRoute(routeId: String, socket: Socket) {
+        tcpSocketsByRoute.remove(routeId, socket)
+        socketWriteLocks.remove(socket)
+        runCatching { socket.close() }
+        val peer = clearRoute(routeId)
+        if (peer != null) {
+            activeCore()?.meshPeerDisconnected(peer)
         }
     }
 
-    private fun handlePayloadFrame(routeId: String, payload: ByteArray) {
-        val foundPeer = findPeerForRoute(routeId)
-        if (foundPeer == null) {
-            Log.w(TAG, "Received ${payload.size} bytes on route $routeId before handshake; buffering")
-            bufferPendingPayload(routeId, payload)
-            return
+    /**
+     * Single-decoder entry point for stream transports (BLE GATT, BLE L2CAP CoC, Wi-Fi Direct TCP,
+     * Wi-Fi Aware NAN Datapath TCP). Decodes `MeshFrameCodec` ONCE and feeds each extracted
+     * `CompactFrame` directly into `onReceivedRadioBytes()` (zero double decoding!).
+     */
+    private fun onReceivedStreamBytes(transportKind: Int, routeId: String, rssi: Int, streamBytes: ByteArray) {
+        val frames = decodeStreamFrames(routeId, streamBytes)
+        for (frame in frames) {
+            if (frame.payload.isNotEmpty()) {
+                onReceivedRadioBytes(transportKind, routeId, rssi, frame.payload)
+            }
         }
-        Log.d(TAG, "Received ${payload.size} bytes from $foundPeer (Route: $routeId). Passing to Rust.")
-        activeCore()?.receiveMeshBytes(foundPeer, payload)
+    }
+
+    /**
+     * Single authoritative handler for decoded `CompactFrame` packets from ALL radio transports.
+     *
+     * Never invokes `MeshFrameCodec` again (eliminates double decoder bug).
+     * Distinguishes `Ack` replies (sent back ONLY to incoming `routeId`) from multi-hop `Forward`
+     * packets (forwarded ONLY when `isDtnRelayEnabled == true` to other authenticated routes).
+     */
+    fun onReceivedRadioBytes(transportKind: Int, routeId: String, rssi: Int, bytes: ByteArray) {
+        if (bytes.isEmpty()) return
+        val core = activeCore() ?: return
+
+        val incomingType = bytes[0].toInt() and 0x0F
+        val responseBytes = core.meshRadioProcessFrame(bytes, transportKind, routeId, rssi)
+
+        if (incomingType == FRAME_TYPE_BEACON) {
+            syncAuthenticatedRoutesFromCore()
+        }
+
+        if (responseBytes == null || responseBytes.isEmpty()) return
+
+        val respType = responseBytes[0].toInt() and 0x0F
+        if (respType == FRAME_TYPE_ACK) {
+            sendCompactFrameOnRoute(transportKind, routeId, responseBytes)
+        } else if (isDtnRelayEnabled && (respType == FRAME_TYPE_DATA_CONFIRM || respType == FRAME_TYPE_DATA_NONCONF)) {
+            // Epidemic multi-hop forwarding with random jitter (50..200ms) excluding incoming route
+            p2pScope.launch {
+                delay(Random.nextLong(50L, 201L))
+                forwardCompactFrameToOtherRoutes(excludeRouteId = routeId, frameBytes = responseBytes)
+            }
+        }
+    }
+
+    private fun sendCompactFrameOnRoute(transportKind: Int, routeId: String, compactFrame: ByteArray) {
+        when (transportKind) {
+            TRANSPORT_WIFI_AWARE -> {
+                val datapath = nanDatapathSockets[routeId]
+                if (datapath != null && !datapath.isClosed) {
+                    p2pScope.launch {
+                        runCatching { writeTcpFrame(datapath, MeshFrameCodec.encodePayload(compactFrame), "NAN Datapath frame") }
+                    }
+                    return
+                }
+                val peerHandle = nanPeersByRoute[routeId] ?: return
+                if (compactFrame.size <= NAN_DISCOVERY_MAX_FRAME_BYTES) {
+                    val session = if (nanPeerIsPublisher[routeId] == true) nanPublishSession else nanSubscribeSession
+                    runCatching {
+                        (session ?: nanPublishSession ?: nanSubscribeSession)?.sendMessage(peerHandle, 0, compactFrame)
+                    }
+                }
+            }
+            TRANSPORT_BLE_CODED -> {
+                val framed = MeshFrameCodec.encodePayload(compactFrame)
+                if (l2capSockets.containsKey(routeId)) {
+                    writeL2capFrame(routeId, framed)
+                } else {
+                    connectedClients[routeId]?.let { gatt ->
+                        runCatching { enqueueBleFrame(gatt, framed) }
+                    }
+                }
+            }
+            TRANSPORT_LAN_MULTICAST -> {
+                val socket = tcpSocketsByRoute[routeId] ?: return
+                val framed = MeshFrameCodec.encodePayload(compactFrame)
+                p2pScope.launch {
+                    runCatching { writeTcpFrame(socket, framed, "Wi-Fi Direct frame") }
+                        .onFailure { closeTcpRoute(routeId, socket) }
+                }
+            }
+        }
+    }
+
+    private fun forwardCompactFrameToOtherRoutes(excludeRouteId: String, frameBytes: ByteArray) {
+        syncAuthenticatedRoutesFromCore()
+        val uniqueTargets = HashSet<Pair<Int, String>>()
+        peerRouteMap.forEach { (peerId, routeId) ->
+            if (routeId != excludeRouteId) {
+                val transport = peerTransportMap[peerId] ?: TRANSPORT_BLE_CODED
+                uniqueTargets.add(transport to routeId)
+            }
+        }
+        uniqueTargets.forEach { (transport, routeId) ->
+            sendCompactFrameOnRoute(transport, routeId, frameBytes)
+        }
     }
 
     // =========================================================================
@@ -463,7 +689,7 @@ class LocalMeshManager(private val context: Context, private val core: AdaCore?)
                 val params = AdvertisingSetParameters.Builder()
                     .setLegacyMode(false)
                     .setConnectable(true)
-                    .setInterval(AdvertisingSetParameters.INTERVAL_LOW)
+                    .setInterval(AdvertisingSetParameters.INTERVAL_MEDIUM)
                     .setTxPowerLevel(AdvertisingSetParameters.TX_POWER_HIGH)
                     .setPrimaryPhy(BluetoothDevice.PHY_LE_CODED)
                     .setSecondaryPhy(BluetoothDevice.PHY_LE_CODED)
@@ -476,23 +702,30 @@ class LocalMeshManager(private val context: Context, private val core: AdaCore?)
                     .setIncludeDeviceName(false)
                     .build()
 
-                advertiser.startAdvertisingSet(params, advData, null, null, null, object : AdvertisingSetCallback() {
+                val cb = object : AdvertisingSetCallback() {
                     override fun onAdvertisingSetStarted(advertisingSet: AdvertisingSet?, txPower: Int, status: Int) {
                         Log.d(TAG, "BLE Coded PHY Extended Advertising started with status=$status")
                     }
-                })
+                }
+                codedAdvCallback = cb
+                advertiser.startAdvertisingSet(params, advData, null, null, null, cb)
             }
 
             val scanner = adapter.bluetoothLeScanner
-            if (scanner != null) {
+            if (scanner != null && currentBatteryTier != BatteryTier.CRITICAL) {
                 val scanFilter = ScanFilter.Builder().setServiceUuid(ParcelUuid(SERVICE_UUID)).build()
+                val scanMode = if (currentBatteryTier == BatteryTier.ECO) {
+                    ScanSettings.SCAN_MODE_LOW_POWER
+                } else {
+                    ScanSettings.SCAN_MODE_BALANCED
+                }
                 val scanSettings = ScanSettings.Builder()
                     .setLegacy(false)
                     .setPhy(BluetoothDevice.PHY_LE_CODED)
-                    .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+                    .setScanMode(scanMode)
                     .build()
 
-                scanner.startScan(listOf(scanFilter), scanSettings, object : ScanCallback() {
+                val cb = object : ScanCallback() {
                     override fun onScanResult(callbackType: Int, result: ScanResult) {
                         val serviceData = result.scanRecord?.getServiceData(ParcelUuid(SERVICE_UUID)) ?: return
                         if (serviceData.size >= 2) {
@@ -500,7 +733,9 @@ class LocalMeshManager(private val context: Context, private val core: AdaCore?)
                             connectBleCodedL2cap(result.device, remotePsm, result.rssi)
                         }
                     }
-                })
+                }
+                codedScanCallback = cb
+                scanner.startScan(listOf(scanFilter), scanSettings, cb)
             }
         } catch (e: Exception) {
             Log.w(TAG, "Failed starting BLE Coded PHY / L2CAP CoC: ${e.message}")
@@ -509,9 +744,17 @@ class LocalMeshManager(private val context: Context, private val core: AdaCore?)
 
     private fun stopBleCodedPhy() {
         isCodedPhyActive = false
-        try {
-            l2capServerSocket?.close()
-        } catch (e: Exception) {}
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            codedAdvCallback?.let { cb ->
+                runCatching { bluetoothAdapter?.bluetoothLeAdvertiser?.stopAdvertisingSet(cb) }
+            }
+        }
+        codedAdvCallback = null
+        codedScanCallback?.let { cb ->
+            runCatching { bluetoothAdapter?.bluetoothLeScanner?.stopScan(cb) }
+        }
+        codedScanCallback = null
+        runCatching { l2capServerSocket?.close() }
         l2capServerSocket = null
         l2capSockets.values.forEach { runCatching { it.close() } }
         l2capSockets.clear()
@@ -531,7 +774,7 @@ class LocalMeshManager(private val context: Context, private val core: AdaCore?)
                                 gatt.setPreferredPhy(
                                     BluetoothDevice.PHY_LE_CODED_MASK,
                                     BluetoothDevice.PHY_LE_CODED_MASK,
-                                    BluetoothDevice.PHY_OPTION_S8
+                                    BluetoothDevice.PHY_OPTION_S8,
                                 )
                             }
                         }
@@ -555,9 +798,10 @@ class LocalMeshManager(private val context: Context, private val core: AdaCore?)
         l2capWriteLocks[routeId] = Any()
         Log.i(TAG, "Active L2CAP CoC channel established with $routeId")
 
+        // Send Ed25519-signed BeaconV2 framed via MeshFrameCodec (single stream decoder!)
         val beacon = activeCore()?.meshRadioGenerateBeacon()
         if (beacon != null) {
-            writeL2capFrame(routeId, beacon)
+            writeL2capFrame(routeId, MeshFrameCodec.encodePayload(beacon))
         }
 
         p2pScope.launch {
@@ -567,8 +811,8 @@ class LocalMeshManager(private val context: Context, private val core: AdaCore?)
                 while (isRunning && socket.isConnected) {
                     val read = input.read(buffer)
                     if (read <= 0) break
-                    val packet = buffer.copyOfRange(0, read)
-                    onReceivedRadioBytes(TRANSPORT_BLE_CODED, routeId, initialRssi.toInt(), packet)
+                    val chunk = buffer.copyOfRange(0, read)
+                    onReceivedStreamBytes(TRANSPORT_BLE_CODED, routeId, initialRssi.toInt(), chunk)
                 }
             } catch (e: Exception) {
                 Log.d(TAG, "L2CAP read loop terminated for $routeId: ${e.message}")
@@ -601,7 +845,7 @@ class LocalMeshManager(private val context: Context, private val core: AdaCore?)
     }
 
     // =========================================================================
-    // 2. WI-FI AWARE (NAN) — P2P Mesh Channel without Group Owner Conflicts
+    // 2. WI-FI AWARE (NAN) — Discovery + Auto-Upgraded High-Speed NAN Datapath
     // =========================================================================
 
     private fun startWifiAwareNan() {
@@ -631,6 +875,7 @@ class LocalMeshManager(private val context: Context, private val core: AdaCore?)
                         override fun onMessageReceived(peerHandle: PeerHandle, message: ByteArray) {
                             val routeId = "nan_${peerHandle.hashCode()}"
                             nanPeersByRoute[routeId] = peerHandle
+                            nanPeerIsPublisher[routeId] = true
                             onReceivedRadioBytes(TRANSPORT_WIFI_AWARE, routeId, -65, message)
                         }
                     }, null)
@@ -646,13 +891,18 @@ class LocalMeshManager(private val context: Context, private val core: AdaCore?)
                             Log.d(TAG, "Wi-Fi Aware Subscribe started: $NAN_SERVICE_NAME")
                         }
 
-                        override fun onServiceDiscovered(peerHandle: PeerHandle, serviceSpecificInfo: ByteArray?, matchFilter: List<ByteArray>?) {
+                        override fun onServiceDiscovered(
+                            peerHandle: PeerHandle,
+                            serviceSpecificInfo: ByteArray?,
+                            matchFilter: List<ByteArray>?,
+                        ) {
                             val routeId = "nan_${peerHandle.hashCode()}"
                             nanPeersByRoute[routeId] = peerHandle
+                            nanPeerIsPublisher[routeId] = false
                             Log.d(TAG, "Wi-Fi Aware Peer discovered: $routeId")
 
                             val beacon = activeCore()?.meshRadioGenerateBeacon()
-                            if (beacon != null && nanSubscribeSession != null) {
+                            if (beacon != null && beacon.size <= NAN_DISCOVERY_MAX_FRAME_BYTES) {
                                 nanSubscribeSession?.sendMessage(peerHandle, 1, beacon)
                             }
                         }
@@ -660,6 +910,7 @@ class LocalMeshManager(private val context: Context, private val core: AdaCore?)
                         override fun onMessageReceived(peerHandle: PeerHandle, message: ByteArray) {
                             val routeId = "nan_${peerHandle.hashCode()}"
                             nanPeersByRoute[routeId] = peerHandle
+                            nanPeerIsPublisher[routeId] = false
                             onReceivedRadioBytes(TRANSPORT_WIFI_AWARE, routeId, -65, message)
                         }
                     }, null)
@@ -674,85 +925,222 @@ class LocalMeshManager(private val context: Context, private val core: AdaCore?)
         }
     }
 
+    /**
+     * Automatically upgrades a Wi-Fi Aware peer link to a high-speed NAN Datapath TCP socket
+     * (Android 10+ / API 29+) for files / payloads exceeding `NAN_DATAPATH_THRESHOLD_BYTES` (50 KB)
+     * or exceeding NAN discovery message ceiling (240B).
+     */
+    private fun sendViaNanDatapath(routeId: String, peerHandle: PeerHandle, framedPayloads: List<ByteArray>): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
+        val cm = connectivityManager ?: return false
+
+        val existingSocket = nanDatapathSockets[routeId]
+        if (existingSocket != null && !existingSocket.isClosed && existingSocket.isConnected) {
+            p2pScope.launch {
+                for (frame in framedPayloads) {
+                    runCatching { writeTcpFrame(existingSocket, frame, "NAN Datapath payload") }
+                        .onFailure {
+                            nanDatapathSockets.remove(routeId, existingSocket)
+                            runCatching { existingSocket.close() }
+                            return@launch
+                        }
+                }
+            }
+            return true
+        }
+
+        val queue = nanPendingDatapathPayloads.getOrPut(routeId) { java.util.concurrent.ConcurrentLinkedQueue() }
+        framedPayloads.forEach { queue.add(it) }
+
+        if (nanNetworkCallbacks.containsKey(routeId)) {
+            return true // Datapath negotiation already in flight
+        }
+
+        val isPublisher = nanPeerIsPublisher[routeId] == true
+        val discoverySession: DiscoverySession = (if (isPublisher) nanPublishSession else nanSubscribeSession)
+            ?: nanPublishSession
+            ?: nanSubscribeSession
+            ?: return false
+
+        return try {
+            var localServer: ServerSocket? = null
+            val specifierBuilder = WifiAwareNetworkSpecifier.Builder(discoverySession, peerHandle)
+            if (isPublisher) {
+                val ss = ServerSocket(0)
+                localServer = ss
+                nanDatapathServers.add(ss)
+                specifierBuilder.setPort(ss.localPort)
+                p2pScope.launch {
+                    try {
+                        val client = ss.accept()
+                        attachNanDatapathSocket(routeId, client)
+                    } catch (e: Exception) {
+                        Log.d(TAG, "NAN Datapath server accept ended for $routeId: ${e.message}")
+                    }
+                }
+            }
+
+            val request = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI_AWARE)
+                .setNetworkSpecifier(specifierBuilder.build())
+                .build()
+
+            val callback = object : ConnectivityManager.NetworkCallback() {
+                override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                    if (isPublisher) return
+                    val info = networkCapabilities.transportInfo as? WifiAwareNetworkInfo ?: return
+                    val peerIpv6 = info.peerIpv6Addr ?: return
+                    val peerPort = info.port
+                    if (peerPort <= 0 || nanDatapathSockets.containsKey(routeId)) return
+
+                    p2pScope.launch {
+                        runCatching {
+                            val socket = network.socketFactory.createSocket(peerIpv6, peerPort)
+                            attachNanDatapathSocket(routeId, socket)
+                        }.onFailure {
+                            Log.w(TAG, "NAN Datapath client connect failed for $routeId: ${it.message}")
+                        }
+                    }
+                }
+
+                override fun onLost(network: Network) {
+                    nanDatapathSockets.remove(routeId)?.let { runCatching { it.close() } }
+                    nanNetworkCallbacks.remove(routeId)
+                    localServer?.let { runCatching { it.close() }; nanDatapathServers.remove(it) }
+                }
+            }
+
+            nanNetworkCallbacks[routeId] = callback
+            cm.requestNetwork(request, callback)
+            Log.i(TAG, "Auto-upgrading Wi-Fi Aware link $routeId to high-speed NAN Datapath (publisher=$isPublisher)")
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "NAN Datapath setup failed for $routeId: ${e.message}")
+            false
+        }
+    }
+
+    private fun attachNanDatapathSocket(routeId: String, socket: Socket) {
+        nanDatapathSockets[routeId] = socket
+        socketWriteLocks[socket] = Any()
+        Log.i(TAG, "Wi-Fi Aware NAN Datapath established for $routeId")
+
+        // Flush any queued payloads waiting for datapath establishment
+        p2pScope.launch {
+            val pending = nanPendingDatapathPayloads[routeId]
+            while (pending != null && isRunning && !socket.isClosed) {
+                val frame = pending.poll() ?: break
+                try {
+                    writeTcpFrame(socket, frame, "NAN Datapath queued payload")
+                } catch (_: Exception) {
+                    break
+                }
+            }
+        }
+
+        // Read stream with single MeshFrameCodec.Decoder
+        p2pScope.launch {
+            val input = socket.getInputStream()
+            val buffer = ByteArray(8192)
+            try {
+                while (isRunning && !socket.isClosed) {
+                    val len = input.read(buffer)
+                    if (len <= 0) break
+                    val chunk = buffer.copyOfRange(0, len)
+                    onReceivedStreamBytes(TRANSPORT_WIFI_AWARE, routeId, -55, chunk)
+                }
+            } catch (e: Exception) {
+                Log.d(TAG, "NAN Datapath read ended for $routeId: ${e.message}")
+            } finally {
+                nanDatapathSockets.remove(routeId, socket)
+                socketWriteLocks.remove(socket)
+                runCatching { socket.close() }
+            }
+        }
+    }
+
     private fun stopWifiAwareNan() {
-        try {
-            nanPublishSession?.close()
-            nanSubscribeSession?.close()
-            wifiAwareSession?.close()
-        } catch (e: Exception) {}
+        nanNetworkCallbacks.values.forEach { cb ->
+            runCatching { connectivityManager?.unregisterNetworkCallback(cb) }
+        }
+        nanNetworkCallbacks.clear()
+        nanDatapathSockets.values.forEach { s ->
+            socketWriteLocks.remove(s)
+            runCatching { s.close() }
+        }
+        nanDatapathSockets.clear()
+        nanDatapathServers.forEach { runCatching { it.close() } }
+        nanDatapathServers.clear()
+        nanPendingDatapathPayloads.clear()
+
+        runCatching { nanPublishSession?.close() }
+        runCatching { nanSubscribeSession?.close() }
+        runCatching { wifiAwareSession?.close() }
         nanPublishSession = null
         nanSubscribeSession = null
         wifiAwareSession = null
         nanPeersByRoute.clear()
+        nanPeerIsPublisher.clear()
     }
 
     // =========================================================================
-    // 3. 5G SIDELINK (PC5 / ProSe) DIRECT MODEM MONITORING
+    // 3. 5G SIDELINK (PC5 / ProSe) — TELEMETRY-ONLY PASSIVE MONITORING
     // =========================================================================
 
-    private fun startSidelinkMonitoring() {
+    /**
+     * Passive hardware/interface telemetry ONLY.
+     * Commercial Android handsets restrict 3GPP PC5 modem TX/RX to privileged carrier HALs;
+     * no socket is bound and no data is transmitted over PC5 interfaces.
+     */
+    private fun startSidelinkTelemetryMonitoring() {
         sidelinkMonitorJob = p2pScope.launch {
             val sidelinkPrefixes = listOf("rmnet_data_pc5", "cv2x", "prose", "sl0")
             while (isActive && isRunning) {
                 try {
                     val interfaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+                    var found: String? = null
                     for (netIf in interfaces) {
                         if (netIf.isUp && sidelinkPrefixes.any { netIf.name.startsWith(it) }) {
                             val ipv6 = netIf.inetAddresses.toList()
                                 .filterIsInstance<Inet6Address>()
                                 .firstOrNull { it.isLinkLocalAddress }
                             if (ipv6 != null) {
-                                val host = ipv6.hostAddress ?: ""
-                                detectedSidelinkInterface = "${netIf.name}:$host"
-                                Log.i(TAG, "5G Sidelink PC5 direct interface detected: ${netIf.name} ($host)")
+                                found = "${netIf.name}:${ipv6.hostAddress ?: ""}"
+                                break
                             }
                         }
                     }
+                    detectedSidelinkInterface = found
                 } catch (e: Exception) {
-                    Log.d(TAG, "Sidelink monitor tick: ${e.message}")
+                    Log.d(TAG, "Sidelink telemetry tick: ${e.message}")
                 }
-                delay(15_000)
+                delay(30_000)
             }
         }
     }
 
-    private fun stopSidelinkMonitoring() {
+    private fun stopSidelinkTelemetryMonitoring() {
         sidelinkMonitorJob?.cancel()
         sidelinkMonitorJob = null
+        detectedSidelinkInterface = null
     }
 
-    fun onReceivedRadioBytes(transportKind: Int, routeId: String, rssi: Int, bytes: ByteArray) {
-        val core = activeCore()
-        if (core != null) {
-            val ackBytes = core.meshRadioProcessFrame(bytes, transportKind, routeId, rssi)
-            if (ackBytes != null && ackBytes.isNotEmpty()) {
-                when (transportKind) {
-                    TRANSPORT_BLE_CODED -> writeL2capFrame(routeId, ackBytes)
-                    TRANSPORT_WIFI_AWARE -> {
-                        val peerHandle = nanPeersByRoute[routeId]
-                        if (peerHandle != null) {
-                            nanPublishSession?.sendMessage(peerHandle, 0, ackBytes)
-                                ?: nanSubscribeSession?.sendMessage(peerHandle, 0, ackBytes)
-                        }
-                    }
-                }
-            }
-        }
-        onReceivedBytes(routeId, bytes)
-    }
+    // =========================================================================
+    // 4. LEGACY BLE GATT (Fallback when Coded PHY / L2CAP CoC unavailable)
+    // =========================================================================
 
     @Throws(SecurityException::class)
     private fun startGattServer() {
         if (bluetoothAdapter == null) return
         Log.d(TAG, "Starting GATT Server")
-        
+
         gattServer = bluetoothManager.openGattServer(context, gattServerCallback)
-        
+
         val service = BluetoothGattService(SERVICE_UUID, BluetoothGattService.SERVICE_TYPE_PRIMARY)
         val writeChar = BluetoothGattCharacteristic(
             WRITE_CHAR_UUID,
             BluetoothGattCharacteristic.PROPERTY_WRITE or BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE,
-            BluetoothGattCharacteristic.PERMISSION_WRITE
+            BluetoothGattCharacteristic.PERMISSION_WRITE,
         )
         service.addCharacteristic(writeChar)
         gattServer?.addService(service)
@@ -761,7 +1149,7 @@ class LocalMeshManager(private val context: Context, private val core: AdaCore?)
     private val gattServerCallback = object : BluetoothGattServerCallback() {
         override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
             super.onConnectionStateChange(device, status, newState)
-            Log.d(TAG, "Server Connection State MAC=${device.address} newState=$newState status=$status")
+            Log.d(TAG, "GATT Server State MAC=${device.address} newState=$newState status=$status")
         }
 
         override fun onCharacteristicWriteRequest(
@@ -771,13 +1159,11 @@ class LocalMeshManager(private val context: Context, private val core: AdaCore?)
             preparedWrite: Boolean,
             responseNeeded: Boolean,
             offset: Int,
-            value: ByteArray?
+            value: ByteArray?,
         ) {
             super.onCharacteristicWriteRequest(device, requestId, characteristic, preparedWrite, responseNeeded, offset, value)
             if (characteristic.uuid == WRITE_CHAR_UUID && value != null) {
-                Log.d(TAG, "GATT Server received ${value.size} bytes from ${device.address}")
-
-                onReceivedBytes(device.address, value)
+                onReceivedStreamBytes(TRANSPORT_BLE_CODED, device.address, -80, value)
             }
             if (responseNeeded) {
                 gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value)
@@ -803,27 +1189,24 @@ class LocalMeshManager(private val context: Context, private val core: AdaCore?)
     @Throws(SecurityException::class)
     private fun startAdvertising() {
         val advertiser = bluetoothAdapter?.bluetoothLeAdvertiser ?: return
-        Log.d(TAG, "Starting BLE Advertising")
-        
         val settings = AdvertiseSettings.Builder()
-            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
+            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_BALANCED)
             .setConnectable(true)
             .setTimeout(0)
             .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM)
             .build()
-            
+
         val data = AdvertiseData.Builder()
             .setIncludeDeviceName(false)
             .addServiceUuid(ParcelUuid(SERVICE_UUID))
             .build()
-            
+
         advertiser.startAdvertising(settings, data, advertiseCallback)
     }
 
     @Throws(SecurityException::class)
     private fun stopAdvertising() {
         val advertiser = bluetoothAdapter?.bluetoothLeAdvertiser ?: return
-        Log.d(TAG, "Stopping BLE Advertising")
         advertiser.stopAdvertising(advertiseCallback)
     }
 
@@ -831,8 +1214,7 @@ class LocalMeshManager(private val context: Context, private val core: AdaCore?)
         override fun onScanResult(callbackType: Int, result: ScanResult) {
             super.onScanResult(callbackType, result)
             val device = result.device
-            if (!connectedClients.containsKey(device.address)) {
-                Log.d(TAG, "Discovered ADA Mesh peer: ${device.address}. Connecting...")
+            if (!connectedClients.containsKey(device.address) && connectedClients.size < 8) {
                 try {
                     val gatt = device.connectGatt(context, false, gattClientCallback)
                     connectedClients[device.address] = gatt
@@ -847,24 +1229,16 @@ class LocalMeshManager(private val context: Context, private val core: AdaCore?)
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
             super.onConnectionStateChange(gatt, status, newState)
             if (newState == BluetoothProfile.STATE_CONNECTED) {
-                Log.d(TAG, "Client Connected to ${gatt.device.address}. Discovering services...")
                 bleMtuByRoute[gatt.device.address] = DEFAULT_BLE_MTU
-                try {
-                    gatt.requestMtu(REQUESTED_BLE_MTU)
-                } catch (e: SecurityException) {
-                    Log.w(TAG, "BLE MTU request failed for ${gatt.device.address}", e)
-                }
-                try {
-                    gatt.discoverServices()
-                } catch (e: SecurityException) { }
+                runCatching { gatt.requestMtu(REQUESTED_BLE_MTU) }
+                runCatching { gatt.discoverServices() }
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                Log.d(TAG, "Client Disconnected from ${gatt.device.address}.")
                 connectedClients.remove(gatt.device.address)
                 val disconnectedPeer = clearRoute(gatt.device.address)
                 if (disconnectedPeer != null) {
                     activeCore()?.meshPeerDisconnected(disconnectedPeer)
                 }
-                try { gatt.close() } catch (e: SecurityException) {}
+                runCatching { gatt.close() }
             }
         }
 
@@ -872,15 +1246,13 @@ class LocalMeshManager(private val context: Context, private val core: AdaCore?)
             super.onMtuChanged(gatt, mtu, status)
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 bleMtuByRoute[gatt.device.address] = mtu
-                Log.d(TAG, "Negotiated BLE MTU=$mtu for ${gatt.device.address}")
             }
         }
 
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
             super.onServicesDiscovered(gatt, status)
             if (status == BluetoothGatt.GATT_SUCCESS) {
-                Log.d(TAG, "Services discovered for ${gatt.device.address}")
-                sendHandshakeViaBle(gatt)
+                sendSignedBeaconViaBle(gatt)
             }
         }
 
@@ -891,7 +1263,6 @@ class LocalMeshManager(private val context: Context, private val core: AdaCore?)
         ) {
             super.onCharacteristicWrite(gatt, characteristic, status)
             if (characteristic.uuid != WRITE_CHAR_UUID) return
-
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 writeNextBleChunk(gatt)
             } else {
@@ -900,84 +1271,98 @@ class LocalMeshManager(private val context: Context, private val core: AdaCore?)
         }
     }
 
-    private fun sendHandshakeViaBle(gatt: BluetoothGatt) {
-        val myPeerId = activeCore()?.getPeerId() ?: return
-        val frame = MeshFrameCodec.encodeHandshake(myPeerId)
-        try {
-            enqueueBleFrame(gatt, frame)
-        } catch (e: SecurityException) {
-            Log.e(TAG, "BLE handshake failed", e)
-        }
+    private fun sendSignedBeaconViaBle(gatt: BluetoothGatt) {
+        val beacon = activeCore()?.meshRadioGenerateBeacon() ?: return
+        val frame = MeshFrameCodec.encodePayload(beacon)
+        runCatching { enqueueBleFrame(gatt, frame) }
     }
 
-    private fun sendHandshakeViaTcp(socket: Socket) {
+    private fun sendSignedBeaconViaTcp(socket: Socket) {
         p2pScope.launch {
-            val myPeerId = activeCore()?.getPeerId() ?: return@launch
-            val frame = MeshFrameCodec.encodeHandshake(myPeerId)
-            try {
-                writeTcpFrame(socket, frame, "TCP handshake")
-            } catch (e: Exception) {
-                Log.e(TAG, "TCP handshake failed", e)
-            }
+            val beacon = activeCore()?.meshRadioGenerateBeacon() ?: return@launch
+            val frame = MeshFrameCodec.encodePayload(beacon)
+            runCatching { writeTcpFrame(socket, frame, "TCP signed BeaconV2") }
         }
     }
 
     @Throws(SecurityException::class)
     private fun startScanning() {
         val scanner = bluetoothAdapter?.bluetoothLeScanner ?: return
-        Log.d(TAG, "Starting BLE Scanning")
-        
-        val filters = listOf(
-            ScanFilter.Builder().setServiceUuid(ParcelUuid(SERVICE_UUID)).build()
-        )
-        val settings = ScanSettings.Builder()
-            .setScanMode(ScanSettings.SCAN_MODE_BALANCED)
-            .build()
-            
+        val filters = listOf(ScanFilter.Builder().setServiceUuid(ParcelUuid(SERVICE_UUID)).build())
+        val scanMode = when (currentBatteryTier) {
+            BatteryTier.ECO -> ScanSettings.SCAN_MODE_LOW_POWER
+            else -> ScanSettings.SCAN_MODE_BALANCED
+        }
+        val settings = ScanSettings.Builder().setScanMode(scanMode).build()
         scanner.startScan(filters, settings, scanCallback)
+    }
+
+    private fun stopScanningOnly() {
+        runCatching { bluetoothAdapter?.bluetoothLeScanner?.stopScan(scanCallback) }
     }
 
     @Throws(SecurityException::class)
     private fun stopScanning() {
-        val scanner = bluetoothAdapter?.bluetoothLeScanner ?: return
-        Log.d(TAG, "Stopping BLE Scanning")
-        scanner.stopScan(scanCallback)
-        
-        // Close all client connections
-        connectedClients.values.forEach { 
-            try { it.close() } catch(e: SecurityException) {}
-        }
+        stopScanningOnly()
+        connectedClients.values.forEach { runCatching { it.close() } }
         connectedClients.clear()
         clearAllRouteState()
     }
 
+    // =========================================================================
+    // 5. OUTGOING DISPATCH (STRICTLY AUTHENTICATED ROUTES ONLY — NO BROADCAST FANOUT)
+    // =========================================================================
+
     /**
      * Called by AdaCoreViewModel when Rust emits `ADAEvent::SendViaLocalMesh`.
+     *
+     * Never broadcasts to unauthenticated or foreign clients. If `peerB64` has no verified
+     * route in `peerRouteMap` (synced from Rust's Ed25519-verified `BeaconV2` table), the call
+     * safely skips transmission while Rust's persistent DTN queue awaits the contact's beacon.
+     * Automatically upgrades large payloads (> 50 KB or > 240B on NAN) to Wi-Fi Aware NAN Datapath.
      */
     fun sendBytes(peerB64: String, payload: ByteArray) {
-        Log.d(TAG, "Dispatching ${payload.size} bytes to $peerB64 via Local Mesh")
-        
+        syncAuthenticatedRoutesFromCore()
         val targetRoute = peerRouteMap[peerB64]
-
-        // 1. Try Wi-Fi Aware (NAN) first (highest throughput, zero hotspot conflicts)
-        val nanPeer = if (targetRoute != null) nanPeersByRoute[targetRoute] else nanPeersByRoute.values.firstOrNull()
-        if (nanPeer != null) {
-            val radioFrames = activeCore()?.meshRadioPrepareFrames(peerB64, payload, TRANSPORT_WIFI_AWARE, true)
-            val framesToSend = if (!radioFrames.isNullOrEmpty()) radioFrames else listOf(payload)
-            for (f in framesToSend) {
-                nanPublishSession?.sendMessage(nanPeer, 0, f)
-                    ?: nanSubscribeSession?.sendMessage(nanPeer, 0, f)
-            }
+        if (targetRoute == null) {
+            Log.d(TAG, "No authenticated radio route for $peerB64 — skipping broadcast fanout (held in DTN queue)")
             return
         }
 
-        // 2. Try BLE Coded PHY via L2CAP CoC (long range up to 800m, high reliability)
-        if (targetRoute != null && l2capSockets.containsKey(targetRoute)) {
-            val radioFrames = activeCore()?.meshRadioPrepareFrames(peerB64, payload, TRANSPORT_BLE_CODED, true)
-            val framesToSend = if (!radioFrames.isNullOrEmpty()) radioFrames else listOf(payload)
-            var allSent = true
-            for (f in framesToSend) {
-                if (!writeL2capFrame(targetRoute, f)) {
+        val core = activeCore() ?: return
+        val nanPeer = nanPeersByRoute[targetRoute]
+
+        // 1. Wi-Fi Aware (NAN): auto-upgrade to high-speed NAN Datapath for >50 KB (or >240B)
+        if (nanPeer != null) {
+            val radioFrames = core.meshRadioPrepareFrames(peerB64, payload, TRANSPORT_WIFI_AWARE, true)
+            if (radioFrames.isEmpty()) return
+
+            val needsDatapath = payload.size > NAN_DATAPATH_THRESHOLD_BYTES ||
+                radioFrames.any { it.size > NAN_DISCOVERY_MAX_FRAME_BYTES }
+
+            if (needsDatapath) {
+                val framed = radioFrames.map { MeshFrameCodec.encodePayload(it) }
+                if (sendViaNanDatapath(targetRoute, nanPeer, framed)) {
+                    return
+                }
+            } else {
+                val session = if (nanPeerIsPublisher[targetRoute] == true) nanPublishSession else nanSubscribeSession
+                val activeSession = session ?: nanPublishSession ?: nanSubscribeSession
+                if (activeSession != null) {
+                    for (f in radioFrames) {
+                        activeSession.sendMessage(nanPeer, 0, f)
+                    }
+                    return
+                }
+            }
+        }
+
+        // 2. BLE Coded PHY via L2CAP CoC (bound to authenticated targetRoute only)
+        if (l2capSockets.containsKey(targetRoute)) {
+            val radioFrames = core.meshRadioPrepareFrames(peerB64, payload, TRANSPORT_BLE_CODED, true)
+            var allSent = radioFrames.isNotEmpty()
+            for (f in radioFrames) {
+                if (!writeL2capFrame(targetRoute, MeshFrameCodec.encodePayload(f))) {
                     allSent = false
                     break
                 }
@@ -985,68 +1370,39 @@ class LocalMeshManager(private val context: Context, private val core: AdaCore?)
             if (allSent) return
         }
 
-        val frame = MeshFrameCodec.encodePayload(payload)
-        
-        // 3. Fallback to standard BLE GATT
-        connectedClients.values.forEach { gatt ->
-            if (targetRoute == null || targetRoute == gatt.device.address) {
-                try {
-                    enqueueBleFrame(gatt, frame)
-                } catch (e: SecurityException) {
-                    Log.e(TAG, "Permission denied writing characteristic", e)
-                }
+        // 3. Fallback to BLE GATT client bound strictly to targetRoute
+        connectedClients[targetRoute]?.let { gatt ->
+            val radioFrames = core.meshRadioPrepareFrames(peerB64, payload, TRANSPORT_BLE_CODED, true)
+            for (f in radioFrames) {
+                runCatching { enqueueBleFrame(gatt, MeshFrameCodec.encodePayload(f)) }
             }
-        }
-        
-        // 4. Fallback to Wi-Fi Direct TCP Sockets
-        p2pScope.launch {
-            val deadSockets = mutableListOf<Socket>()
-            activeSockets.forEach { socket ->
-                if (targetRoute == null || targetRoute == socket.inetAddress.hostAddress) {
-                    try {
-                        writeTcpFrame(socket, frame, "mesh payload")
-                    } catch (e: Exception) {
-                        Log.e(TAG, "Failed sending via TCP socket to ${socket.inetAddress.hostAddress}", e)
-                        deadSockets.add(socket)
-                    }
-                }
-            }
-            // Remove and close sockets that failed to write (avoid zombie accumulation)
-            deadSockets.forEach { dead ->
-                activeSockets.remove(dead)
-                socketWriteLocks.remove(dead)
-                runCatching { dead.close() }
-            }
-        }
-    }
-
-    /**
-     * Called when transport bytes arrive from BLE or Wi-Fi Direct.
-     */
-    fun onReceivedBytes(routeId: String, transportBytes: ByteArray) {
-        val frames = decodeTransportFrames(routeId, transportBytes)
-        if (frames.isEmpty()) {
-            Log.d(TAG, "Buffered ${transportBytes.size} transport bytes for route $routeId awaiting more data")
             return
         }
 
-        frames.forEach { frame ->
-            when (frame.type) {
-                MeshFrameCodec.FrameType.Handshake -> handleHandshakeFrame(routeId, frame.payload)
-                MeshFrameCodec.FrameType.Payload -> handlePayloadFrame(routeId, frame.payload)
+        // 4. Fallback to Wi-Fi Direct TCP socket bound strictly to targetRoute
+        tcpSocketsByRoute[targetRoute]?.let { socket ->
+            val radioFrames = core.meshRadioPrepareFrames(peerB64, payload, TRANSPORT_LAN_MULTICAST, true)
+            p2pScope.launch {
+                for (f in radioFrames) {
+                    runCatching { writeTcpFrame(socket, MeshFrameCodec.encodePayload(f), "Wi-Fi Direct payload") }
+                        .onFailure {
+                            closeTcpRoute(targetRoute, socket)
+                            return@launch
+                        }
+                }
             }
         }
     }
 
-    // =========================================================
-    // WI-FI DIRECT IMPLEMENTATION
-    // =========================================================
+    // =========================================================================
+    // 6. WI-FI DIRECT (DNS-SD `_ada_mesh._tcp` ONLY, BOUND STRICTLY TO P2P INTERFACE)
+    // =========================================================================
 
     @Throws(SecurityException::class)
     private fun startWifiDirect() {
-        if (wifiP2pManager == null) return
+        val manager = wifiP2pManager ?: return
         val ch = try {
-            wifiP2pManager?.initialize(context, context.mainLooper, null)
+            manager.initialize(context, context.mainLooper, null)
         } catch (e: Exception) {
             Log.e(TAG, "Wi-Fi Direct channel init failed (hotspot active?)", e)
             null
@@ -1057,31 +1413,50 @@ class LocalMeshManager(private val context: Context, private val core: AdaCore?)
         }
         wifiP2pChannel = ch
 
+        // Register ADA DNS-SD service so we ONLY connect to ADA Mesh peers (never random TVs/printers!)
+        val svcInfo = WifiP2pDnsSdServiceInfo.newInstance(
+            WIFI_DIRECT_SERVICE_INSTANCE,
+            WIFI_DIRECT_SERVICE_TYPE,
+            mapOf("proto" to "ada_mesh_v2"),
+        )
+        localP2pServiceInfo = svcInfo
+        manager.addLocalService(ch, svcInfo, object : WifiP2pManager.ActionListener {
+            override fun onSuccess() { Log.d(TAG, "Wi-Fi Direct DNS-SD service advertised: $WIFI_DIRECT_SERVICE_TYPE") }
+            override fun onFailure(reason: Int) { Log.w(TAG, "Wi-Fi Direct addLocalService failed: $reason") }
+        })
+
+        manager.setDnsSdResponseListeners(
+            ch,
+            { instanceName, registrationType, srcDevice ->
+                if (instanceName.equals(WIFI_DIRECT_SERVICE_INSTANCE, ignoreCase = true) &&
+                    registrationType.startsWith(WIFI_DIRECT_SERVICE_TYPE, ignoreCase = true)
+                ) {
+                    maybeConnectAdaWifiPeer(srcDevice)
+                }
+            },
+            { _, _, _ -> },
+        )
+
+        val svcReq = WifiP2pDnsSdServiceRequest.newInstance(WIFI_DIRECT_SERVICE_TYPE)
+        p2pServiceRequest = svcReq
+        manager.addServiceRequest(ch, svcReq, object : WifiP2pManager.ActionListener {
+            override fun onSuccess() { discoverAdaWifiServices() }
+            override fun onFailure(reason: Int) { Log.w(TAG, "Wi-Fi Direct addServiceRequest failed: $reason") }
+        })
+
         p2pReceiver = object : BroadcastReceiver() {
             override fun onReceive(c: Context?, intent: Intent?) {
                 when (intent?.action) {
                     WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION -> {
                         val state = intent.getIntExtra(WifiP2pManager.EXTRA_WIFI_STATE, -1)
-                        if (state == WifiP2pManager.WIFI_P2P_STATE_ENABLED) {
-                            Log.d(TAG, "Wi-Fi Direct P2P is enabled")
-                            discoverWifiPeers()
-                        } else {
-                            Log.d(TAG, "Wi-Fi Direct P2P is not enabled")
-                        }
-                    }
-                    WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION -> {
-                        wifiP2pManager?.requestPeers(wifiP2pChannel) { peers ->
-                            Log.d(TAG, "Wi-Fi Direct found ${peers.deviceList.size} peers")
-                            for (device in peers.deviceList) {
-                                // Connect automatically for mesh routing
-                                connectToWifiPeer(device)
-                            }
+                        if (state == WifiP2pManager.WIFI_P2P_STATE_ENABLED && currentBatteryTier != BatteryTier.CRITICAL) {
+                            discoverAdaWifiServices()
                         }
                     }
                     WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION -> {
                         @Suppress("DEPRECATION")
                         val networkInfo: android.net.NetworkInfo? =
-                            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                                 intent.getParcelableExtra(WifiP2pManager.EXTRA_NETWORK_INFO, android.net.NetworkInfo::class.java)
                             } else {
                                 @Suppress("DEPRECATION")
@@ -1090,13 +1465,13 @@ class LocalMeshManager(private val context: Context, private val core: AdaCore?)
                         @Suppress("DEPRECATION")
                         if (networkInfo?.isConnected == true) {
                             wifiP2pManager?.requestConnectionInfo(wifiP2pChannel) { info ->
+                                val ownerAddr = info.groupOwnerAddress ?: return@requestConnectionInfo
                                 if (info.groupFormed && info.isGroupOwner) {
-                                    Log.d(TAG, "I am Wi-Fi Direct Group Owner. Starting Server Socket.")
-                                    startWifiDirectServer()
+                                    Log.d(TAG, "Wi-Fi Direct Group Owner on ${ownerAddr.hostAddress}. Starting P2P-bound server.")
+                                    startWifiDirectServer(ownerAddr)
                                 } else if (info.groupFormed) {
-                                    val ownerIp = info.groupOwnerAddress.hostAddress
-                                    Log.d(TAG, "Connected as Peer. Group Owner IP = $ownerIp")
-                                    connectWifiDirectSocket(ownerIp)
+                                    Log.d(TAG, "Wi-Fi Direct Peer connected to Group Owner ${ownerAddr.hostAddress}")
+                                    connectWifiDirectSocket(ownerAddr)
                                 }
                             }
                         }
@@ -1104,109 +1479,126 @@ class LocalMeshManager(private val context: Context, private val core: AdaCore?)
                 }
             }
         }
-        context.registerReceiver(p2pReceiver, intentFilter)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            context.registerReceiver(p2pReceiver, intentFilter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            context.registerReceiver(p2pReceiver, intentFilter)
+        }
     }
 
     private fun stopWifiDirect() {
-        try {
-            p2pReceiver?.let { context.unregisterReceiver(it) }
-        } catch (e: Exception) {}
+        p2pReceiver?.let { runCatching { context.unregisterReceiver(it) } }
         p2pReceiver = null
 
-        serverSocket?.close()
+        runCatching { serverSocket?.close() }
         serverSocket = null
 
+        tcpSocketsByRoute.values.forEach { s ->
+            socketWriteLocks.remove(s)
+            runCatching { s.close() }
+        }
+        tcpSocketsByRoute.clear()
+        p2pConnectLastAttemptMs.clear()
+
         val ch = wifiP2pChannel ?: return
-        try {
-            wifiP2pManager?.cancelConnect(ch, null)
-        } catch (e: Exception) {
-            Log.w(TAG, "cancelConnect failed", e)
-        }
-        try {
-            wifiP2pManager?.removeGroup(ch, null)
-        } catch (e: Exception) {
-            Log.w(TAG, "removeGroup failed", e)
-        }
+        localP2pServiceInfo?.let { runCatching { wifiP2pManager?.removeLocalService(ch, it, null) } }
+        p2pServiceRequest?.let { runCatching { wifiP2pManager?.removeServiceRequest(ch, it, null) } }
+        localP2pServiceInfo = null
+        p2pServiceRequest = null
+        runCatching { wifiP2pManager?.cancelConnect(ch, null) }
+        runCatching { wifiP2pManager?.removeGroup(ch, null) }
         wifiP2pChannel = null
     }
 
     @Throws(SecurityException::class)
-    private fun discoverWifiPeers() {
-        wifiP2pManager?.discoverPeers(wifiP2pChannel, object : WifiP2pManager.ActionListener {
-            override fun onSuccess() { Log.d(TAG, "P2P Peer Discovery started") }
-            override fun onFailure(reasonCode: Int) { Log.e(TAG, "P2P Peer Discovery failed: $reasonCode") }
+    private fun discoverAdaWifiServices() {
+        wifiP2pManager?.discoverServices(wifiP2pChannel, object : WifiP2pManager.ActionListener {
+            override fun onSuccess() { Log.d(TAG, "Wi-Fi Direct DNS-SD service discovery started") }
+            override fun onFailure(reasonCode: Int) { Log.d(TAG, "Wi-Fi Direct service discovery failed: $reasonCode") }
         })
     }
 
     @Throws(SecurityException::class)
-    private fun connectToWifiPeer(device: WifiP2pDevice) {
-        val config = WifiP2pConfig().apply {
-            deviceAddress = device.deviceAddress
-        }
+    private fun maybeConnectAdaWifiPeer(device: WifiP2pDevice) {
+        if (tcpSocketsByRoute.size >= MAX_WIFI_DIRECT_SOCKETS) return
+        val addr = device.deviceAddress ?: return
+        val now = System.currentTimeMillis()
+        val prev = p2pConnectLastAttemptMs[addr] ?: 0L
+        if (now - prev < WIFI_DIRECT_CONNECT_COOLDOWN_MS) return
+        p2pConnectLastAttemptMs[addr] = now
+
+        val config = WifiP2pConfig().apply { deviceAddress = addr }
         wifiP2pManager?.connect(wifiP2pChannel, config, object : WifiP2pManager.ActionListener {
-            override fun onSuccess() { Log.d(TAG, "Initiated connection to Wi-Fi Direct peer ${device.deviceAddress}") }
-            override fun onFailure(reason: Int) { Log.d(TAG, "Failed connecting to peer: $reason") }
+            override fun onSuccess() { Log.d(TAG, "Connecting to ADA Wi-Fi Direct peer $addr") }
+            override fun onFailure(reason: Int) { Log.d(TAG, "Wi-Fi Direct connect failed ($addr): $reason") }
         })
     }
 
-    private fun startWifiDirectServer() {
+    /**
+     * Binds the Wi-Fi Direct TCP ServerSocket EXCLUSIVELY to the P2P group interface address
+     * (`groupOwnerAddress`, e.g. 192.168.49.1) — NEVER `0.0.0.0`!
+     */
+    private fun startWifiDirectServer(groupOwnerAddress: InetAddress) {
+        if (groupOwnerAddress.isAnyLocalAddress || groupOwnerAddress.isLoopbackAddress) {
+            Log.w(TAG, "Refusing to bind Wi-Fi Direct server on non-P2P address ${groupOwnerAddress.hostAddress}")
+            return
+        }
         p2pScope.launch {
             try {
-                if (serverSocket == null) {
-                    serverSocket = ServerSocket(8888)
+                if (serverSocket == null || serverSocket?.isClosed == true) {
+                    val ss = ServerSocket().apply {
+                        reuseAddress = true
+                        bind(InetSocketAddress(groupOwnerAddress, WIFI_DIRECT_PORT), MAX_WIFI_DIRECT_SOCKETS)
+                    }
+                    serverSocket = ss
+                    Log.i(TAG, "Wi-Fi Direct ServerSocket bound strictly to ${groupOwnerAddress.hostAddress}:$WIFI_DIRECT_PORT")
                 }
                 while (isRunning) {
                     val client = serverSocket?.accept() ?: break
-                    Log.d(TAG, "Accepted TCP client connection from ${client.inetAddress.hostAddress}")
+                    if (tcpSocketsByRoute.size >= MAX_WIFI_DIRECT_SOCKETS) {
+                        runCatching { client.close() }
+                        continue
+                    }
                     handleSocketConnection(client)
                 }
             } catch (e: Exception) {
-                Log.e(TAG, "Server socket error", e)
+                if (isRunning) Log.e(TAG, "Wi-Fi Direct ServerSocket error: ${e.message}")
             }
         }
     }
 
-    private fun connectWifiDirectSocket(ownerIp: String?) {
-        if (ownerIp == null) return
+    private fun connectWifiDirectSocket(ownerAddr: InetAddress) {
         p2pScope.launch {
             try {
                 val socket = Socket()
-                socket.connect(InetSocketAddress(ownerIp, 8888), 5000)
-                Log.d(TAG, "Connected TCP socket to Server Group Owner")
-                // A true mesh allows bidirectional transmission:
+                socket.connect(InetSocketAddress(ownerAddr, WIFI_DIRECT_PORT), 5000)
                 handleSocketConnection(socket)
             } catch (e: Exception) {
-                Log.e(TAG, "Client socket error", e)
+                Log.d(TAG, "Wi-Fi Direct client connect error: ${e.message}")
             }
         }
     }
 
     private fun handleSocketConnection(socket: Socket) {
-        activeSockets.add(socket)
+        val routeId = socket.inetAddress?.hostAddress ?: "wifi-direct-peer"
+        tcpSocketsByRoute[routeId] = socket
         socketWriteLocks[socket] = Any()
-        sendHandshakeViaTcp(socket)
+        sendSignedBeaconViaTcp(socket)
+
         p2pScope.launch {
             val input: InputStream = socket.getInputStream()
             val buffer = ByteArray(8192)
             try {
-                while (isRunning) {
+                while (isRunning && !socket.isClosed) {
                     val len = input.read(buffer)
                     if (len == -1) break
-                    
-                    val transportBytes = buffer.copyOfRange(0, len)
-                    onReceivedBytes(socket.inetAddress.hostAddress ?: "wifi-direct-peer", transportBytes)
+                    val chunk = buffer.copyOfRange(0, len)
+                    onReceivedStreamBytes(TRANSPORT_LAN_MULTICAST, routeId, -55, chunk)
                 }
             } catch (e: Exception) {
-                Log.e(TAG, "Socket read error: ${e.message}")
+                Log.d(TAG, "Wi-Fi Direct socket read ended ($routeId): ${e.message}")
             } finally {
-                val ip = socket.inetAddress.hostAddress
-                val disconnectedPeer = if (ip != null) clearRoute(ip) else null
-                if (disconnectedPeer != null) {
-                    activeCore()?.meshPeerDisconnected(disconnectedPeer)
-                }
-                activeSockets.remove(socket)
-                socketWriteLocks.remove(socket)
-                try { socket.close() } catch(e: Exception) {}
+                closeTcpRoute(routeId, socket)
             }
         }
     }

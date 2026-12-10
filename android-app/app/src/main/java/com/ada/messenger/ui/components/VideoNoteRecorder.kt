@@ -98,7 +98,12 @@ fun VideoNoteRecorder(
                 .start(executor) { event ->
                     if (event is VideoRecordEvent.Finalize) {
                         Log.i(TAG, "Recording finalized, error=${event.hasError()}")
-                        val result = if (!event.hasError() && file.exists() && file.length() > 0) file else null
+                        val result = if (!event.hasError() && file.exists() && file.length() > 0) {
+                            file
+                        } else {
+                            com.ada.messenger.core.SecureWipeManager.secureDelete(file)
+                            null
+                        }
                         onFileReadyRef.value(result)
                     }
                 }

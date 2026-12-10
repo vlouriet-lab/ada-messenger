@@ -27,7 +27,30 @@ internal object WifiLinkCrypto {
     private const val IV_BYTES = 12
     private val secureRandom = SecureRandom()
 
-    fun encryptSnapshotForServer(serverUrl: String, snapshotJson: String): String {
+    class PairingSession(
+        val encryptedRequestJson: String,
+        private val responseKey: ByteArray,
+        private val responseAad: ByteArray,
+    ) : AutoCloseable {
+        /** Decrypt and authenticate the desktop pairing v2 response JSON (authenticating `sync_port`). */
+        fun decryptResponse(responseBody: String): String {
+            val envelope = JSONObject(responseBody)
+            require(envelope.optInt("v", 0) == VERSION) { "Unexpected pairing response version" }
+            val iv = base64UrlDecode(envelope.getString("iv"))
+            val ct = base64UrlDecode(envelope.getString("ct"))
+            require(iv.size == IV_BYTES) { "Invalid pairing response IV" }
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(responseKey, "AES"), GCMParameterSpec(GCM_TAG_BITS, iv))
+            cipher.updateAAD(responseAad)
+            return String(cipher.doFinal(ct), Charsets.UTF_8)
+        }
+
+        override fun close() {
+            responseKey.fill(0)
+        }
+    }
+
+    fun openPairingSession(serverUrl: String, snapshotJson: String): PairingSession {
         val parsed = URL(serverUrl)
         val token = queryParam(parsed, "token") ?: error("missing pairing token")
         val serverPublicKeyB64 = queryParam(parsed, "pk") ?: error("missing pairing public key")
@@ -36,32 +59,49 @@ internal object WifiLinkCrypto {
         val ephemeralPublicKeyB64 = base64UrlEncode(ephemeralKeyPair.public.encoded)
 
         val sharedSecret = deriveSharedSecret(ephemeralKeyPair, serverPublicKey)
+        val salt = pairingSalt(token, serverPublicKeyB64)
         val aesKey = hkdfSha256(
             ikm = sharedSecret,
-            salt = pairingSalt(token, serverPublicKeyB64),
+            salt = salt,
             info = "ADA-WIFI-LINK snapshot v2".toByteArray(Charsets.UTF_8),
             outputLength = AES_KEY_BYTES,
         )
+        val responseKey = hkdfSha256(
+            ikm = sharedSecret,
+            salt = salt,
+            info = "ADA-WIFI-LINK response v2".toByteArray(Charsets.UTF_8),
+            outputLength = AES_KEY_BYTES,
+        )
+        val aad = pairingAad(token, serverPublicKeyB64, ephemeralPublicKeyB64)
 
         return try {
             val iv = ByteArray(IV_BYTES).also(secureRandom::nextBytes)
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(aesKey, "AES"), GCMParameterSpec(GCM_TAG_BITS, iv))
-            cipher.updateAAD(pairingAad(token, serverPublicKeyB64, ephemeralPublicKeyB64))
+            cipher.updateAAD(aad)
             val ciphertext = cipher.doFinal(snapshotJson.toByteArray(Charsets.UTF_8))
 
-            JSONObject()
+            val reqJson = JSONObject()
                 .put("v", VERSION)
                 .put("alg", ALGORITHM)
                 .put("epk", ephemeralPublicKeyB64)
                 .put("iv", base64UrlEncode(iv))
                 .put("ct", base64UrlEncode(ciphertext))
                 .toString()
+            PairingSession(
+                encryptedRequestJson = reqJson,
+                responseKey = responseKey,
+                responseAad = "ADA-WIFI-LINK resp-aad v2\n$token\n$serverPublicKeyB64\n$ephemeralPublicKeyB64"
+                    .toByteArray(Charsets.UTF_8),
+            )
         } finally {
             sharedSecret.fill(0)
             aesKey.fill(0)
         }
     }
+
+    fun encryptSnapshotForServer(serverUrl: String, snapshotJson: String): String =
+        openPairingSession(serverUrl, snapshotJson).use { it.encryptedRequestJson }
 
     fun hasRequiredQuery(url: String): Boolean = runCatching {
         val parsed = URL(url)

@@ -17,12 +17,15 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.outlined.Call
 import androidx.compose.ui.draw.clip
 import com.ada.messenger.ui.components.PeerAvatar
+import com.ada.messenger.ui.theme.adaColors
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.CallMade
@@ -361,13 +364,76 @@ private fun ActiveCallView(
     onSwitchCamera: () -> Unit,
     onVideoEnabled: (Boolean) -> Unit,
 ) {
+    val audioOutputRoute by viewModel.audioOutputRoute.collectAsState()
+    val availableAudioRoutes by viewModel.availableAudioRoutes.collectAsState()
     var isMuted        by remember { mutableStateOf(false) }
-    var isSpeaker      by remember { mutableStateOf(info.hasVideo) }  // speaker on for video
     var isVideoEnabled by remember { mutableStateOf(true) }
     val isScreenSharing by viewModel.isScreenSharing.collectAsState()
     val myPeerId by viewModel.myPeerId.collectAsState()
     var elapsed        by remember { mutableStateOf(0L) }
     var controlsVisible by remember { mutableStateOf(true) }
+
+    // Dedicated terminal state card for Failed / Unavailable calls
+    if (info.state == CallState.Failed || info.state == CallState.Unavailable) {
+        val isUnavailable = info.state == CallState.Unavailable
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(32.dp),
+        ) {
+            Spacer(Modifier.weight(1f))
+            Icon(
+                imageVector = if (isUnavailable) Icons.Default.WifiOff else Icons.Default.CallEnd,
+                contentDescription = null,
+                modifier = Modifier.size(72.dp),
+                tint = if (isUnavailable) Color(0xFFFFB300) else MaterialTheme.colorScheme.error,
+            )
+            Text(
+                text = info.displayName.ifEmpty { info.peerIdB64.take(8) + "…" },
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold,
+            )
+            Text(
+                text = if (isUnavailable) "Звонок недоступен" else "Звонок не состоялся",
+                style = MaterialTheme.typography.titleMedium,
+                color = if (isUnavailable) Color(0xFFFFB300) else MaterialTheme.colorScheme.error,
+            )
+            Text(
+                text = info.failureReason ?: if (isUnavailable) {
+                    "Сейчас недоступен realtime-маршрут для звонков (offline или только mailbox-мост)."
+                } else {
+                    "Соединение не установлено или было прервано."
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                if (info.groupIdHex.isNullOrBlank() && info.peerIdB64.isNotBlank()) {
+                    FilledTonalButton(
+                        onClick = {
+                            if (info.hasVideo) {
+                                viewModel.startVideoCall(info.peerIdB64) {}
+                            } else {
+                                viewModel.startAudioCall(info.peerIdB64) {}
+                            }
+                        },
+                    ) {
+                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Повторить")
+                    }
+                }
+                Button(onClick = { viewModel.dismissTerminalCall() }) {
+                    Text("Закрыть")
+                }
+            }
+            Spacer(Modifier.weight(1f))
+        }
+        return
+    }
     val groupCallLink = remember(info.groupIdHex, info.callSessionId, info.hasVideo) {
         if (!info.groupIdHex.isNullOrBlank() && !info.callSessionId.isNullOrBlank()) {
             viewModel.buildGroupCallDeepLink(info.groupIdHex, info.callSessionId, info.hasVideo)
@@ -446,6 +512,34 @@ private fun ActiveCallView(
         while (true) { delay(1000L); elapsed++ }
     }
 
+    // Anti-Deanon IP Shield v2: poll actual runtime media route per participant from core.
+    val turnSettings by viewModel.turnSettings.collectAsState()
+    val peerRoutes = remember { mutableStateMapOf<String, com.ada.messenger.core.DirectP2pStatus>() }
+    val primaryPeerId = selectedRemotePeerId ?: info.peerIdB64
+    LaunchedEffect(info.callIdHex, remoteParticipants, info.peerIdB64) {
+        val peersToWatch = buildList {
+            if (info.peerIdB64.isNotBlank()) add(info.peerIdB64)
+            remoteParticipants.forEach { if (it.isNotBlank() && it !in this) add(it) }
+        }
+        while (true) {
+            for (pid in peersToWatch) {
+                viewModel.getDirectP2pStatus(pid)?.let { peerRoutes[pid] = it }
+            }
+            delay(1_500L)
+        }
+    }
+    val primaryStatus = peerRoutes[primaryPeerId]
+    val effectiveRouteKind = when {
+        primaryStatus?.route == "direct_p2p" -> "direct_p2p"
+        turnSettings.usesThirdPartyTurn -> "third_party_turn"
+        else -> "relay"
+    }
+    val routeBadgeText = when (effectiveRouteKind) {
+        "direct_p2p" -> "⚡ Прямой P2P"
+        "third_party_turn" -> "🌐 Сторонний TURN"
+        else -> "🛡️ Реле"
+    }
+
     if (info.hasVideo) {
         // ── Video call layout ─────────────────────────────────────────────
         // Remote video fills the screen; self-view is a small PiP in the corner.
@@ -478,147 +572,112 @@ private fun ActiveCallView(
                 localRenderer.value?.let { viewModel.setLocalVideoSink(it) }
             }
 
-            val isGroupGrid = info.participants.size >= 3
+            val isGroupGrid = remoteParticipants.size >= 2 || info.participants.size >= 3
             if (isGroupGrid) {
-                // ── 2x2 Grid Layout for Group Video Calls (3–4 participants) ──
+                // ── Unified 2x2 (3–4) / 2x3 (5–6) Grid Layout for Group Video Calls (up to 6 participants) ──
+                val gridRemotePeers = remoteParticipants.take(5)
+                val gridCells: List<String?> = gridRemotePeers + listOf(null) // null = local self-view
+                val gridRows = gridCells.chunked(2)
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(horizontal = 8.dp, vertical = 72.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    // Top Row: Primary remote video & second participant
-                    Row(
-                        modifier = Modifier.weight(1f).fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        // Cell 1: Primary Remote video renderer with active speaker outline
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(Color(0xFF1E1E1E))
-                                .border(
-                                    width = if (info.state == CallState.Active) 2.dp else 1.dp,
-                                    color = if (info.state == CallState.Active) Color(0xFF66BB6A) else Color.DarkGray,
-                                    shape = RoundedCornerShape(12.dp),
-                                ),
+                    gridRows.forEach { rowItems ->
+                        Row(
+                            modifier = Modifier.weight(1f).fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            AndroidView(
-                                factory = { ctx ->
-                                    SurfaceViewRenderer(ctx).also { r ->
-                                        r.layoutParams = ViewGroup.LayoutParams(
-                                            ViewGroup.LayoutParams.MATCH_PARENT,
-                                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            rowItems.forEach { cellPeerId ->
+                                if (cellPeerId == null) {
+                                    // Local self-view cell
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxHeight()
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(Color(0xFF1E1E1E))
+                                            .border(1.dp, Color.DarkGray, RoundedCornerShape(12.dp)),
+                                    ) {
+                                        AndroidView(
+                                            factory = { ctx ->
+                                                SurfaceViewRenderer(ctx).also { r ->
+                                                    r.layoutParams = ViewGroup.LayoutParams(
+                                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                                    )
+                                                    r.init(sharedEglBase.eglBaseContext, null)
+                                                    r.setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
+                                                    r.setMirror(true)
+                                                    localRenderer.value = r
+                                                }
+                                            },
+                                            modifier = Modifier.fillMaxSize(),
                                         )
-                                        r.init(sharedEglBase.eglBaseContext, null)
-                                        r.setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
-                                        remoteRenderer.value = r
-                                    }
-                                },
-                                modifier = Modifier.fillMaxSize(),
-                            )
-                            Text(
-                                text = info.displayName.ifBlank { info.peerIdB64.take(8) },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = Color.White,
-                                modifier = Modifier
-                                    .align(Alignment.BottomStart)
-                                    .background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(topEnd = 6.dp))
-                                    .padding(horizontal = 8.dp, vertical = 4.dp),
-                            )
-                        }
-
-                        // Cell 2: Second participant
-                        val p2 = info.participants.getOrNull(1)
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(Color(0xFF252525))
-                                .border(1.dp, Color.DarkGray, RoundedCornerShape(12.dp)),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            if (p2 != null) {
-                                PeerAvatar(peerId = p2, size = 56.dp)
-                                Text(
-                                    text = p2.take(8) + "…",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = Color.White,
-                                    modifier = Modifier
-                                        .align(Alignment.BottomStart)
-                                        .background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(topEnd = 6.dp))
-                                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                                )
-                            }
-                        }
-                    }
-
-                    // Bottom Row: Third participant & Local self-view
-                    Row(
-                        modifier = Modifier.weight(1f).fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        // Cell 3: Third participant (if any) or placeholder
-                        val p3 = info.participants.getOrNull(2)
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(Color(0xFF252525))
-                                .border(1.dp, Color.DarkGray, RoundedCornerShape(12.dp)),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            if (p3 != null) {
-                                PeerAvatar(peerId = p3, size = 56.dp)
-                                Text(
-                                    text = p3.take(8) + "…",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = Color.White,
-                                    modifier = Modifier
-                                        .align(Alignment.BottomStart)
-                                        .background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(topEnd = 6.dp))
-                                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                                )
-                            }
-                        }
-
-                        // Cell 4: Self-view local camera renderer
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(Color(0xFF1E1E1E))
-                                .border(1.dp, Color.DarkGray, RoundedCornerShape(12.dp)),
-                        ) {
-                            AndroidView(
-                                factory = { ctx ->
-                                    SurfaceViewRenderer(ctx).also { r ->
-                                        r.layoutParams = ViewGroup.LayoutParams(
-                                            ViewGroup.LayoutParams.MATCH_PARENT,
-                                            ViewGroup.LayoutParams.MATCH_PARENT,
+                                        Text(
+                                            text = stringResource(R.string.call_self_view_label),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = Color.White,
+                                            modifier = Modifier
+                                                .align(Alignment.BottomStart)
+                                                .background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(topEnd = 6.dp))
+                                                .padding(horizontal = 8.dp, vertical = 4.dp),
                                         )
-                                        r.init(sharedEglBase.eglBaseContext, null)
-                                        r.setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
-                                        r.setMirror(true)   // selfie mirror
-                                        localRenderer.value = r
                                     }
-                                },
-                                modifier = Modifier.fillMaxSize(),
-                            )
-                            Text(
-                                text = stringResource(R.string.call_self_view_label),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = Color.White,
-                                modifier = Modifier
-                                    .align(Alignment.BottomStart)
-                                    .background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(topEnd = 6.dp))
-                                    .padding(horizontal = 8.dp, vertical = 4.dp),
-                            )
+                                } else {
+                                    val isPrimaryCell = cellPeerId == (selectedRemotePeerId ?: gridRemotePeers.firstOrNull())
+                                    val cellLabel = viewModel.getContactAlias(cellPeerId).ifBlank {
+                                        if (cellPeerId == info.peerIdB64 && info.displayName.isNotBlank()) info.displayName
+                                        else cellPeerId.take(8) + "…"
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxHeight()
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(if (isPrimaryCell) Color(0xFF1E1E1E) else Color(0xFF252525))
+                                            .border(
+                                                width = if (isPrimaryCell && info.state == CallState.Active) 2.dp else 1.dp,
+                                                color = if (isPrimaryCell && info.state == CallState.Active) Color(0xFF66BB6A) else Color.DarkGray,
+                                                shape = RoundedCornerShape(12.dp),
+                                            )
+                                            .clickable { selectedRemotePeerId = cellPeerId },
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        if (isPrimaryCell) {
+                                            AndroidView(
+                                                factory = { ctx ->
+                                                    SurfaceViewRenderer(ctx).also { r ->
+                                                        r.layoutParams = ViewGroup.LayoutParams(
+                                                            ViewGroup.LayoutParams.MATCH_PARENT,
+                                                            ViewGroup.LayoutParams.MATCH_PARENT,
+                                                        )
+                                                        r.init(sharedEglBase.eglBaseContext, null)
+                                                        r.setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
+                                                        remoteRenderer.value = r
+                                                    }
+                                                },
+                                                modifier = Modifier.fillMaxSize(),
+                                            )
+                                        } else {
+                                            PeerAvatar(peerId = cellPeerId, size = 56.dp)
+                                        }
+                                        Text(
+                                            text = cellLabel,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = Color.White,
+                                            modifier = Modifier
+                                                .align(Alignment.BottomStart)
+                                                .background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(topEnd = 6.dp))
+                                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                                        )
+                                    }
+                                }
+                            }
+                            if (rowItems.size == 1) {
+                                Spacer(Modifier.weight(1f))
+                            }
                         }
                     }
                 }
@@ -692,17 +751,27 @@ private fun ActiveCallView(
                         text = when (info.state) {
                             CallState.Initiating, CallState.Connecting -> stringResource(R.string.call_state_connecting)
                             CallState.Ringing -> stringResource(R.string.call_state_ringing)
+                            CallState.Reconnecting -> "Переподключение…"
                             else -> formatElapsed(elapsed)
                         },
-                        color = Color.White.copy(alpha = 0.8f),
+                        color = if (info.state == CallState.Reconnecting) Color(0xFFFFD54F) else Color.White.copy(alpha = 0.8f),
                         style = MaterialTheme.typography.headlineSmall,
                         fontWeight = FontWeight.Light,
+                    )
+                    CallRouteBadgeAndToggle(
+                        routeText = routeBadgeText,
+                        status = primaryStatus,
+                        darkOverlay = true,
+                        onGrantSession = { if (primaryPeerId.isNotBlank()) viewModel.grantEphemeralDirectP2p(primaryPeerId) },
+                        onRevokeSession = { if (primaryPeerId.isNotBlank()) viewModel.revokeEphemeralDirectP2p(primaryPeerId) },
                     )
                     GroupCallParticipantStrip(
                         participants = remoteParticipants,
                         currentPeerId = info.peerIdB64,
                         currentDisplayName = info.displayName,
                         selectedPeerId = selectedRemotePeerId,
+                        peerRoutes = peerRoutes,
+                        usesThirdPartyTurn = turnSettings.usesThirdPartyTurn,
                         onSelected = { selectedRemotePeerId = it },
                         modifier = Modifier.padding(top = 12.dp),
                     )
@@ -749,6 +818,23 @@ private fun ActiveCallView(
                         label = stringResource(R.string.call_action_flip),
                         active = false,
                         onClick = onSwitchCamera
+                    )
+                    // Audio output route (Earpiece / Speaker / Bluetooth)
+                    val videoAudioIcon = when (audioOutputRoute) {
+                        WebRTCBridge.AudioOutputRoute.BLUETOOTH -> Icons.Default.BluetoothAudio
+                        WebRTCBridge.AudioOutputRoute.SPEAKER -> Icons.AutoMirrored.Filled.VolumeUp
+                        WebRTCBridge.AudioOutputRoute.EARPIECE -> Icons.AutoMirrored.Filled.VolumeDown
+                    }
+                    val videoAudioLabel = when (audioOutputRoute) {
+                        WebRTCBridge.AudioOutputRoute.BLUETOOTH -> "Bluetooth"
+                        WebRTCBridge.AudioOutputRoute.SPEAKER -> "Динамик"
+                        WebRTCBridge.AudioOutputRoute.EARPIECE -> "Наушник"
+                    }
+                    SmallCallToggle(
+                        icon = videoAudioIcon,
+                        label = videoAudioLabel,
+                        active = audioOutputRoute != WebRTCBridge.AudioOutputRoute.EARPIECE,
+                        onClick = { viewModel.cycleAudioOutputRoute() },
                     )
                     // Screen share
                     SmallCallToggle(
@@ -831,12 +917,30 @@ private fun ActiveCallView(
             Text(
                 text = when (info.state) {
                     CallState.Initiating -> stringResource(R.string.call_state_initiating)
+                    CallState.Connecting -> stringResource(R.string.call_state_connecting)
                     CallState.Ringing    -> stringResource(R.string.call_state_ringing_short)
+                    CallState.Reconnecting -> "Переподключение…"
                     else         -> formatElapsed(elapsed)
                 },
                 style = MaterialTheme.typography.headlineMedium,
                 fontWeight = FontWeight.Light,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                color = if (info.state == CallState.Reconnecting) Color(0xFFFFB300) else MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            CallRouteBadgeAndToggle(
+                routeText = routeBadgeText,
+                status = primaryStatus,
+                darkOverlay = false,
+                onGrantSession = { if (primaryPeerId.isNotBlank()) viewModel.grantEphemeralDirectP2p(primaryPeerId) },
+                onRevokeSession = { if (primaryPeerId.isNotBlank()) viewModel.revokeEphemeralDirectP2p(primaryPeerId) },
+            )
+            GroupCallParticipantStrip(
+                participants = remoteParticipants,
+                currentPeerId = info.peerIdB64,
+                currentDisplayName = info.displayName,
+                selectedPeerId = selectedRemotePeerId,
+                peerRoutes = peerRoutes,
+                usesThirdPartyTurn = turnSettings.usesThirdPartyTurn,
+                onSelected = { selectedRemotePeerId = it },
             )
             Spacer(Modifier.height(8.dp))
             Row(
@@ -855,11 +959,25 @@ private fun ActiveCallView(
                     label = stringResource(R.string.call_action_hangup),
                     onClick = onHangup
                 )
+                val audioIcon = when (audioOutputRoute) {
+                    WebRTCBridge.AudioOutputRoute.BLUETOOTH -> Icons.Default.BluetoothAudio
+                    WebRTCBridge.AudioOutputRoute.SPEAKER -> Icons.AutoMirrored.Filled.VolumeUp
+                    WebRTCBridge.AudioOutputRoute.EARPIECE -> Icons.AutoMirrored.Filled.VolumeDown
+                }
+                val audioLabel = when (audioOutputRoute) {
+                    WebRTCBridge.AudioOutputRoute.BLUETOOTH -> "Bluetooth"
+                    WebRTCBridge.AudioOutputRoute.SPEAKER -> stringResource(R.string.call_action_speakerphone_on)
+                    WebRTCBridge.AudioOutputRoute.EARPIECE -> if (WebRTCBridge.AudioOutputRoute.BLUETOOTH in availableAudioRoutes) {
+                        "Наушник"
+                    } else {
+                        stringResource(R.string.call_action_speakerphone_off)
+                    }
+                }
                 SmallCallToggle(
-                    icon = if (isSpeaker) Icons.AutoMirrored.Filled.VolumeUp else Icons.AutoMirrored.Filled.VolumeDown,
-                    label = if (isSpeaker) stringResource(R.string.call_action_speakerphone_on) else stringResource(R.string.call_action_speakerphone_off),
-                    active = isSpeaker,
-                    onClick = { isSpeaker = !isSpeaker; onSpeakerChanged(isSpeaker) }
+                    icon = audioIcon,
+                    label = audioLabel,
+                    active = audioOutputRoute != WebRTCBridge.AudioOutputRoute.EARPIECE,
+                    onClick = { viewModel.cycleAudioOutputRoute() }
                 )
                 groupCallLink?.let { callLink ->
                     SmallCallToggle(
@@ -886,11 +1004,65 @@ private fun ActiveCallView(
 }
 
 @Composable
+private fun CallRouteBadgeAndToggle(
+    routeText: String,
+    status: com.ada.messenger.core.DirectP2pStatus?,
+    darkOverlay: Boolean,
+    onGrantSession: () -> Unit,
+    onRevokeSession: () -> Unit,
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+        modifier = Modifier.padding(top = 6.dp),
+    ) {
+        Surface(
+            shape = RoundedCornerShape(999.dp),
+            color = if (darkOverlay) Color.Black.copy(alpha = 0.55f)
+            else MaterialTheme.colorScheme.secondaryContainer,
+        ) {
+            Text(
+                text = routeText,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = if (darkOverlay) Color.White else MaterialTheme.colorScheme.onSecondaryContainer,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+            )
+        }
+        if (status != null && status.blockedReason == null) {
+            when {
+                status.active -> {
+                    TextButton(onClick = onRevokeSession) {
+                        Text(
+                            text = "🛡️ Вернуть через реле",
+                            color = if (darkOverlay) Color.White else MaterialTheme.colorScheme.primary,
+                            style = MaterialTheme.typography.labelMedium,
+                        )
+                    }
+                }
+                status.policy == "ask_per_session" && !status.localConsented -> {
+                    OutlinedButton(onClick = onGrantSession) {
+                        Text(
+                            text = if (status.remoteRequested) "⚡ Принять прямой P2P на этот звонок"
+                            else "⚡ Разрешить P2P на этот звонок",
+                            color = if (darkOverlay) Color.White else MaterialTheme.colorScheme.primary,
+                            style = MaterialTheme.typography.labelMedium,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun GroupCallParticipantStrip(
     participants: List<String>,
     currentPeerId: String,
     currentDisplayName: String,
     selectedPeerId: String?,
+    peerRoutes: Map<String, com.ada.messenger.core.DirectP2pStatus> = emptyMap(),
+    usesThirdPartyTurn: Boolean = false,
     onSelected: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -902,12 +1074,17 @@ private fun GroupCallParticipantStrip(
         modifier = modifier.fillMaxWidth(),
     ) {
         items(participants, key = { it }) { peerId ->
+            val peerIcon = when {
+                peerRoutes[peerId]?.route == "direct_p2p" -> "⚡ "
+                usesThirdPartyTurn -> "🌐 "
+                else -> "🛡️ "
+            }
             FilterChip(
                 selected = peerId == selectedPeerId,
                 onClick = { onSelected(peerId) },
                 label = {
                     Text(
-                        text = when {
+                        text = peerIcon + when {
                             peerId == currentPeerId && currentDisplayName.isNotBlank() -> currentDisplayName
                             else -> peerId.take(8) + "…"
                         },
@@ -1048,11 +1225,12 @@ private fun CallHistoryScreen(
 @Composable
 private fun CallHistoryRow(entry: CallLogEntry) {
     val isOutgoing = entry.direction == "outgoing"
-    val isMissed   = entry.reason == "missed" || (entry.reason == "rejected" && !isOutgoing)
+    val isProblem  = entry.reason in setOf("missed", "failed", "unavailable", "timeout", "busy") ||
+        (entry.reason == "rejected" && !isOutgoing)
 
     val arrowIcon = if (isOutgoing) Icons.AutoMirrored.Filled.CallMade else Icons.AutoMirrored.Filled.CallReceived
     val iconTint  = when {
-        isMissed  -> MaterialTheme.colorScheme.error
+        isProblem  -> MaterialTheme.colorScheme.error
         isOutgoing -> MaterialTheme.colorScheme.primary
         else       -> MaterialTheme.colorScheme.secondary
     }
@@ -1064,6 +1242,16 @@ private fun CallHistoryRow(entry: CallLogEntry) {
 
     val durationLabel = if (entry.durationSecs > 0) formatElapsed(entry.durationSecs) else ""
     val typeLabel     = if (entry.hasVideo) "Видео" else "Аудио"
+    val reasonSuffix  = when (entry.reason) {
+        "missed" -> "пропущен"
+        "timeout" -> "нет ответа"
+        "rejected" -> "отклонён"
+        "busy" -> "занято"
+        "unavailable" -> "недоступен"
+        "failed" -> "сбой"
+        else -> ""
+    }
+    val subtitleText = listOf(typeLabel, durationLabel, reasonSuffix).filter { it.isNotBlank() }.joinToString(" · ")
 
     Row(
         modifier = Modifier
@@ -1086,12 +1274,11 @@ private fun CallHistoryRow(entry: CallLogEntry) {
                 text = entry.displayName.ifBlank { entry.peerIdB64.take(10) },
                 style = MaterialTheme.typography.bodyLarge,
                 fontWeight = FontWeight.Medium,
-                color = if (isMissed) MaterialTheme.colorScheme.error
+                color = if (isProblem) MaterialTheme.colorScheme.error
                         else MaterialTheme.colorScheme.onSurface,
             )
             Text(
-                text = if (durationLabel.isBlank()) typeLabel
-                       else "$typeLabel · $durationLabel",
+                text = subtitleText,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -1112,23 +1299,38 @@ internal fun CallsTabContent(
     history: List<CallLogEntry>,
     modifier: Modifier = Modifier,
 ) {
+    val ada = MaterialTheme.adaColors
     if (history.isEmpty()) {
         Box(
-            modifier = modifier.fillMaxSize(),
+            modifier = modifier
+                .fillMaxSize()
+                .padding(horizontal = 32.dp),
             contentAlignment = Alignment.Center,
         ) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Icon(
-                    Icons.Default.Call,
-                    contentDescription = null,
-                    modifier = Modifier.size(64.dp),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
-                )
-                Spacer(Modifier.height(16.dp))
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = ada.cardSurface,
+                    border = BorderStroke(1.dp, ada.hairline),
+                    modifier = Modifier.size(68.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Outlined.Call,
+                            contentDescription = null,
+                            modifier = Modifier.size(28.dp),
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                }
+                Spacer(Modifier.height(4.dp))
                 Text(
                     text = "История звонков пуста",
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onBackground,
                 )
             }
         }
@@ -1136,7 +1338,11 @@ internal fun CallsTabContent(
         LazyColumn(modifier = modifier.fillMaxSize()) {
             items(history, key = { it.callId }) { entry ->
                 CallHistoryRow(entry)
-                HorizontalDivider(modifier = Modifier.padding(start = 72.dp))
+                HorizontalDivider(
+                    modifier = Modifier.padding(start = 76.dp, end = 16.dp),
+                    thickness = 0.5.dp,
+                    color = ada.hairline,
+                )
             }
         }
     }

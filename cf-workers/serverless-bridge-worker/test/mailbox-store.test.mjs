@@ -67,13 +67,28 @@ test("insert is idempotent on (recipient, message_id)", () => {
   assert.equal(store.hasEnvelope(RECIPIENT, env.message_id.map((b) => b.toString(16).padStart(2, "0")).join("")), true);
 });
 
-test("envelopes round-trip through storage unchanged", () => {
-  const { store } = newStore();
-  const env = envelope({ lane: "FileChunk", wire_bytes: [9, 8, 7, 6], expires_at: 1_800_000_000 });
-  store.insertEnvelope(RECIPIENT, env);
+test("envelopes round-trip with server-stamped created_at_ms and clamped expires_at", () => {
+  const { store } = newStore({ mailboxTtlMs: 3600_000 });
+  const now = 1_700_000_000_000;
+  // Client attempts to forge created_at_ms=1 and expires_at=9_999_999_999.
+  const env = envelope({
+    lane: "FileChunk",
+    wire_bytes: [9, 8, 7, 6],
+    created_at_ms: 1,
+    expires_at: 9_999_999_999,
+  });
+  store.insertEnvelope(RECIPIENT, env, now);
 
-  const [restored] = store.pendingEnvelopes(RECIPIENT, 10);
-  assert.deepEqual(restored, env);
+  const [restored] = store.pendingEnvelopes(RECIPIENT, 10, now);
+  assert.deepEqual(restored.wire_bytes, [9, 8, 7, 6]);
+  assert.equal(restored.lane, "FileChunk");
+  assert.equal(restored.created_at_ms, now, "server must stamp created_at_ms");
+  assert.equal(
+    restored.expires_at,
+    Math.floor((now + 3600_000) / 1000),
+    "far-future expires_at must be clamped to now + mailboxTtlMs",
+  );
+  assert.equal(store.totalQueued(now), 1);
 });
 
 test("expired envelopes are evicted and never handed out", () => {
@@ -103,10 +118,10 @@ test("pending envelopes come out oldest-first and respect the limit", () => {
   const { store } = newStore();
   const base = 1_700_000_000_000;
   for (let i = 0; i < 5; i += 1) {
-    store.insertEnvelope(RECIPIENT, envelope({ created_at_ms: base + i * 1000 }));
+    store.insertEnvelope(RECIPIENT, envelope({ expires_at: 0 }), base + i * 1000);
   }
 
-  const page = store.pendingEnvelopes(RECIPIENT, 3);
+  const page = store.pendingEnvelopes(RECIPIENT, 3, base + 10_000);
   assert.equal(page.length, 3);
   const timestamps = page.map((item) => item.created_at_ms);
   assert.deepEqual(timestamps, [...timestamps].sort((a, b) => a - b));
@@ -196,9 +211,9 @@ test("stats aggregate peers, depth and age", () => {
   const other = "cc".repeat(32);
   const now = 1_700_000_000_000;
 
-  store.insertEnvelope(RECIPIENT, envelope({ created_at_ms: now - 5000 }), now);
-  store.insertEnvelope(RECIPIENT, envelope({ created_at_ms: now - 1000 }), now);
-  store.insertEnvelope(other, envelope({ recipient: Array(32).fill(0xcc) }), now);
+  store.insertEnvelope(RECIPIENT, envelope({ expires_at: 0 }), now - 5000);
+  store.insertEnvelope(RECIPIENT, envelope({ expires_at: 0 }), now - 1000);
+  store.insertEnvelope(other, envelope({ recipient: Array(32).fill(0xcc), expires_at: 0 }), now);
 
   const stats = store.stats(now);
   assert.equal(stats.activeMailboxPeers, 2);

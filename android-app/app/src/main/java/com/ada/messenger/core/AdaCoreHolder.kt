@@ -77,4 +77,7 @@ object AdaCoreHolder {
      * No longer needed since events are broadcasted via SharedFlow.
      */
     @Volatile var isViewModelActive = false
+
+    /** Set when user unlocked via Clean PIN (decoy mode): silences all background notifications. */
+    @Volatile var isInCleanMode = false
 }

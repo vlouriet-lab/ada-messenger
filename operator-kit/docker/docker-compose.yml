@@ -1,0 +1,101 @@
+# ADA Messenger — Self-Hosted Community Node Stack
+# Provides:
+#   1. `ada-bridge-node` : Authenticated WebSocket bridge + HTTP Mailbox + optional `ada-obfs-v2` (DpiMorpher v2)
+#   2. `caddy`           : Automatic HTTPS/WSS TLS 1.3 termination (Let's Encrypt) for bridge & Iroh relay
+#   3. `iroh-relay`      : Self-hosted Iroh DERP relay (zero dependency on n0 or author relays)
+#   4. `coturn`          : Self-hosted TURN/STUN server for WebRTC `forceRelay` calls
+#
+# Quick start:
+#   cp .env.example .env && cp Caddyfile.example Caddyfile && cp turnserver.conf.example turnserver.conf
+#   docker compose up -d --build
+
+services:
+  ada-bridge-node:
+    build:
+      context: ../..
+      dockerfile: operator-kit/docker/Dockerfile.bridge
+    container_name: ada-bridge-node
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      # REQUIRED: 64 hex chars (32 bytes Ed25519 seed). Never leave empty or use defaults!
+      ADA_BRIDGE_SIGNING_SEED: ${ADA_BRIDGE_SIGNING_SEED:?set ADA_BRIDGE_SIGNING_SEED in .env}
+      ADA_BRIDGE_PUBLIC_HOST: ${ADA_BRIDGE_DOMAIN:?set ADA_BRIDGE_DOMAIN in .env}
+      ADA_BRIDGE_PUBLIC_PORT: "443"
+      ADA_BRIDGE_ALLOW_INSECURE: "0"
+      # Bearer token protecting GET /ops/status (leave empty to lock /ops/status completely)
+      ADA_BRIDGE_OPS_TOKEN: ${ADA_BRIDGE_OPS_TOKEN:-}
+      # Optional DpiMorpher v2 / ada-obfs-v2 authenticated X25519 FS TCP listener
+      ADA_BRIDGE_OBFS_BIND: "0.0.0.0:4443"
+      ADA_BRIDGE_OBFS_SECRET: ${ADA_BRIDGE_OBFS_SECRET:?set ADA_BRIDGE_OBFS_SECRET in .env}
+      RUST_LOG: ${RUST_LOG:-warn}
+    ports:
+      # Direct TLS-mimicking DpiMorpher v2 / ada-obfs-v2 port (AEAD + X25519 FS)
+      - "${ADA_OBFS_PUBLIC_PORT:-4443}:4443/tcp"
+    networks:
+      - ada-internal
+
+  caddy:
+    image: caddy:2.9-alpine
+    container_name: ada-caddy
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      - ada-bridge-node
+      - iroh-relay
+    environment:
+      ADA_BRIDGE_DOMAIN: ${ADA_BRIDGE_DOMAIN:?set ADA_BRIDGE_DOMAIN in .env}
+      ADA_DERP_DOMAIN: ${ADA_DERP_DOMAIN:?set ADA_DERP_DOMAIN in .env}
+      ACME_EMAIL: ${ACME_EMAIL:-}
+    ports:
+      - "80:80/tcp"
+      - "443:443/tcp"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - ada-internal
+
+  # Self-hosted Iroh Relay (DERP-compatible QUIC/HTTPS relay for Relay-Only P2P)
+  iroh-relay:
+    image: n0computer/iroh-relay:v0.96.1
+    container_name: ada-iroh-relay
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    command:
+      - "--dev"
+    ports:
+      # STUN UDP port for NAT traversal when direct P2P is opted-in
+      - "3478:3478/udp"
+    networks:
+      - ada-internal
+
+  # Self-hosted coturn TURN server for WebRTC Relay-Only voice/video calls
+  coturn:
+    image: coturn/coturn:4.6.3-alpine
+    container_name: ada-coturn
+    restart: unless-stopped
+    network_mode: host
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - ./turnserver.conf:/etc/coturn/turnserver.conf:ro
+    command: ["-c", "/etc/coturn/turnserver.conf"]
+
+volumes:
+  caddy_data:
+  caddy_config:
+
+networks:
+  ada-internal:
+    driver: bridge

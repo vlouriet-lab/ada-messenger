@@ -7,11 +7,20 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import com.ada.messenger.ui.theme.adaColors
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.NetworkCheck
+import androidx.compose.material.icons.filled.QrCode2
+import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material3.*
@@ -19,11 +28,15 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.ada.messenger.R
 import com.ada.messenger.core.AdaCoreViewModel
+import com.ada.messenger.core.NodeOnboardingHelper
+import com.ada.messenger.ui.components.QrCodeImage
 import kotlinx.coroutines.launch
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -65,12 +78,19 @@ fun BridgeScreen(
     val connectionProfile by viewModel.connectionProfile.collectAsState()
     val censorshipLevel by viewModel.censorshipLevel.collectAsState()
     val bridgeImportNotice by viewModel.bridgeImportNotice.collectAsState()
+    val relayNodesConfig by viewModel.relayNodesConfig.collectAsState()
+    val turnSettings by viewModel.turnSettings.collectAsState()
+    val trustedPublishers by viewModel.trustedManifestPublishers.collectAsState()
+    val pendingNodeBundle by viewModel.pendingNodeBundle.collectAsState()
 
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
 
     var showAddDialog  by remember { mutableStateOf(false) }
     var newBridgeLine  by remember { mutableStateOf("") }
+    var showExportBundleDialog by remember { mutableStateOf(false) }
+    var showSelfHostGuide by remember { mutableStateOf(false) }
     var showManifestImportDialog by remember { mutableStateOf(false) }
     var manifestImportText by remember { mutableStateOf("") }
     var manifestTrustedKey by remember { mutableStateOf("") }
@@ -96,6 +116,8 @@ fun BridgeScreen(
 
     LaunchedEffect(Unit) {
         viewModel.loadBridgeStatus()
+        viewModel.refreshRelayNodes()
+        viewModel.refreshTrustedManifestPublishers()
         viewModel.detectCensorship()
     }
 
@@ -105,28 +127,42 @@ fun BridgeScreen(
         viewModel.clearBridgeImportNotice()
     }
 
+    val ada = MaterialTheme.adaColors
     Scaffold(
-        containerColor = Color.Transparent,
+        containerColor = MaterialTheme.colorScheme.background,
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
-            TopAppBar(
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = Color.Transparent,
-                    scrolledContainerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
-                    titleContentColor = MaterialTheme.colorScheme.onBackground,
-                    navigationIconContentColor = MaterialTheme.colorScheme.onBackground,
-                    actionIconContentColor = MaterialTheme.colorScheme.onBackground,
-                ),
-                title = { Text(stringResource(R.string.bridge_title)) },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = stringResource(R.string.button_back))
-                    }
-                },
-            )
+            Column {
+                TopAppBar(
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = MaterialTheme.colorScheme.background,
+                        scrolledContainerColor = MaterialTheme.colorScheme.surface,
+                        titleContentColor = MaterialTheme.colorScheme.onBackground,
+                        navigationIconContentColor = MaterialTheme.colorScheme.onBackground,
+                        actionIconContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                    ),
+                    title = {
+                        Text(
+                            text = stringResource(R.string.bridge_title),
+                            style = MaterialTheme.typography.titleLarge,
+                        )
+                    },
+                    navigationIcon = {
+                        IconButton(onClick = onBack) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = stringResource(R.string.button_back))
+                        }
+                    },
+                )
+                HorizontalDivider(thickness = 1.dp, color = ada.hairline)
+            }
         },
         floatingActionButton = {
-            FloatingActionButton(onClick = { showAddDialog = true }) {
+            FloatingActionButton(
+                onClick = { showAddDialog = true },
+                shape = RoundedCornerShape(16.dp),
+                containerColor = MaterialTheme.colorScheme.primary,
+                contentColor = MaterialTheme.colorScheme.onPrimary,
+            ) {
                 Icon(Icons.Default.Add, contentDescription = stringResource(R.string.bridge_add_button))
             }
         }
@@ -138,6 +174,76 @@ fun BridgeScreen(
                 .fillMaxSize()
                 .padding(padding)
         ) {
+            // ── Unified Nodes & Relays Onboarding Wizard (Author-Independence UX) ──
+            item {
+                NodesAndRelaysWizardCard(
+                    onScanQr = onOpenManifestQrScanner,
+                    onOpenExportBundle = { showExportBundleDialog = true },
+                    onSmartAdd = { parsed ->
+                        when (parsed) {
+                            is NodeOnboardingHelper.ParsedNodeInput.Bundle -> {
+                                viewModel.queuePendingNodeBundle(NodeOnboardingHelper.encodeBundleUri(parsed.bundle))
+                            }
+                            is NodeOnboardingHelper.ParsedNodeInput.BridgeLine -> {
+                                viewModel.addBridge(parsed.normalizedLine)
+                                scope.launch { snackbarHostState.showSnackbar("Мост добавлен: ${parsed.host}:${parsed.port}") }
+                            }
+                            is NodeOnboardingHelper.ParsedNodeInput.DerpRelay -> {
+                                scope.launch {
+                                    val ok = viewModel.addRelayNode(parsed.url)
+                                    snackbarHostState.showSnackbar(
+                                        if (ok) "DERP-реле добавлено: ${parsed.url}"
+                                        else "Реле отклонено (нужен публичный https:// домен)"
+                                    )
+                                }
+                            }
+                            is NodeOnboardingHelper.ParsedNodeInput.TurnServer -> {
+                                val updated = turnSettings.copy(
+                                    customTurnUrl = parsed.url,
+                                    customTurnUsername = parsed.username.ifBlank { turnSettings.customTurnUsername },
+                                    customTurnCredential = parsed.credential.ifBlank { turnSettings.customTurnCredential },
+                                )
+                                viewModel.updateTurnSettings(updated)
+                                scope.launch { snackbarHostState.showSnackbar("Свой TURN сохранён: ${parsed.url}") }
+                            }
+                            is NodeOnboardingHelper.ParsedNodeInput.SignedManifest -> {
+                                viewModel.importBridgeManifestFromText(
+                                    input = parsed.rawInput,
+                                    trustedPublicKeyHex = "",
+                                    sourceHint = manualSourceLabel,
+                                )
+                            }
+                            is NodeOnboardingHelper.ParsedNodeInput.PublisherKey -> {
+                                viewModel.addTrustedManifestPublisher(parsed.keyHex) { ok ->
+                                    scope.launch {
+                                        snackbarHostState.showSnackbar(
+                                            if (ok) "Издатель добавлен в список доверенных"
+                                            else "Неверный ключ издателя"
+                                        )
+                                    }
+                                }
+                            }
+                            is NodeOnboardingHelper.ParsedNodeInput.Invalid -> {
+                                scope.launch { snackbarHostState.showSnackbar(parsed.reason) }
+                            }
+                        }
+                    },
+                )
+            }
+
+            // ── Concise Self-Hosting Cheat-Sheet ─────────────────────────
+            item {
+                SelfHostingCheatSheetCard(
+                    expanded = showSelfHostGuide,
+                    onToggle = { showSelfHostGuide = !showSelfHostGuide },
+                    onCopyCommand = { label, cmd ->
+                        val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                        cm.setPrimaryClip(android.content.ClipData.newPlainText(label, cmd))
+                        scope.launch { snackbarHostState.showSnackbar("Скопировано: $label") }
+                    },
+                )
+            }
+
             // ── Tip card ─────────────────────────────────────────────────
             item {
                 Card(
@@ -185,6 +291,44 @@ fun BridgeScreen(
             }
 
             item {
+                CustomDerpRelaysCard(
+                    config = relayNodesConfig,
+                    onAddRelay = { url ->
+                        scope.launch {
+                            val ok = viewModel.addRelayNode(url)
+                            snackbarHostState.showSnackbar(
+                                if (ok) "DERP-реле добавлено: $url" else "Неверный URL реле (нужен https:// домен, без IP/localhost)"
+                            )
+                        }
+                    },
+                    onRemoveRelay = { url ->
+                        viewModel.removeRelayNode(url) { ok ->
+                            scope.launch {
+                                if (!ok) snackbarHostState.showSnackbar("Нельзя удалить последнее реле при отключённых стандартных n0")
+                            }
+                        }
+                    },
+                    onToggleDefaultN0 = { enabled ->
+                        viewModel.setUseDefaultRelays(enabled) { ok ->
+                            scope.launch {
+                                if (!ok) snackbarHostState.showSnackbar("Сначала добавьте хотя бы одно своё DERP-реле")
+                            }
+                        }
+                    },
+                )
+            }
+
+            item {
+                WebRtcTurnSettingsCard(
+                    settings = turnSettings,
+                    onSave = { updated ->
+                        viewModel.updateTurnSettings(updated)
+                        scope.launch { snackbarHostState.showSnackbar("Настройки TURN сохранены") }
+                    },
+                )
+            }
+
+            item {
                 ManifestImportCard(
                     onPasteOrLink = {
                         manifestImportText = ""
@@ -195,6 +339,32 @@ fun BridgeScreen(
                         filePicker.launch(arrayOf("application/json", "text/*", "*/*"))
                     },
                     onScanQr = onOpenManifestQrScanner,
+                )
+            }
+
+            item {
+                TrustedManifestPublishersCard(
+                    publishers = trustedPublishers,
+                    onAddPublisher = { keyHex ->
+                        viewModel.addTrustedManifestPublisher(keyHex) { ok ->
+                            scope.launch {
+                                snackbarHostState.showSnackbar(
+                                    if (ok) "Издатель добавлен в список доверенных"
+                                    else "Неверный ключ издателя (нужно 64 hex-символа)"
+                                )
+                            }
+                        }
+                    },
+                    onRevokePublisher = { keyHex ->
+                        viewModel.removeTrustedManifestPublisher(keyHex) { ok ->
+                            scope.launch {
+                                snackbarHostState.showSnackbar(
+                                    if (ok) "Издатель отозван, его мосты удалены"
+                                    else "Не удалось отозвать издателя"
+                                )
+                            }
+                        }
+                    },
                 )
             }
 
@@ -351,6 +521,380 @@ fun BridgeScreen(
                 }
             },
         )
+    }
+
+    // ── Export My Nodes & Relays Bundle QR Dialog ────────────────────────────
+    if (showExportBundleDialog) {
+        var bundleLabel by remember { mutableStateOf("Мои узлы ADA") }
+        var includeTurnCreds by remember { mutableStateOf(false) }
+        val bundleUri = remember(bundleLabel, includeTurnCreds, bridgeStatus, relayNodesConfig, turnSettings) {
+            viewModel.exportCurrentNodeBundleUri(bundleLabel, includeTurnCreds)
+        }
+        val decodedPreview = remember(bundleUri) { NodeOnboardingHelper.decodeBundleUri(bundleUri) }
+        AlertDialog(
+            onDismissRequest = { showExportBundleDialog = false },
+            title = { Text("Поделиться связкой узлов (QR)") },
+            text = {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        "Друзья и семья смогут подключить ваши мосты, DERP-реле и TURN за 1 скан QR-кода — без зависимости от автора.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedTextField(
+                        value = bundleLabel,
+                        onValueChange = { bundleLabel = it },
+                        label = { Text("Название связки") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (turnSettings.hasCustomTurn) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Включить логин/пароль TURN", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                            Switch(checked = includeTurnCreds, onCheckedChange = { includeTurnCreds = it })
+                        }
+                    }
+                    if (decodedPreview == null || decodedPreview.isEmpty()) {
+                        Text(
+                            "Сначала добавьте хотя бы один свой мост, DERP-реле, TURN или URL манифеста.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    } else {
+                        QrCodeImage(
+                            content = bundleUri,
+                            size = 220.dp,
+                            modifier = Modifier.align(Alignment.CenterHorizontally),
+                        )
+                        Text(
+                            text = "Внутри: мостов ${decodedPreview.bridges.size} · DERP ${decodedPreview.derpRelays.size}" +
+                                (if (decodedPreview.turn != null) " · TURN" else "") +
+                                (if (!decodedPreview.manifestUrl.isNullOrBlank()) " · Манифест" else ""),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            },
+            dismissButton = {
+                if (decodedPreview != null && !decodedPreview.isEmpty()) {
+                    TextButton(
+                        onClick = {
+                            val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                            cm.setPrimaryClip(android.content.ClipData.newPlainText("ADA Node Bundle", bundleUri))
+                            scope.launch { snackbarHostState.showSnackbar("Ссылка ada://node-bundle скопирована") }
+                        },
+                    ) {
+                        Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Копировать ссылку")
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showExportBundleDialog = false }) {
+                    Text(stringResource(R.string.button_close))
+                }
+            },
+        )
+    }
+
+    // ── Import Node Bundle Trust Preview Dialog ──────────────────────────────
+    pendingNodeBundle?.let { bundle ->
+        var importBridges by remember(bundle) { mutableStateOf(bundle.bridges.isNotEmpty()) }
+        var importDerp by remember(bundle) { mutableStateOf(bundle.derpRelays.isNotEmpty()) }
+        var importTurn by remember(bundle) { mutableStateOf(bundle.turn != null) }
+        var importManifest by remember(bundle) { mutableStateOf(!bundle.manifestUrl.isNullOrBlank() || !bundle.manifestKeyHex.isNullOrBlank()) }
+        AlertDialog(
+            onDismissRequest = { viewModel.dismissPendingNodeBundle() },
+            title = { Text(bundle.label.ifBlank { "Импорт связки узлов и реле" }) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        shape = MaterialTheme.shapes.small,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = "⚠️ Предупреждение о доверии: оператор этих узлов видит метаданные подключения (IP и время сессий), но не содержание E2EE-сообщений. Применяйте связки только от знакомых операторов или комьюнити.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.padding(10.dp),
+                        )
+                    }
+                    if (bundle.bridges.isNotEmpty()) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(checked = importBridges, onCheckedChange = { importBridges = it })
+                            Column {
+                                Text("Мосты (${bundle.bridges.size})", fontWeight = FontWeight.Medium)
+                                bundle.bridges.take(3).forEach {
+                                    Text(it.take(54), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
+                        }
+                    }
+                    if (bundle.derpRelays.isNotEmpty()) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(checked = importDerp, onCheckedChange = { importDerp = it })
+                            Column {
+                                Text("DERP-реле (${bundle.derpRelays.size})", fontWeight = FontWeight.Medium)
+                                bundle.derpRelays.take(3).forEach {
+                                    Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
+                        }
+                    }
+                    if (bundle.turn != null) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(checked = importTurn, onCheckedChange = { importTurn = it })
+                            Column {
+                                Text("Свой TURN-сервер", fontWeight = FontWeight.Medium)
+                                Text(bundle.turn.url, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                    }
+                    if (!bundle.manifestUrl.isNullOrBlank() || !bundle.manifestKeyHex.isNullOrBlank()) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(checked = importManifest, onCheckedChange = { importManifest = it })
+                            Column {
+                                Text("Манифест / ключ издателя", fontWeight = FontWeight.Medium)
+                                bundle.manifestUrl?.let {
+                                    Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                                bundle.manifestKeyHex?.let {
+                                    Text("Ключ: ${it.take(16)}…", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.applyNodeBundle(
+                            bundle = bundle,
+                            includeBridges = importBridges,
+                            includeDerp = importDerp,
+                            includeTurn = importTurn,
+                            includeManifest = importManifest,
+                        )
+                    },
+                    enabled = importBridges || importDerp || importTurn || importManifest,
+                ) {
+                    Text("Применить связку")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { viewModel.dismissPendingNodeBundle() }) {
+                    Text(stringResource(R.string.button_cancel))
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun NodesAndRelaysWizardCard(
+    onScanQr: () -> Unit,
+    onOpenExportBundle: () -> Unit,
+    onSmartAdd: (NodeOnboardingHelper.ParsedNodeInput) -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var smartInput by remember { mutableStateOf("") }
+    var probing by remember { mutableStateOf(false) }
+    var probeResult by remember { mutableStateOf<NodeOnboardingHelper.NodeProbeResult?>(null) }
+    val parsed = remember(smartInput) {
+        if (smartInput.isBlank()) null else NodeOnboardingHelper.parseSmartInput(smartInput)
+    }
+    val detectedBadge = when (parsed) {
+        is NodeOnboardingHelper.ParsedNodeInput.Bundle -> "📦 Связка узлов (${parsed.bundle.totalItems})"
+        is NodeOnboardingHelper.ParsedNodeInput.BridgeLine -> "🌉 Мост (${parsed.protocol}: ${parsed.host}:${parsed.port})"
+        is NodeOnboardingHelper.ParsedNodeInput.DerpRelay -> "🛰️ DERP-реле (${parsed.host})"
+        is NodeOnboardingHelper.ParsedNodeInput.TurnServer -> "📞 TURN-сервер (${parsed.host}:${parsed.port})"
+        is NodeOnboardingHelper.ParsedNodeInput.SignedManifest -> "📜 Подписанный манифест"
+        is NodeOnboardingHelper.ParsedNodeInput.PublisherKey -> "🔑 Ed25519 ключ издателя"
+        is NodeOnboardingHelper.ParsedNodeInput.Invalid -> "⚠️ Формат не распознан"
+        null -> null
+    }
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                "Свои узлы и реле — быстрый мастер",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+            )
+            Text(
+                "Вставьте любую строку: мост (websocket/obfs4/fronting), https:// DERP-реле, turns:// TURN, манифест, ключ издателя или связку ada://node-bundle. Мастер сам определит тип и проверит доступность до сохранения.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            OutlinedTextField(
+                value = smartInput,
+                onValueChange = {
+                    smartInput = it
+                    probeResult = null
+                },
+                label = { Text("Умная вставка (мост / DERP / TURN / QR-связка)") },
+                placeholder = { Text("https://derp.example.org или ada://node-bundle?data=...") },
+                minLines = 2,
+                maxLines = 4,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            detectedBadge?.let { badge ->
+                Text(
+                    text = "Распознано: $badge",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (parsed is NodeOnboardingHelper.ParsedNodeInput.Invalid) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.primary
+                    },
+                )
+            }
+            probeResult?.let { res ->
+                Surface(
+                    color = if (res.ok) Color(0xFF1B5E20).copy(alpha = 0.14f) else MaterialTheme.colorScheme.errorContainer,
+                    shape = MaterialTheme.shapes.small,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = (if (res.ok) "✅ " else "❌ ") + res.diagnostic,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (res.ok) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.padding(10.dp),
+                    )
+                }
+            }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        val target = parsed ?: return@OutlinedButton
+                        probing = true
+                        probeResult = null
+                        scope.launch {
+                            probeResult = NodeOnboardingHelper.probeParsedInput(target)
+                            probing = false
+                        }
+                    },
+                    enabled = parsed != null && parsed !is NodeOnboardingHelper.ParsedNodeInput.Invalid && !probing,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    if (probing) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    } else {
+                        Icon(Icons.Default.NetworkCheck, contentDescription = null, modifier = Modifier.size(18.dp))
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    Text("Проверить")
+                }
+                Button(
+                    onClick = {
+                        val target = parsed ?: return@Button
+                        onSmartAdd(target)
+                        smartInput = ""
+                        probeResult = null
+                    },
+                    enabled = parsed != null && parsed !is NodeOnboardingHelper.ParsedNodeInput.Invalid,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Добавить")
+                }
+            }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                FilledTonalButton(
+                    onClick = onScanQr,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(Icons.Default.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Сканировать QR")
+                }
+                OutlinedButton(
+                    onClick = onOpenExportBundle,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(Icons.Default.QrCode2, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Поделиться QR")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SelfHostingCheatSheetCard(
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    onCopyCommand: (String, String) -> Unit,
+) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth().clickable { onToggle() },
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Как поднять свой узел за 5 минут", fontWeight = FontWeight.Bold)
+                    Text(
+                        "Полная автономность без серверов автора: VPS-мост, свой Cloudflare Worker, DERP и TURN.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Icon(
+                    imageVector = if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                    contentDescription = null,
+                )
+            }
+            if (expanded) {
+                HorizontalDivider()
+                Text("1. Свой VPS-мост (ada-bridge-node):", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodySmall)
+                val bridgeCmd = "cargo run --release --bin ada-bridge-node -- --listen 0.0.0.0:443 --hostname bridge.example.org"
+                Text(bridgeCmd, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.labelSmall)
+                TextButton(onClick = { onCopyCommand("ada-bridge-node", bridgeCmd) }) {
+                    Text("Копировать команду")
+                }
+
+                Text("2. Свой Cloudflare Worker (BYO-аккаунт):", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodySmall)
+                val workerCmd = "cd cf-workers && npx wrangler deploy"
+                Text(workerCmd, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.labelSmall)
+                TextButton(onClick = { onCopyCommand("Cloudflare Worker", workerCmd) }) {
+                    Text("Копировать команду")
+                }
+
+                Text("3. Свой DERP-реле / TURN (coturn):", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodySmall)
+                Text(
+                    "Разверните iroh-relay / derper на HTTPS-домене (https://derp.example.org) и при желании coturn (turns:turn.example.org:5349), затем добавьте их выше и поделитесь QR-связкой с близкими.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
     }
 }
 
@@ -600,6 +1144,253 @@ private fun RelayOnlyCard(enabled: Boolean, locked: Boolean, onToggle: (Boolean)
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CustomDerpRelaysCard(
+    config: com.ada.messenger.core.RelayNodesConfig,
+    onAddRelay: (String) -> Unit,
+    onRemoveRelay: (String) -> Unit,
+    onToggleDefaultN0: (Boolean) -> Unit,
+) {
+    var draftUrl by remember { mutableStateOf("") }
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text("Собственные и комьюнити DERP-реле", fontWeight = FontWeight.Bold)
+            Text(
+                "Позволяют работать независимо от инфраструктуры n0.computer и автора. Принимаются только HTTPS-домены.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Использовать стандартные реле n0", style = MaterialTheme.typography.bodyMedium)
+                    Text(
+                        if (config.customRelays.isEmpty()) "Добавьте своё реле, чтобы отключить n0"
+                        else "Отключите для полной автономности на своих реле",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = config.useDefaultN0,
+                    enabled = config.customRelays.isNotEmpty() || !config.useDefaultN0,
+                    onCheckedChange = onToggleDefaultN0,
+                )
+            }
+            config.customRelays.forEach { url ->
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(url, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                    IconButton(onClick = { onRemoveRelay(url) }) {
+                        Icon(Icons.Default.Delete, contentDescription = "Удалить реле")
+                    }
+                }
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                OutlinedTextField(
+                    value = draftUrl,
+                    onValueChange = { draftUrl = it },
+                    label = { Text("https://derp.example.org") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                )
+                OutlinedButton(
+                    onClick = {
+                        val trimmed = draftUrl.trim()
+                        if (trimmed.isNotBlank()) {
+                            onAddRelay(trimmed)
+                            draftUrl = ""
+                        }
+                    },
+                ) {
+                    Text("Добавить")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WebRtcTurnSettingsCard(
+    settings: com.ada.messenger.core.WebRtcTurnSettings,
+    onSave: (com.ada.messenger.core.WebRtcTurnSettings) -> Unit,
+) {
+    var allowPublic by remember(settings.allowPublicTurnFallback) { mutableStateOf(settings.allowPublicTurnFallback) }
+    var customUrl by remember(settings.customTurnUrl) { mutableStateOf(settings.customTurnUrl) }
+    var customUser by remember(settings.customTurnUsername) { mutableStateOf(settings.customTurnUsername) }
+    var customPass by remember(settings.customTurnCredential) { mutableStateOf(settings.customTurnCredential) }
+
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text("WebRTC TURN (звонки при сложном NAT)", fontWeight = FontWeight.Bold)
+            Text(
+                "По умолчанию звонки идут через локальный Iroh Relay Proxy (iceServers = []). Сторонний TURN раскрывает ваш IP оператору TURN-сервера.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Публичный TURN (для безопасных стран)", style = MaterialTheme.typography.bodyMedium)
+                    Text(
+                        "⚠️ Раскрывает ваш IP серверам freestun.net / metered.ca",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+                Switch(
+                    checked = allowPublic,
+                    onCheckedChange = {
+                        allowPublic = it
+                        onSave(
+                            com.ada.messenger.core.WebRtcTurnSettings(
+                                allowPublicTurnFallback = it,
+                                customTurnUrl = customUrl,
+                                customTurnUsername = customUser,
+                                customTurnCredential = customPass,
+                            )
+                        )
+                    },
+                )
+            }
+            OutlinedTextField(
+                value = customUrl,
+                onValueChange = { customUrl = it },
+                label = { Text("Свой TURN URL (turns:turn.example.org:5349)") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                OutlinedTextField(
+                    value = customUser,
+                    onValueChange = { customUser = it },
+                    label = { Text("Логин") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                )
+                OutlinedTextField(
+                    value = customPass,
+                    onValueChange = { customPass = it },
+                    label = { Text("Пароль") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            OutlinedButton(
+                onClick = {
+                    onSave(
+                        com.ada.messenger.core.WebRtcTurnSettings(
+                            allowPublicTurnFallback = allowPublic,
+                            customTurnUrl = customUrl.trim(),
+                            customTurnUsername = customUser.trim(),
+                            customTurnCredential = customPass.trim(),
+                        )
+                    )
+                },
+                modifier = Modifier.align(Alignment.End),
+            ) {
+                Text("Сохранить TURN")
+            }
+        }
+    }
+}
+
+@Composable
+private fun TrustedManifestPublishersCard(
+    publishers: List<com.ada.messenger.core.TrustedManifestPublisher>,
+    onAddPublisher: (String) -> Unit,
+    onRevokePublisher: (String) -> Unit,
+) {
+    var draftKey by remember { mutableStateOf("") }
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text("Доверенные издатели манифестов", fontWeight = FontWeight.Bold)
+            Text(
+                "Нет неотключаемых ключей автора: вы можете добавить ключи комьюнити (в т.ч. M-of-N кворум) и отозвать любого издателя в один клик.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (publishers.isEmpty()) {
+                Text(
+                    "Нет доверенных издателей. Добавьте Ed25519-ключ ниже.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
+                publishers.forEach { pub ->
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = pub.fingerprint + if (pub.builtin) " (встроенный)" else " (пользовательский)",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                text = "Активных мостов: ${pub.bridgeCount}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        TextButton(onClick = { onRevokePublisher(pub.publicKeyHex) }) {
+                            Text("Отозвать", color = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                }
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                OutlinedTextField(
+                    value = draftKey,
+                    onValueChange = { draftKey = it },
+                    label = { Text("Ed25519 ключ издателя (64 hex)") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                )
+                OutlinedButton(
+                    onClick = {
+                        val trimmed = draftKey.trim()
+                        if (trimmed.isNotBlank()) {
+                            onAddPublisher(trimmed)
+                            draftKey = ""
+                        }
+                    },
+                ) {
+                    Text("Добавить")
+                }
             }
         }
     }

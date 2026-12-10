@@ -34,7 +34,6 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-#[cfg(feature = "sqlcipher")]
 use zeroize::Zeroizing;
 
 // ── Tokio runtime guard ───────────────────────────────────────────────────────
@@ -179,6 +178,13 @@ pub struct KeyValueStore {
     ratchet_key: [u8; 32],
 }
 
+impl Drop for KeyValueStore {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.ratchet_key.zeroize();
+    }
+}
+
 impl KeyValueStore {
     pub fn in_memory() -> Self {
         let mem_conn = || Connection::open_in_memory().expect("in-memory sqlite");
@@ -225,6 +231,7 @@ impl KeyValueStore {
         let open_conn = |p: &str| -> Result<Connection> {
             let conn = Connection::open(p)
                 .map_err(|e| ADAError::Storage(format!("sqlite open: {}", e)))?;
+            let _ = conn.execute_batch("PRAGMA secure_delete = ON;");
             // КРИТ-6: single call to the shared migration helper
             apply_migrations(&conn)?;
             Ok(conn)
@@ -250,6 +257,16 @@ impl KeyValueStore {
     /// binary key form (not a passphrase).  This must be the very first statement
     /// executed on the connection, before any schema access.
     pub fn open_encrypted(path: impl AsRef<Path>, db_key: &[u8; 32]) -> Result<Self> {
+        // Stage 2.3: Fail-closed in release builds if compiled without SQLCipher.
+        #[cfg(all(not(debug_assertions), not(feature = "sqlcipher")))]
+        {
+            let _ = (path, db_key);
+            return Err(ADAError::Storage(
+                "Refusing to open keys.db unencrypted in release build without 'sqlcipher' feature"
+                    .into(),
+            ));
+        }
+
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -263,25 +280,26 @@ impl KeyValueStore {
         // is tied to the user's pattern, not to a predictable constant.
         let ratchet_key = derive_ratchet_key_from_secret(db_key);
 
-        // Copy the key so the closure can capture it by value.
-        let _db_key = *db_key;
+        // Copy the key wrapped in Zeroizing so the closure wipes it on drop.
+        let _db_key = Zeroizing::new(*db_key);
 
         let open_conn = |p: &str| -> Result<Connection> {
             let conn = Connection::open(p)
                 .map_err(|e| ADAError::Storage(format!("sqlite open: {}", e)))?;
 
             // SQLCipher: PRAGMA key must be the very first statement.
-            // Compiled out if the `sqlcipher` feature is not enabled so that
-            // unencrypted dev builds still work with plain SQLite.
             #[cfg(feature = "sqlcipher")]
             {
-                // СРЕД-8: wrap key_hex in Zeroizing so the raw secret is wiped
-                // from the stack as soon as the PRAGMA has been executed.
-                let key_hex: Zeroizing<String> = Zeroizing::new(hex::encode(&_db_key));
-                conn.execute_batch(&format!("PRAGMA key = \"x'{}'\";\n", key_hex.as_str()))
+                let key_hex: Zeroizing<String> = Zeroizing::new(hex::encode(&*_db_key));
+                let pragma = Zeroizing::new(format!(
+                    "PRAGMA key = \"x'{}'\";\nPRAGMA cipher_memory_security = ON;\n",
+                    key_hex.as_str()
+                ));
+                conn.execute_batch(pragma.as_str())
                     .map_err(|e| ADAError::Storage(format!("sqlcipher PRAGMA key: {}", e)))?;
-                // key_hex is dropped (and zeroized) here.
             }
+            conn.execute_batch("PRAGMA secure_delete = ON;")
+                .map_err(|e| ADAError::Storage(format!("PRAGMA secure_delete: {}", e)))?;
 
             // КРИТ-6: single call to the shared migration helper
             apply_migrations(&conn)?;
@@ -294,6 +312,71 @@ impl KeyValueStore {
             persistent: true,
             ratchet_key,
         })
+    }
+
+    /// Flush WAL frames back into the main database file and truncate the WAL
+    /// (required before reading raw DB files for encrypted Recovery Bundle export).
+    pub fn checkpoint_truncate(&self) -> Result<()> {
+        if !self.persistent {
+            return Ok(());
+        }
+        blocking_op(|| {
+            let conn = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .map_err(|e| ADAError::Storage(format!("keys.db wal_checkpoint: {}", e)))
+        })
+    }
+
+    /// Prune KV entries whose key starts with `prefix` and whose 8-byte little-endian
+    /// Unix-second timestamp value is older than `cutoff_secs` (or legacy non-8B marker).
+    pub fn prune_prefix_older_than(&self, prefix: &str, cutoff_secs: i64) -> usize {
+        let like_pattern = format!("{}%", prefix);
+        if self.persistent {
+            blocking_op(|| {
+                let conn = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+                let mut stmt = match conn.prepare("SELECT key, value FROM kv_store WHERE key LIKE ?1") {
+                    Ok(s) => s,
+                    Err(_) => return 0,
+                };
+                let candidates: Vec<(String, Vec<u8>)> = stmt
+                    .query_map([&like_pattern], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+                    })
+                    .ok()
+                    .map(|rows| rows.filter_map(|r| r.ok()).collect())
+                    .unwrap_or_default();
+                drop(stmt);
+                let mut deleted = 0usize;
+                for (key, val) in candidates {
+                    let is_stale = if val.len() == 8 {
+                        let ts = i64::from_le_bytes(val.as_slice().try_into().unwrap_or([0; 8]));
+                        ts < cutoff_secs
+                    } else {
+                        // Legacy marker ("1") with no timestamp — prune after migration
+                        true
+                    };
+                    if is_stale && conn.execute("DELETE FROM kv_store WHERE key = ?1", [&key]).is_ok() {
+                        deleted += 1;
+                    }
+                }
+                deleted
+            })
+        } else {
+            let mut mem = self.mem.write();
+            let before = mem.len();
+            mem.retain(|k, v| {
+                if !k.starts_with(prefix) {
+                    return true;
+                }
+                if v.len() == 8 {
+                    let ts = i64::from_le_bytes(v.as_slice().try_into().unwrap_or([0; 8]));
+                    ts >= cutoff_secs
+                } else {
+                    false
+                }
+            });
+            before.saturating_sub(mem.len())
+        }
     }
 
     pub fn set(&self, key: &str, value: Vec<u8>) -> Result<()> {
@@ -571,6 +654,30 @@ impl KeyValueStore {
         })
     }
 
+    /// Delete all persisted DTN bundles matching `(recipient_id, msg_id)` after link-layer ACK.
+    pub fn delete_dtn_bundles_for_recipient_msg(
+        &self,
+        recipient_id: &[u8; 32],
+        msg_id: u16,
+    ) -> Result<usize> {
+        if !self.persistent {
+            return Ok(0);
+        }
+        blocking_op(|| {
+            let conn = self
+                .writer
+                .lock()
+                .map_err(|_| ADAError::Storage("writer lock".into()))?;
+            let count = conn
+                .execute(
+                    "DELETE FROM dtn_bundles WHERE recipient_id = ?1 AND msg_id = ?2",
+                    params![recipient_id.as_slice(), msg_id as i64],
+                )
+                .map_err(|e| ADAError::Storage(format!("delete_dtn_bundles_for_recipient_msg: {e}")))?;
+            Ok(count)
+        })
+    }
+
     /// Purge expired DTN bundles whose created_at_secs + ttl_secs < now_secs.
     pub fn purge_expired_dtn_bundles(&self, now_secs: u64) -> Result<usize> {
         if !self.persistent {
@@ -685,6 +792,36 @@ impl KeyValueStore {
                 Ok(Some(plain))
             }
         }
+    }
+
+    /// Encrypt and persist an arbitrary sensitive state blob under `key` using
+    /// XChaCha20-Poly1305 keyed by `self.ratchet_key` (with `key` as AAD).
+    pub fn save_secret_blob(&self, key: &str, plaintext: &[u8]) -> Result<()> {
+        let (nonce, ciphertext) = encrypt_chacha(&self.ratchet_key, plaintext, key.as_bytes())?;
+        let mut payload = Vec::with_capacity(nonce.len() + ciphertext.len());
+        payload.extend_from_slice(&nonce);
+        payload.extend_from_slice(&ciphertext);
+        self.set(key, payload)
+    }
+
+    /// Load and decrypt a sensitive state blob previously stored with [`Self::save_secret_blob`].
+    pub fn load_secret_blob(&self, key: &str) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+        let Some(payload) = self.get(key) else {
+            return Ok(None);
+        };
+        if payload.len() < 24 {
+            return Err(ADAError::Storage(format!(
+                "corrupt secret blob for key '{}': truncated nonce",
+                key
+            )));
+        }
+        let plain = decrypt_chacha(
+            &self.ratchet_key,
+            &payload[..24],
+            &payload[24..],
+            key.as_bytes(),
+        )?;
+        Ok(Some(zeroize::Zeroizing::new(plain)))
     }
 
     /// Return all peer base64 IDs that have a persisted ratchet state.
@@ -807,12 +944,11 @@ impl IdentityStore {
 
     pub fn save_identity(&self, identity: &Identity, passphrase: &[u8]) -> Result<()> {
         let export = identity.export_secret();
-        let plaintext = bincode::serialize(&export).map_err(ADAError::Serialization)?;
-        // H5 fix: per-user Argon2id salt stored in the KV store.
-        // The salt is non-secret so storing it plaintext is correct.
+        let plaintext = Zeroizing::new(bincode::serialize(&export).map_err(ADAError::Serialization)?);
         let salt = self.load_or_create_identity_salt()?;
-        let key = derive_key_from_passphrase_with_salt(passphrase, &salt)?;
-        let encrypted = crate::crypto::symmetric::encrypt(&key, &plaintext, Some(b"identity"))?;
+        let key = Zeroizing::new(derive_key_from_passphrase_with_salt(passphrase, &salt)?);
+        let encrypted =
+            crate::crypto::symmetric::encrypt(key.as_slice(), &plaintext, Some(b"identity"))?;
         self.kv.set_json("identity.enc", &encrypted)?;
         self.kv
             .set_json("identity.peer_id", &identity.peer_id.to_base64())?;
@@ -831,8 +967,12 @@ impl IdentityStore {
         let salt_arr: [u8; 32] = salt
             .try_into()
             .map_err(|_| ADAError::Identity("Identity KDF salt has wrong length".into()))?;
-        let key = derive_key_from_passphrase_with_salt(passphrase, &salt_arr)?;
-        let plaintext = crate::crypto::symmetric::decrypt(&key, &encrypted, Some(b"identity"))?;
+        let key = Zeroizing::new(derive_key_from_passphrase_with_salt(passphrase, &salt_arr)?);
+        let plaintext = Zeroizing::new(crate::crypto::symmetric::decrypt(
+            key.as_slice(),
+            &encrypted,
+            Some(b"identity"),
+        )?);
         let export: IdentityExport =
             bincode::deserialize(&plaintext).map_err(ADAError::Serialization)?;
         Identity::import_secret(export)
@@ -894,6 +1034,7 @@ impl IdentityStore {
         match self.kv.load_ratchet_enc(&peer_id.to_base64())? {
             None => Ok(None),
             Some(bytes) => {
+                let bytes = Zeroizing::new(bytes);
                 let state = bincode::deserialize(&bytes).map_err(ADAError::Serialization)?;
                 Ok(Some(state))
             }

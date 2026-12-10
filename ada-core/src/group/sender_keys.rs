@@ -13,10 +13,35 @@ use crate::identity::PeerId;
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 #[allow(dead_code)]
 const SENDER_KEY_INFO: &[u8] = b"ADA-SenderKey-v1";
+/// Domain tag for `SenderKeyMessage` Ed25519 signature (binds group_id + sender + iteration + ciphertext).
+const SKM_SIGN_PREFIX: &[u8] = b"ADA-SKM-v2:";
+/// Maximum forward lookahead steps per single group message.
+const MAX_GROUP_LOOKAHEAD: u32 = 1000;
+/// Hard global cap on buffered out-of-order message keys per sender in a group.
+const MAX_BUFFERED_GROUP_KEYS: usize = 1024;
+
+/// Build the canonical Ed25519 signing payload for a [`SenderKeyMessage`].
+fn skm_sign_payload(
+    group_id: &[u8; 16],
+    sender: &[u8; 32],
+    iteration: u32,
+    ciphertext: &EncryptedData,
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(
+        SKM_SIGN_PREFIX.len() + 16 + 32 + 4 + ciphertext.nonce.len() + ciphertext.ciphertext.len(),
+    );
+    buf.extend_from_slice(SKM_SIGN_PREFIX);
+    buf.extend_from_slice(group_id);
+    buf.extend_from_slice(sender);
+    buf.extend_from_slice(&iteration.to_le_bytes());
+    buf.extend_from_slice(&ciphertext.nonce);
+    buf.extend_from_slice(&ciphertext.ciphertext);
+    buf
+}
 
 /// A sender's key state for a specific group
 #[derive(Serialize, Deserialize, ZeroizeOnDrop)]
@@ -35,11 +60,20 @@ pub struct SenderKey {
     pub signing_key: [u8; 32],
     #[zeroize(skip)]
     pub signing_public: [u8; 32],
+    /// Monotonically increasing key-rotation epoch (anti-rollback).
+    #[serde(default)]
+    #[zeroize(skip)]
+    pub epoch: u64,
 }
 
 impl SenderKey {
-    /// Generate a new sender key
+    /// Generate a new sender key at epoch 1.
     pub fn generate(group_id: [u8; 16], sender: PeerId) -> Self {
+        Self::generate_with_epoch(group_id, sender, 1)
+    }
+
+    /// Generate a new sender key with an explicit rotation epoch.
+    pub fn generate_with_epoch(group_id: [u8; 16], sender: PeerId, epoch: u64) -> Self {
         use ed25519_dalek::SigningKey;
         let chain_key = generate_key();
         let signing = SigningKey::generate(&mut OsRng);
@@ -50,34 +84,35 @@ impl SenderKey {
             iteration: 0,
             signing_key: signing.to_bytes(),
             signing_public: *signing.verifying_key().as_bytes(),
+            epoch: epoch.max(1),
         }
     }
 
     /// Advance the ratchet and return message key
-    pub fn advance(&mut self) -> [u8; 32] {
-        let message_key = hkdf_derive_32(&self.chain_key, None, b"ada-sender-msg");
-        let new_chain_key = hkdf_derive_32(&self.chain_key, None, b"ada-sender-chain");
+    pub fn advance(&mut self) -> Result<Zeroizing<[u8; 32]>> {
+        let next_iter = self
+            .iteration
+            .checked_add(1)
+            .ok_or_else(|| ADAError::Crypto("SenderKey iteration overflow — rotation required".into()))?;
+        let message_key = Zeroizing::new(hkdf_derive_32(&self.chain_key, None, b"ada-sender-msg"));
+        let new_chain_key =
+            Zeroizing::new(hkdf_derive_32(&self.chain_key, None, b"ada-sender-chain"));
 
-        self.chain_key = new_chain_key;
-        self.iteration += 1;
-        message_key
+        self.chain_key.zeroize();
+        self.chain_key = *new_chain_key;
+        self.iteration = next_iter;
+        Ok(message_key)
     }
 
     /// Encrypt a group message
     pub fn encrypt_message(&mut self, plaintext: &[u8], aad: &[u8]) -> Result<SenderKeyMessage> {
-        let mk = self.advance();
-        let ciphertext = encrypt(&mk, plaintext, Some(aad))?;
-        let iteration = self.iteration - 1;
+        let iteration = self.iteration;
+        let mk = self.advance()?;
+        let ciphertext = encrypt(mk.as_slice(), plaintext, Some(aad))?;
 
-        // Sign (iteration || ciphertext nonce || ciphertext body) for authenticity.
-        // Including the full ciphertext binds the signature to the exact message bytes,
-        // not just the counter and nonce (C-2 audit fix).
-        use ed25519_dalek::SigningKey;
+        use ed25519_dalek::{Signer, SigningKey};
         let sk = SigningKey::from_bytes(&self.signing_key);
-        use ed25519_dalek::Signer;
-        let mut to_sign = iteration.to_le_bytes().to_vec();
-        to_sign.extend_from_slice(&ciphertext.nonce);
-        to_sign.extend_from_slice(&ciphertext.ciphertext);
+        let to_sign = skm_sign_payload(&self.group_id, &self.sender.0, iteration, &ciphertext);
         let sig = sk.sign(&to_sign).to_bytes().to_vec();
 
         Ok(SenderKeyMessage {
@@ -103,7 +138,7 @@ pub struct SenderKeyMessage {
 }
 
 impl SenderKeyMessage {
-    /// Verify sender authenticity
+    /// Verify sender authenticity (binds group_id, sender, iteration, nonce, ciphertext).
     pub fn verify(&self) -> Result<()> {
         use ed25519_dalek::{Signature, Verifier, VerifyingKey};
         let vk = VerifyingKey::from_bytes(&self.signing_public)
@@ -114,9 +149,8 @@ impl SenderKeyMessage {
             .try_into()
             .map_err(|_| ADAError::InvalidSignature)?;
         let sig = Signature::from_bytes(&sig_bytes);
-        let mut to_verify = self.iteration.to_le_bytes().to_vec();
-        to_verify.extend_from_slice(&self.ciphertext.nonce);
-        to_verify.extend_from_slice(&self.ciphertext.ciphertext);
+        let to_verify =
+            skm_sign_payload(&self.group_id, &self.sender.0, self.iteration, &self.ciphertext);
         vk.verify(&to_verify, &sig)
             .map_err(|_| ADAError::InvalidSignature)
     }
@@ -131,23 +165,29 @@ pub struct SenderKeyDistribution {
     pub chain_key: [u8; 32],
     pub iteration: u32,
     pub signing_public: [u8; 32],
+    #[serde(default)]
+    #[zeroize(skip)]
+    pub epoch: u64,
 }
 
 /// A session holding sender keys for all group members
+#[derive(Serialize, Deserialize)]
 pub struct SenderKeySession {
     group_id: [u8; 16],
     /// Our own sender key for this group
     our_key: Option<SenderKey>,
     /// Received sender keys from other members
-    /// (sender_peer_id -> (iteration, chain_key))
     received_keys: HashMap<PeerId, SenderKeyState>,
 }
 
+#[derive(Serialize, Deserialize)]
 struct SenderKeyState {
     chain_key: [u8; 32],
     iteration: u32,
     signing_public: [u8; 32],
-    /// Buffered future message keys
+    #[serde(default)]
+    epoch: u64,
+    /// Buffered future message keys (capped at `MAX_BUFFERED_GROUP_KEYS`)
     buffered: HashMap<u32, [u8; 32]>,
 }
 
@@ -169,31 +209,74 @@ impl SenderKeySession {
         }
     }
 
-    /// Initialize our own sender key
+    /// Initialize our own sender key (preserving monotonic epoch if rotating).
     pub fn init_sender_key(&mut self, our_peer_id: PeerId) -> SenderKeyDistribution {
-        let sk = SenderKey::generate(self.group_id, our_peer_id.clone());
+        let next_epoch = self
+            .our_key
+            .as_ref()
+            .map(|k| k.epoch.saturating_add(1))
+            .unwrap_or(1);
+        let sk = SenderKey::generate_with_epoch(self.group_id, our_peer_id.clone(), next_epoch);
         let dist = SenderKeyDistribution {
             group_id: self.group_id,
             sender: our_peer_id,
             chain_key: sk.chain_key,
             iteration: sk.iteration,
             signing_public: sk.signing_public,
+            epoch: sk.epoch,
         };
         self.our_key = Some(sk);
         dist
     }
 
-    /// Install a received sender key distribution
-    pub fn install_sender_key(&mut self, dist: SenderKeyDistribution) {
+    /// Install a received sender key distribution with group_id & anti-rollback enforcement.
+    pub fn install_sender_key(&mut self, dist: SenderKeyDistribution) -> Result<()> {
+        if dist.group_id != self.group_id {
+            return Err(ADAError::Group(
+                "SenderKeyDistribution group_id mismatch".into(),
+            ));
+        }
+        let incoming_epoch = dist.epoch.max(1);
+        if let Some(existing) = self.received_keys.get(&dist.sender) {
+            let existing_epoch = existing.epoch.max(1);
+            if incoming_epoch < existing_epoch {
+                return Err(ADAError::Crypto(
+                    "SenderKey rollback rejected: older epoch".into(),
+                ));
+            }
+            if incoming_epoch == existing_epoch {
+                if dist.signing_public == existing.signing_public
+                    && dist.iteration == existing.iteration
+                    && dist.chain_key == existing.chain_key
+                {
+                    // Idempotent re-install of the identical distribution.
+                    return Ok(());
+                }
+                if dist.signing_public == existing.signing_public
+                    && dist.iteration < existing.iteration
+                {
+                    return Err(ADAError::Crypto(
+                        "SenderKey rollback rejected: older iteration in same epoch".into(),
+                    ));
+                }
+            }
+        }
         self.received_keys.insert(
             dist.sender.clone(),
             SenderKeyState {
                 chain_key: dist.chain_key,
                 iteration: dist.iteration,
                 signing_public: dist.signing_public,
+                epoch: incoming_epoch,
                 buffered: HashMap::new(),
             },
         );
+        Ok(())
+    }
+
+    /// Remove and zeroize a departed member's sender key state.
+    pub fn remove_peer_key(&mut self, peer: &PeerId) {
+        self.received_keys.remove(peer);
     }
 
     /// Encrypt a message to the group
@@ -207,6 +290,9 @@ impl SenderKeySession {
 
     /// Decrypt a message from another group member
     pub fn decrypt(&mut self, msg: &SenderKeyMessage, aad: &[u8]) -> Result<Vec<u8>> {
+        if msg.group_id != self.group_id {
+            return Err(ADAError::Group("SenderKeyMessage group_id mismatch".into()));
+        }
         let state = self
             .received_keys
             .get_mut(&msg.sender)
@@ -224,7 +310,9 @@ impl SenderKeySession {
         // Check if we have a buffered key for this iteration
         if let Some(mk) = state.buffered.get(&msg.iteration) {
             let plaintext = decrypt(mk, &msg.ciphertext, Some(aad))?;
-            state.buffered.remove(&msg.iteration);
+            if let Some(mut used) = state.buffered.remove(&msg.iteration) {
+                used.zeroize();
+            }
             return Ok(plaintext);
         }
 
@@ -233,35 +321,54 @@ impl SenderKeySession {
             return Err(ADAError::Crypto("Message iteration in the past".into()));
         }
 
-        let max_lookahead = 1000u32;
-        if msg.iteration > state.iteration + max_lookahead {
+        if msg.iteration > state.iteration.saturating_add(MAX_GROUP_LOOKAHEAD) {
             return Err(ADAError::Crypto("Too many skipped group messages".into()));
         }
 
         // Advance and buffer intermediate keys without mutating state yet
-        let mut temp_buffered = HashMap::new();
-        let mut cur_ck = state.chain_key;
+        let mut temp_buffered: Vec<(u32, Zeroizing<[u8; 32]>)> = Vec::new();
+        let mut cur_ck = Zeroizing::new(state.chain_key);
         let mut cur_iter = state.iteration;
 
         while cur_iter < msg.iteration {
-            let mk = hkdf_derive_32(&cur_ck, None, b"ada-sender-msg");
-            let new_ck = hkdf_derive_32(&cur_ck, None, b"ada-sender-chain");
-            temp_buffered.insert(cur_iter, mk);
+            let mk = Zeroizing::new(hkdf_derive_32(cur_ck.as_slice(), None, b"ada-sender-msg"));
+            let new_ck =
+                Zeroizing::new(hkdf_derive_32(cur_ck.as_slice(), None, b"ada-sender-chain"));
+            temp_buffered.push((cur_iter, mk));
             cur_ck = new_ck;
-            cur_iter += 1;
+            cur_iter = cur_iter
+                .checked_add(1)
+                .ok_or_else(|| ADAError::Crypto("Group message iteration overflow".into()))?;
         }
 
         // Target iteration: derive message key and next chain key
-        let mk = hkdf_derive_32(&cur_ck, None, b"ada-sender-msg");
-        let next_ck = hkdf_derive_32(&cur_ck, None, b"ada-sender-chain");
+        let mk = Zeroizing::new(hkdf_derive_32(cur_ck.as_slice(), None, b"ada-sender-msg"));
+        let next_ck = Zeroizing::new(hkdf_derive_32(cur_ck.as_slice(), None, b"ada-sender-chain"));
+        let next_iter = cur_iter
+            .checked_add(1)
+            .ok_or_else(|| ADAError::Crypto("Group message iteration overflow".into()))?;
 
         // Attempt decryption FIRST before committing state mutations
-        let plaintext = decrypt(&mk, &msg.ciphertext, Some(aad))?;
+        // (on Err, `temp_buffered`, `mk`, `cur_ck`, `next_ck` all auto-zeroize on drop).
+        let plaintext = decrypt(mk.as_slice(), &msg.ciphertext, Some(aad))?;
 
-        // Decryption succeeded: atomically advance state and store buffered skipped keys
-        state.chain_key = next_ck;
-        state.iteration = cur_iter + 1;
-        state.buffered.extend(temp_buffered);
+        // Decryption succeeded: atomically advance state and store bounded buffered keys
+        state.chain_key.zeroize();
+        state.chain_key = *next_ck;
+        state.iteration = next_iter;
+        for (iter, key) in temp_buffered {
+            state.buffered.insert(iter, *key);
+        }
+        // Enforce strict global cap on buffered keys by evicting oldest iterations first.
+        while state.buffered.len() > MAX_BUFFERED_GROUP_KEYS {
+            if let Some(min_iter) = state.buffered.keys().min().copied() {
+                if let Some(mut evicted) = state.buffered.remove(&min_iter) {
+                    evicted.zeroize();
+                }
+            } else {
+                break;
+            }
+        }
 
         Ok(plaintext)
     }
@@ -275,6 +382,7 @@ impl SenderKeySession {
             chain_key: key.chain_key,
             iteration: key.iteration,
             signing_public: key.signing_public,
+            epoch: key.epoch,
         })
     }
 
@@ -304,11 +412,11 @@ mod tests {
 
         // Alice initializes her sender key and shares with Bob
         let alice_dist = alice_session.init_sender_key(alice_id.peer_id.clone());
-        bob_session.install_sender_key(alice_dist);
+        bob_session.install_sender_key(alice_dist).unwrap();
 
         // Bob initializes his sender key and shares with Alice
         let bob_dist = bob_session.init_sender_key(bob_id.peer_id.clone());
-        alice_session.install_sender_key(bob_dist);
+        alice_session.install_sender_key(bob_dist).unwrap();
 
         // Alice sends a message
         let plaintext = b"Hello group!";
@@ -332,7 +440,7 @@ mod tests {
         let mut bob_session = SenderKeySession::new(group_id);
 
         let alice_dist = alice_session.init_sender_key(alice_id.peer_id.clone());
-        bob_session.install_sender_key(alice_dist);
+        bob_session.install_sender_key(alice_dist).unwrap();
 
         // Alice produces a valid message
         let plaintext = b"Genuine message from Alice";
@@ -343,9 +451,12 @@ mod tests {
         let mallory_sk = SigningKey::generate(&mut OsRng);
         let mallory_pk = mallory_sk.verifying_key().to_bytes();
 
-        let mut to_sign = forged_msg.iteration.to_le_bytes().to_vec();
-        to_sign.extend_from_slice(&forged_msg.ciphertext.nonce);
-        to_sign.extend_from_slice(&forged_msg.ciphertext.ciphertext);
+        let to_sign = skm_sign_payload(
+            &forged_msg.group_id,
+            &forged_msg.sender.0,
+            forged_msg.iteration,
+            &forged_msg.ciphertext,
+        );
         let mallory_sig = mallory_sk.sign(&to_sign).to_bytes().to_vec();
 
         forged_msg.signing_public = mallory_pk;
@@ -354,6 +465,52 @@ mod tests {
         // Bob must reject the message because signing_public doesn't match Alice's installed key
         let res = bob_session.decrypt(&forged_msg, aad);
         assert!(res.is_err());
+
+        // Cross-group relabeling must also fail signature verification
+        let mut relabeled = alice_session.encrypt(plaintext, aad).unwrap();
+        relabeled.group_id = [99u8; 16];
+        assert!(relabeled.verify().is_err());
+    }
+
+    #[test]
+    fn test_sender_key_epoch_rollback_and_buffer_cap() {
+        let alice_id = Identity::generate("Alice");
+        let group_id = [4u8; 16];
+
+        let mut alice_session = SenderKeySession::new(group_id);
+        let mut bob_session = SenderKeySession::new(group_id);
+
+        let dist1 = alice_session.init_sender_key(alice_id.peer_id.clone());
+        assert_eq!(dist1.epoch, 1);
+        bob_session.install_sender_key(dist1.clone()).unwrap();
+
+        let dist2 = alice_session.rotate_sender_key(alice_id.peer_id.clone());
+        assert_eq!(dist2.epoch, 2);
+        bob_session.install_sender_key(dist2).unwrap();
+
+        // Installing older epoch 1 must be rejected as rollback
+        assert!(bob_session.install_sender_key(dist1).is_err());
+
+        // Advancing 1500 messages in two batches must cap buffered keys at MAX_BUFFERED_GROUP_KEYS
+        for _ in 0..700 {
+            let _ = alice_session.encrypt(b"skip", b"aad").unwrap();
+        }
+        let m700 = alice_session.encrypt(b"m700", b"aad").unwrap();
+        assert_eq!(bob_session.decrypt(&m700, b"aad").unwrap(), b"m700");
+
+        for _ in 0..700 {
+            let _ = alice_session.encrypt(b"skip2", b"aad").unwrap();
+        }
+        let m1401 = alice_session.encrypt(b"m1401", b"aad").unwrap();
+        assert_eq!(bob_session.decrypt(&m1401, b"aad").unwrap(), b"m1401");
+
+        let state = bob_session.received_keys.get(&alice_id.peer_id).unwrap();
+        assert!(
+            state.buffered.len() <= MAX_BUFFERED_GROUP_KEYS,
+            "buffered keys {} exceeded cap {}",
+            state.buffered.len(),
+            MAX_BUFFERED_GROUP_KEYS
+        );
     }
 
     #[test]
@@ -366,7 +523,7 @@ mod tests {
         let mut bob_session = SenderKeySession::new(group_id);
 
         let alice_dist = alice_session.init_sender_key(alice_id.peer_id.clone());
-        bob_session.install_sender_key(alice_dist);
+        bob_session.install_sender_key(alice_dist).unwrap();
 
         // Alice sends message 0
         let msg0 = alice_session.encrypt(b"Message 0", b"aad").unwrap();
@@ -379,8 +536,6 @@ mod tests {
         if let Some(byte) = corrupted_msg0.ciphertext.ciphertext.first_mut() {
             *byte ^= 0xFF;
         }
-        // Re-sign with Alice's key is not even needed if signature fails first,
-        // but let's test what happens if decrypt fails
         let res0 = bob_session.decrypt(&corrupted_msg0, b"aad");
         assert!(res0.is_err());
 

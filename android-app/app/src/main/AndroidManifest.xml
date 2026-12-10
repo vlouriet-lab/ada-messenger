@@ -30,6 +30,10 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_PHONE_CALL" />
     <!-- Android 13+ notification permission -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
@@ -105,13 +109,26 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="ada" android:host="call" />
             </intent-filter>
+            <!-- Deep links: ada://node-bundle?data=<base64url-json> (self-hosted nodes & relays bundle) -->
+            <intent-filter android:label="ADA">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="ada" android:host="node-bundle" />
+            </intent-filter>
         </activity>
 
-        <!-- BUG-009 fix: Foreground service for persistent P2P connection -->
+        <!-- BUG-009 fix: Foreground service for persistent P2P connection + active calls -->
         <service
             android:name=".service.AdaForegroundService"
             android:exported="false"
-            android:foregroundServiceType="dataSync|mediaProjection" />
+            android:foregroundServiceType="dataSync|mediaProjection|microphone|camera|phoneCall" />
+
+        <!-- Stage 4: Dedicated connectedDevice foreground service for Off-Grid Radio Mesh -->
+        <service
+            android:name=".service.MeshRadioForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
 
         <!-- AdaBootReceiver: restart P2P foreground service after reboot / app update -->
         <receiver

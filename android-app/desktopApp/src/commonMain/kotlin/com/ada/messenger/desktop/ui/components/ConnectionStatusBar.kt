@@ -1,26 +1,33 @@
 package com.ada.messenger.desktop.ui.components
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.ada.messenger.desktop.model.DesktopBridgeStatus
+import com.ada.messenger.desktop.ui.theme.LocalDesktopColors
 
 private enum class ConnectionLevel { Good, Degraded, Slow, Failed }
 
@@ -64,68 +71,70 @@ private fun routeLabel(status: DesktopBridgeStatus?): String {
     }
 }
 
+/**
+ * Quiet, unobtrusive connection health bar for Desktop.
+ * Completely hidden when the connection is healthy (`Good`), and renders a low-saturation
+ * hairline-bordered bar when degraded, delayed, or offline.
+ */
 @Composable
 fun ConnectionStatusBar(
     bridgeStatus: DesktopBridgeStatus?,
     modifier: Modifier = Modifier,
 ) {
     val level = routeToLevel(bridgeStatus)
+    val desktopColors = LocalDesktopColors.current
+    val showBanner = level != ConnectionLevel.Good
 
-    val bgColor by animateColorAsState(
-        targetValue = when (level) {
-            ConnectionLevel.Good -> Color(0xFF1B5E20)
-            ConnectionLevel.Degraded -> Color(0xFF4E4100)
-            ConnectionLevel.Slow -> Color(0xFF4E2600)
-            ConnectionLevel.Failed -> Color(0xFF4E0000)
-        },
-        animationSpec = tween(durationMillis = 400),
-        label = "statusBg",
-    )
-
-    val dotColor by animateColorAsState(
-        targetValue = when (level) {
-            ConnectionLevel.Good -> Color(0xFF66BB6A)
-            ConnectionLevel.Degraded -> Color(0xFFFFD54F)
-            ConnectionLevel.Slow -> Color(0xFFFFB74D)
-            ConnectionLevel.Failed -> Color(0xFFEF5350)
-        },
-        animationSpec = tween(durationMillis = 400),
-        label = "statusDot",
-    )
-
-    val textColor = when (level) {
-        ConnectionLevel.Good -> Color(0xFFA5D6A7)
-        ConnectionLevel.Degraded -> Color(0xFFFFF9C4)
-        ConnectionLevel.Slow -> Color(0xFFFFE0B2)
-        ConnectionLevel.Failed -> Color(0xFFFFCDD2)
-    }
-
-    // GREEN = thin 3dp decorative stripe (no text); any other = compact 22dp info bar
-    val isGood = level == ConnectionLevel.Good
-    val barHeight = if (isGood) 3.dp else 22.dp
-
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .height(barHeight)
-            .background(bgColor)
-            .padding(horizontal = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    AnimatedVisibility(
+        visible = showBanner,
+        enter = expandVertically(animationSpec = tween(220)) + fadeIn(animationSpec = tween(200)),
+        exit = shrinkVertically(animationSpec = tween(240)) + fadeOut(animationSpec = tween(200)),
     ) {
-        if (!isGood) {
-            Box(
+        val bgColor by animateColorAsState(
+            targetValue = when (level) {
+                ConnectionLevel.Failed -> desktopColors.statusErrorBg
+                else -> desktopColors.statusWarnBg
+            },
+            animationSpec = tween(durationMillis = 280),
+            label = "statusBg",
+        )
+        val dotColor by animateColorAsState(
+            targetValue = when (level) {
+                ConnectionLevel.Failed -> desktopColors.statusErrorDot
+                else -> desktopColors.statusWarnDot
+            },
+            animationSpec = tween(durationMillis = 280),
+            label = "statusDot",
+        )
+        val textColor = when (level) {
+            ConnectionLevel.Failed -> desktopColors.statusErrorFg
+            else -> desktopColors.statusWarnFg
+        }
+
+        Column(modifier = modifier.fillMaxWidth()) {
+            Row(
                 modifier = Modifier
-                    .size(7.dp)
-                    .clip(CircleShape)
-                    .background(dotColor),
-            )
-            Text(
-                text = routeLabel(bridgeStatus),
-                color = textColor,
-                fontSize = 11.sp,
-                maxLines = 1,
-            )
+                    .fillMaxWidth()
+                    .background(bgColor)
+                    .padding(horizontal = 14.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(dotColor),
+                )
+                Text(
+                    text = routeLabel(bridgeStatus),
+                    color = textColor,
+                    style = MaterialTheme.typography.labelSmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            HorizontalDivider(thickness = 1.dp, color = desktopColors.hairline)
         }
     }
 }

@@ -1,0 +1,71 @@
+# Непрерывный фаззинг (cargo-fuzz / libFuzzer) всех бинарных и сетевых парсеров ada-core.
+# Запускается еженедельно по расписанию и вручную (workflow_dispatch, в т.ч. на 100M+ итераций).
+
+name: Fuzzing (libFuzzer)
+
+on:
+  schedule:
+    - cron: '0 2 * * 0'
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: 'Number of libFuzzer iterations per target (e.g. 1000000 or 100000000)'
+        required: false
+        default: '1000000'
+      max_total_time:
+        description: 'Max seconds per target (0 = unlimited, bounded by runs)'
+        required: false
+        default: '900'
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    name: Fuzz / ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - wire_format_fuzz
+          - fuzz_compact_frame
+          - fuzz_dpi_morpher
+          - fuzz_gossip_envelope
+          - fuzz_bridge_manifest
+          - fuzz_ratchet
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust nightly (required by libFuzzer)
+        uses: dtolnay/rust-toolchain@6a52aad76a94a5fbc50d567bb5be24419801c1fb # nightly
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: ada-core
+
+      - name: Install cargo-fuzz (pinned)
+        run: cargo install cargo-fuzz --version 0.13.2 --locked
+
+      - name: Run libFuzzer target ${{ matrix.target }}
+        working-directory: ada-core
+        env:
+          FUZZ_RUNS: ${{ inputs.runs || '1000000' }}
+          FUZZ_MAX_TIME: ${{ inputs.max_total_time || '900' }}
+        run: |
+          ARGS=("-runs=${FUZZ_RUNS}")
+          if [ "${FUZZ_MAX_TIME}" != "0" ]; then
+            ARGS+=("-max_total_time=${FUZZ_MAX_TIME}")
+          fi
+          cargo +nightly fuzz run "${{ matrix.target }}" -- "${ARGS[@]}"
+
+      - name: Upload crash artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fuzz-artifacts-${{ matrix.target }}
+          path: ada-core/fuzz/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore
+          retention-days: 30
