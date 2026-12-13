@@ -14,6 +14,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.ExternalResource
 import org.junit.rules.RuleChain
+import org.junit.rules.TestRule
 import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
@@ -22,10 +23,10 @@ class MainActivityNavigationTest {
     private val composeRule = createAndroidComposeRule<MainActivity>()
 
     @get:Rule
-    val permissions: GrantPermissionRule? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+    val permissions: TestRule = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         GrantPermissionRule.grant(Manifest.permission.POST_NOTIFICATIONS)
     } else {
-        null
+        TestRule { base, _ -> base }
     }
 
     @get:Rule

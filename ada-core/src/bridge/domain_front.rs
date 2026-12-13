@@ -636,14 +636,19 @@ mod tests {
         let key_der =
             PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der()));
 
-        let server_config = rustls::ServerConfig::builder()
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let server_config = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .expect("server protocol versions")
             .with_no_client_auth()
             .with_single_cert(vec![cert_der.clone()], key_der)
             .expect("server config");
 
         let mut roots = RootCertStore::empty();
         roots.add(cert_der).expect("add test root");
-        let client_config = ClientConfig::builder()
+        let client_config = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("client protocol versions")
             .with_root_certificates(roots)
             .with_no_client_auth();
 

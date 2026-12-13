@@ -988,6 +988,7 @@ class LocalMeshManager(private val context: Context, private val core: AdaCore?)
             val callback = object : ConnectivityManager.NetworkCallback() {
                 override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
                     if (isPublisher) return
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
                     val info = networkCapabilities.transportInfo as? WifiAwareNetworkInfo ?: return
                     val peerIpv6 = info.peerIpv6Addr ?: return
                     val peerPort = info.port

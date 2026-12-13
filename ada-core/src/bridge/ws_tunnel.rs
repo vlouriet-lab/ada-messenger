@@ -113,9 +113,18 @@ impl WsTunnel {
             }
         }
 
+        let connector = if insecure {
+            None
+        } else {
+            let mut tls_cfg = crate::network::dpi::BrowserTlsProfile::Chrome131.build_rustls_client_config();
+            // WebSocket upgrade requires HTTP/1.1 ALPN
+            tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+            Some(tokio_tungstenite::Connector::Rustls(std::sync::Arc::new(tls_cfg)))
+        };
+
         let (ws_stream, _response) = tokio::time::timeout(
             WS_CONNECT_TIMEOUT,
-            connect_async_tls_with_config(request, None, false, None),
+            connect_async_tls_with_config(request, None, false, connector),
         )
         .await
         .map_err(|_| {
@@ -146,7 +155,7 @@ impl WsTunnel {
                             Ok(WsMessage::Binary(data)) => {
                                 last_rx = Instant::now();
                                 awaiting_pong_since = None;
-                                if read_tx.send(data).await.is_err() {
+                                if read_tx.send(data.to_vec()).await.is_err() {
                                     break; // receiver dropped
                                 }
                             }
@@ -174,7 +183,7 @@ impl WsTunnel {
                     Some(data) = write_rx.recv() => {
                         match tokio::time::timeout(
                             WS_WRITE_TIMEOUT,
-                            sink.send(WsMessage::Binary(data)),
+                            sink.send(WsMessage::Binary(data.into())),
                         )
                         .await
                         {
@@ -198,7 +207,7 @@ impl WsTunnel {
                         } else if last_rx.elapsed() >= WS_PING_INTERVAL {
                             match tokio::time::timeout(
                                 WS_WRITE_TIMEOUT,
-                                sink.send(WsMessage::Ping(Vec::new())),
+                                sink.send(WsMessage::Ping(bytes::Bytes::new())),
                             )
                             .await
                             {

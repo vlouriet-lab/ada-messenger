@@ -234,9 +234,13 @@ impl BrowserTlsProfile {
     pub fn build_rustls_client_config(self) -> rustls::ClientConfig {
         let mut root_store = rustls::RootCertStore::empty();
         root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let mut config = rustls::ClientConfig::builder()
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
+        let mut config = rustls::ClientConfig::builder_with_provider(
+            std::sync::Arc::new(rustls::crypto::ring::default_provider()),
+        )
+        .with_safe_default_protocol_versions()
+        .expect("rustls ring provider supports default TLS versions")
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
         config.alpn_protocols = self.alpn_protocols();
         config
     }
