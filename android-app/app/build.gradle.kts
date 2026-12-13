@@ -171,6 +171,10 @@ android {
 
     lint {
         baseline = file("lint-baseline.xml")
+        // Partial secondary locales (es/fr) fall back to default English strings cleanly.
+        // Keep MissingTranslation visible as a warning without blocking CI; real API/security
+        // lint errors (NewApi, ForegroundServicePermission, etc.) remain fatal.
+        warning += "MissingTranslation"
     }
 
     // ── Native library ───────────────────────────────────────────────────
