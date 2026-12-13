@@ -49,7 +49,7 @@
 * **Rust (`ada-core`, `--features mobile-dev`):** **251 passed · 0 failed · 2 ignored** (`225` unit + `6` `fuzz_smoke.rs` на 60 000 мутаций + `20` integration/hostile-network).
 * **Cloudflare Workers (`cf-workers/serverless-bridge-worker`):** **33 passed · 0 failed** + синтаксическая проверка `manifest-worker` и `ws-bridge-worker`.
 * **Android & Desktop:** JVM unit-тесты (`:app:testDebugUnitTest`, `:desktopApp:desktopTest`), CI KVM-эмуляторы Android API 31 и API 34 (`:app:connectedDebugAndroidTest`), CI SQLCipher (`--features mobile`).
-* **Фаззинг и статанализ:** 6 таргетов `libFuzzer` ([fuzz.yml](../../.github/workflows/fuzz.yml)) + CodeQL ([codeql.yml](../../.github/workflows/codeql.yml)).
+* **Фаззинг и статанализ:** 6 таргетов `libFuzzer` ([fuzz.yml](../../.github/workflows/fuzz.yml)) + GitHub CodeQL (Default Setup).
 
 ---
 

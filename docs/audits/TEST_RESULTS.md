@@ -31,7 +31,7 @@ The following checks are automated in GitHub Actions (Linux runners) or require 
 | **SQLCipher production test suite (`--features mobile`)** | [`build-android.yml`](../../.github/workflows/build-android.yml), [`release.yml`](../../.github/workflows/release.yml) | Full `ada-core` test suite compiled with vendored OpenSSL + SQLCipher (`bundled-sqlcipher-vendored-openssl`) |
 | **Android Instrumentation Matrix (API 31 & API 34)** | [`build-android.yml`](../../.github/workflows/build-android.yml), [`release.yml`](../../.github/workflows/release.yml) | `AppContextSmokeTest` & `MainActivityNavigationTest` on KVM x86_64 emulators with freshly built `libada_core.so` |
 | **Blocking `cargo audit`** | [`build-android.yml`](../../.github/workflows/build-android.yml), [`release.yml`](../../.github/workflows/release.yml) | RustSec advisory scan (pinned `cargo-audit 0.23.0`, release gate) |
-| **GitHub CodeQL** | [`codeql.yml`](../../.github/workflows/codeql.yml) | Static security analysis for `java-kotlin`, `javascript-typescript`, and `rust` |
+| **GitHub CodeQL** | Default Setup (`dynamic`) | Static security analysis for `actions`, `javascript-typescript`, and `rust` |
 | **libFuzzer continuous fuzzing (6 targets)** | [`fuzz.yml`](../../.github/workflows/fuzz.yml) | Linux nightly `cargo-fuzz 0.13.2` on `wire_format_fuzz`, `fuzz_compact_frame`, `fuzz_dpi_morpher`, `fuzz_gossip_envelope`, `fuzz_bridge_manifest`, `fuzz_ratchet` (supports `workflow_dispatch` with `100000000` runs) |
 | **Physical Radio / Network Matrix** | Manual bench / field testing | Physical Android 12/14 Wi-Fi → LTE ICE restart, real-world BLE Coded PHY / Wi-Fi Aware range tests |
 

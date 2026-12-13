@@ -141,7 +141,7 @@ Custom DERP or n0          DpiMorpher v2 / CF Worker   Wi-Fi Aware NAN, LAN UDP
 - **Rust (`ada-core`):** 251 тест (unit + integration + hostile-network + 6 детерминированных fuzz-smoke на 60 000 мутаций) в режимах `mobile-dev` и production **SQLCipher (`mobile`)** + блокирующий `cargo audit`.
 - **Cloudflare Workers (`cf-workers/`):** 33 автотеста `serverless-bridge-worker` + проверка синтаксиса всех воркеров.
 - **Android & Desktop:** JVM unit-тесты (`:app:testDebugUnitTest`, `:desktopApp:desktopTest`), Android instrumentation-тесты на KVM-эмуляторах (Android 12 / 14).
-- **Статический анализ и фаззинг:** GitHub CodeQL ([codeql.yml](.github/workflows/codeql.yml)) и 6 таргетов `libFuzzer` ([fuzz.yml](.github/workflows/fuzz.yml)).
+- **Статический анализ и фаззинг:** GitHub CodeQL (Default Setup: `actions`, `javascript-typescript`, `rust`) и 6 таргетов `libFuzzer` ([fuzz.yml](.github/workflows/fuzz.yml)).
 
 ---
 
