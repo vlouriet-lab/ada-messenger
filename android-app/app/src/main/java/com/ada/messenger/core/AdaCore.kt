@@ -86,6 +86,11 @@ class AdaCore private constructor(private val handle: Long) {
 
         // ── Pattern Validation & Protocol PIN Vault ─────────────────────────
         @JvmStatic private external fun nativePatternValidateRegistration(cells: ByteArray): Int
+        @JvmStatic private external fun nativeVerifyPatternForDir(
+            cells: ByteArray,
+            expectedPeerId: String,
+            dataDir: String,
+        ): Boolean
         @JvmStatic private external fun nativePinVaultSeal(
             pin: String,
             anchor: ByteArray,
@@ -120,6 +125,23 @@ class AdaCore private constructor(private val handle: Long) {
         fun patternValidateRegistration(cells: ByteArray): Boolean {
             if (cells.size != 32) return false
             return nativePatternValidateRegistration(cells) == 0
+        }
+
+        /**
+         * Verifies [cells] against [expectedPeerId] using the salt in [dataDir] BEFORE
+         * opening or migrating any database files.
+         */
+        fun verifyPatternForDir(
+            cells: ByteArray,
+            expectedPeerId: String,
+            dataDir: String,
+        ): Boolean {
+            if (cells.size != 32 || expectedPeerId.isBlank() || dataDir.isBlank()) return false
+            return try {
+                nativeVerifyPatternForDir(cells, expectedPeerId, dataDir)
+            } catch (_: UnsatisfiedLinkError) {
+                true
+            }
         }
 
         /**

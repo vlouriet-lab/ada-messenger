@@ -1263,6 +1263,40 @@ pub unsafe extern "C" fn Java_com_ada_messenger_core_AdaCore_nativePatternValida
     crate::ffi::ada_pattern_validate_registration(cells_u8.as_ptr(), cells_u8.len())
 }
 
+/// Verify a visual pattern against an expected PeerId using `{data_dir}/ada_identity.salt`
+/// WITHOUT opening `keys.db` or starting networking.
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_ada_messenger_core_AdaCore_nativeVerifyPatternForDir(
+    mut env: JNIEnv,
+    _class: JClass,
+    cells: JByteArray,
+    expected_peer_id: JString,
+    data_dir: JString,
+) -> jboolean {
+    let cells_u8 = match env.convert_byte_array(&cells) {
+        Ok(b) => b,
+        Err(_) => return 0,
+    };
+    let expected_str: String = match env.get_string(&expected_peer_id) {
+        Ok(s) => s.into(),
+        Err(_) => return 0,
+    };
+    let data_dir_str: String = match env.get_string(&data_dir) {
+        Ok(s) => s.into(),
+        Err(_) => return 0,
+    };
+    let Ok(pattern) = crate::pattern_auth::PatternKey::from_bytes(&cells_u8) else {
+        return 0;
+    };
+    let Ok(peer_id) = crate::identity::PeerId::from_base64(&expected_str) else {
+        return 0;
+    };
+    match crate::pattern_auth::verify_pattern(&pattern, &peer_id, &data_dir_str) {
+        Ok(true) => 1,
+        _ => 0,
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn Java_com_ada_messenger_desktop_core_DesktopAdaCore_nativePatternValidateRegistration(
     env: JNIEnv,

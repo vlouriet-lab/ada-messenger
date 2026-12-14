@@ -132,6 +132,316 @@ const MIGRATION_V4: &str = "
     CREATE INDEX IF NOT EXISTS idx_dtn_expiry ON dtn_bundles(created_at_secs, ttl_secs);
 ";
 
+#[cfg(feature = "sqlcipher")]
+const SQLITE3_PLAIN_HEADER: &[u8; 16] = b"SQLite format 3\0";
+
+#[cfg(feature = "sqlcipher")]
+fn sibling_with_suffix(path: &Path, suffix: &str) -> std::path::PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    std::path::PathBuf::from(os)
+}
+
+#[cfg(feature = "sqlcipher")]
+fn is_plaintext_sqlite(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 16];
+    f.read_exact(&mut header).is_ok() && &header == SQLITE3_PLAIN_HEADER
+}
+
+#[cfg(feature = "sqlcipher")]
+fn secure_remove_file(path: &Path) {
+    use std::io::{Seek, SeekFrom, Write};
+    if let Ok(meta) = std::fs::metadata(path) {
+        let len = meta.len();
+        if len > 0 {
+            if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(path) {
+                let _ = f.seek(SeekFrom::Start(0));
+                let zeros = [0u8; 8192];
+                let mut rem = len;
+                while rem > 0 {
+                    let chunk = (rem as usize).min(zeros.len());
+                    if f.write_all(&zeros[..chunk]).is_err() {
+                        break;
+                    }
+                    rem -= chunk as u64;
+                }
+                let _ = f.sync_all();
+            }
+        }
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+#[cfg(feature = "sqlcipher")]
+fn remove_sqlite_sidecars(path: &Path) {
+    secure_remove_file(&sibling_with_suffix(path, "-wal"));
+    secure_remove_file(&sibling_with_suffix(path, "-shm"));
+}
+
+/// Cryptographically verify `db_key` against existing AEAD-encrypted records inside
+/// a legacy plaintext `keys.db` before encrypting it with SQLCipher.
+/// Prevents a typo'd pattern on first launch after upgrading from a dev build from
+/// locking the real database under the wrong key.
+#[cfg(feature = "sqlcipher")]
+fn verify_plaintext_keys_db_key(conn: &Connection, db_key: &[u8; 32]) -> Result<()> {
+    let candidate_ratchet_key = Zeroizing::new(derive_ratchet_key_from_secret(db_key));
+
+    let has_ratchet_table: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='ratchet_enc')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if has_ratchet_table {
+        let sample: Option<(String, Vec<u8>, Vec<u8>)> = conn
+            .query_row(
+                "SELECT peer_id, nonce, ciphertext FROM ratchet_enc LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| ADAError::Storage(format!("verify plaintext ratchet_enc: {}", e)))?;
+        if let Some((peer_id, nonce, ciphertext)) = sample {
+            decrypt_chacha(&candidate_ratchet_key, &nonce, &ciphertext, peer_id.as_bytes())
+                .map_err(|_| {
+                    ADAError::Crypto(
+                        "refusing to migrate plaintext keys.db: key does not decrypt existing ratchet state"
+                            .into(),
+                    )
+                })?;
+        }
+    }
+
+    let has_kv_table: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='kv_store')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if has_kv_table {
+        let sample: Option<(String, Vec<u8>)> = conn
+            .query_row(
+                "SELECT key, value FROM kv_store WHERE key = 'prekeys.state.v1' OR key LIKE 'group.session.%' LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| ADAError::Storage(format!("verify plaintext kv secret blob: {}", e)))?;
+        if let Some((key, payload)) = sample {
+            if payload.len() >= 24 {
+                decrypt_chacha(
+                    &candidate_ratchet_key,
+                    &payload[..24],
+                    &payload[24..],
+                    key.as_bytes(),
+                )
+                .map_err(|_| {
+                    ADAError::Crypto(
+                        "refusing to migrate plaintext keys.db: key does not decrypt existing secret blob"
+                            .into(),
+                    )
+                })?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Atomically migrate an existing legacy plaintext SQLite 3 database file to
+/// SQLCipher AES-256-CBC encryption using `db_key`.
+///
+/// - No-op if `path` does not exist or is already SQLCipher-encrypted.
+/// - Flushes any active WAL journal (`PRAGMA wal_checkpoint(TRUNCATE)`) first.
+/// - Performs `sqlcipher_export` from a staging copy so the original file is
+///   never mutated on error.
+/// - Preserves `PRAGMA user_version` and runs `PRAGMA integrity_check` before
+///   atomically replacing `path`.
+#[cfg(feature = "sqlcipher")]
+pub(crate) fn migrate_plaintext_to_sqlcipher_if_needed(
+    path: &Path,
+    db_key: &[u8; 32],
+    verify_keys_db: bool,
+    drop_virtual_tables: &[&str],
+) -> Result<()> {
+    if !is_plaintext_sqlite(path) {
+        return Ok(());
+    }
+
+    let src_conn = Connection::open(path)
+        .map_err(|e| ADAError::Storage(format!("open plaintext db for migration: {}", e)))?;
+    if verify_keys_db {
+        verify_plaintext_keys_db_key(&src_conn, db_key)?;
+    }
+
+    let (busy, _log, _checkpointed): (i64, i64, i64) = src_conn
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .map_err(|e| {
+            ADAError::Storage(format!("plaintext wal_checkpoint before migration: {}", e))
+        })?;
+    if busy != 0 {
+        return Err(ADAError::Storage(
+            "plaintext database is busy during WAL checkpoint; cannot migrate safely".into(),
+        ));
+    }
+    let user_version: u32 = src_conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap_or(0);
+    drop(src_conn);
+
+    let plain_stage = sibling_with_suffix(path, ".plain.stage.tmp");
+    let enc_stage = sibling_with_suffix(path, ".sqlcipher.stage.tmp");
+    remove_sqlite_sidecars(&plain_stage);
+    secure_remove_file(&plain_stage);
+    remove_sqlite_sidecars(&enc_stage);
+    let _ = std::fs::remove_file(&enc_stage);
+
+    std::fs::copy(path, &plain_stage)
+        .map_err(|e| ADAError::Storage(format!("copy plaintext db for migration: {}", e)))?;
+
+    let export_res: Result<()> = (|| {
+        let stage_conn = Connection::open(&plain_stage)
+            .map_err(|e| ADAError::Storage(format!("open plaintext staging db: {}", e)))?;
+
+        for vt in drop_virtual_tables {
+            if vt.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                stage_conn
+                    .execute_batch(&format!("DROP TABLE IF EXISTS \"{}\";", vt))
+                    .map_err(|e| {
+                        ADAError::Storage(format!(
+                            "drop virtual table {} during migration: {}",
+                            vt, e
+                        ))
+                    })?;
+            }
+        }
+
+        let enc_stage_str = enc_stage.to_str().ok_or_else(|| {
+            ADAError::Storage("non-UTF-8 database path cannot be migrated to SQLCipher".into())
+        })?;
+        let enc_stage_escaped = enc_stage_str.replace('\'', "''");
+        let key_hex: Zeroizing<String> = Zeroizing::new(hex::encode(db_key));
+        let attach_sql = Zeroizing::new(format!(
+            "ATTACH DATABASE '{}' AS encrypted KEY \"x'{}'\";",
+            enc_stage_escaped,
+            key_hex.as_str()
+        ));
+        stage_conn
+            .execute_batch(attach_sql.as_str())
+            .map_err(|e| ADAError::Storage(format!("sqlcipher ATTACH encrypted: {}", e)))?;
+
+        {
+            let mut stmt = stage_conn
+                .prepare("SELECT sqlcipher_export('encrypted')")
+                .map_err(|e| ADAError::Storage(format!("prepare sqlcipher_export: {}", e)))?;
+            let mut rows = stmt
+                .query([])
+                .map_err(|e| ADAError::Storage(format!("run sqlcipher_export: {}", e)))?;
+            while rows
+                .next()
+                .map_err(|e| ADAError::Storage(format!("step sqlcipher_export: {}", e)))?
+                .is_some()
+            {}
+        }
+
+        stage_conn
+            .execute_batch(&format!(
+                "PRAGMA encrypted.user_version = {};\nDETACH DATABASE encrypted;",
+                user_version
+            ))
+            .map_err(|e| ADAError::Storage(format!("finalize sqlcipher_export: {}", e)))?;
+        drop(stage_conn);
+
+        if is_plaintext_sqlite(&enc_stage) {
+            return Err(ADAError::Storage(
+                "migration produced plaintext database instead of SQLCipher".into(),
+            ));
+        }
+
+        let verify_conn = Connection::open(&enc_stage)
+            .map_err(|e| ADAError::Storage(format!("open migrated SQLCipher db: {}", e)))?;
+        let verify_key_sql = Zeroizing::new(format!(
+            "PRAGMA key = \"x'{}'\";\nPRAGMA cipher_memory_security = ON;\n",
+            key_hex.as_str()
+        ));
+        verify_conn
+            .execute_batch(verify_key_sql.as_str())
+            .map_err(|e| ADAError::Storage(format!("verify migrated PRAGMA key: {}", e)))?;
+        let integrity: String = verify_conn
+            .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+            .map_err(|e| ADAError::Storage(format!("verify migrated integrity_check: {}", e)))?;
+        if !integrity.eq_ignore_ascii_case("ok") {
+            return Err(ADAError::Storage(format!(
+                "migrated SQLCipher db failed integrity_check: {}",
+                integrity
+            )));
+        }
+        let migrated_ver: u32 = verify_conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(|e| ADAError::Storage(format!("verify migrated user_version: {}", e)))?;
+        if migrated_ver != user_version {
+            return Err(ADAError::Storage(format!(
+                "migrated SQLCipher db user_version mismatch: expected {}, got {}",
+                user_version, migrated_ver
+            )));
+        }
+        drop(verify_conn);
+        Ok(())
+    })();
+
+    remove_sqlite_sidecars(&plain_stage);
+    secure_remove_file(&plain_stage);
+
+    if let Err(err) = export_res {
+        remove_sqlite_sidecars(&enc_stage);
+        let _ = std::fs::remove_file(&enc_stage);
+        return Err(err);
+    }
+
+    remove_sqlite_sidecars(&enc_stage);
+    remove_sqlite_sidecars(path);
+
+    #[cfg(unix)]
+    {
+        std::fs::rename(&enc_stage, path).map_err(|e| {
+            let _ = std::fs::remove_file(&enc_stage);
+            ADAError::Storage(format!("atomic replace plaintext db with SQLCipher: {}", e))
+        })?;
+    }
+    #[cfg(not(unix))]
+    {
+        let bak_path = sibling_with_suffix(path, ".plain.bak.tmp");
+        let _ = std::fs::remove_file(&bak_path);
+        std::fs::rename(path, &bak_path).map_err(|e| {
+            let _ = std::fs::remove_file(&enc_stage);
+            ADAError::Storage(format!("backup plaintext db before replace: {}", e))
+        })?;
+        if let Err(e) = std::fs::rename(&enc_stage, path) {
+            let _ = std::fs::rename(&bak_path, path);
+            let _ = std::fs::remove_file(&enc_stage);
+            return Err(ADAError::Storage(format!(
+                "replace plaintext db with SQLCipher: {}",
+                e
+            )));
+        }
+        secure_remove_file(&bak_path);
+    }
+
+    tracing::info!(
+        "Migrated legacy plaintext SQLite database '{}' to SQLCipher",
+        path.display()
+    );
+    Ok(())
+}
+
 /// КРИТ-6: Applies all pending schema migrations to `conn`.
 ///
 /// Previously this block was duplicated verbatim in both `open()` and
@@ -283,6 +593,11 @@ impl KeyValueStore {
         // Copy the key wrapped in Zeroizing so the closure wipes it on drop.
         let _db_key = Zeroizing::new(*db_key);
 
+        // One-time atomic upgrade: if an older dev build left keys.db in plaintext SQLite 3,
+        // verify the key against existing AEAD records and encrypt the database into SQLCipher.
+        #[cfg(feature = "sqlcipher")]
+        migrate_plaintext_to_sqlcipher_if_needed(path, &_db_key, true, &[])?;
+
         let open_conn = |p: &str| -> Result<Connection> {
             let conn = Connection::open(p)
                 .map_err(|e| ADAError::Storage(format!("sqlite open: {}", e)))?;
@@ -298,8 +613,10 @@ impl KeyValueStore {
                 conn.execute_batch(pragma.as_str())
                     .map_err(|e| ADAError::Storage(format!("sqlcipher PRAGMA key: {}", e)))?;
             }
-            conn.execute_batch("PRAGMA secure_delete = ON;")
-                .map_err(|e| ADAError::Storage(format!("PRAGMA secure_delete: {}", e)))?;
+            conn.execute_batch(
+                "PRAGMA secure_delete = ON;\nPRAGMA journal_mode = WAL;\nPRAGMA synchronous = NORMAL;",
+            )
+                .map_err(|e| ADAError::Storage(format!("PRAGMA secure_delete/WAL: {}", e)))?;
 
             // КРИТ-6: single call to the shared migration helper
             apply_migrations(&conn)?;
@@ -1281,5 +1598,84 @@ impl KeyValueStore {
                 .map_err(|e| ADAError::Storage(e.to_string()))?;
             Ok(changed)
         })
+    }
+}
+
+#[cfg(all(test, feature = "sqlcipher"))]
+mod sqlcipher_migration_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn migrates_legacy_plaintext_keys_db_and_rejects_wrong_key() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("keys.db");
+        let right_key = [0x42u8; 32];
+        let wrong_key = [0x99u8; 32];
+        let ratchet_key = derive_ratchet_key_from_secret(&right_key);
+
+        // Simulate a legacy v0.5.0 plaintext SQLite keys.db (user_version = 3, WAL mode active)
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(MIGRATION_V1).unwrap();
+            conn.execute_batch(MIGRATION_V2).unwrap();
+            conn.execute_batch(MIGRATION_V3).unwrap();
+            conn.execute_batch("PRAGMA user_version = 3;").unwrap();
+
+            conn.execute(
+                "INSERT INTO kv_store (key, value) VALUES (?1, ?2)",
+                params!["peer.alice", b"bundle-bytes".as_slice()],
+            )
+            .unwrap();
+
+            let (nonce, ct) =
+                encrypt_chacha(&ratchet_key, b"secret-ratchet-state", b"alice_peer").unwrap();
+            conn.execute(
+                "INSERT INTO ratchet_enc (peer_id, nonce, ciphertext, updated_at) VALUES (?1, ?2, ?3, ?4)",
+                params!["alice_peer", nonce.as_slice(), ct.as_slice(), 1700000000i64],
+            )
+            .unwrap();
+
+            conn.execute(
+                "INSERT INTO chat_messages (message_id, peer_id, is_outgoing, kind, body_text, status, created_at, updated_at)
+                 VALUES ('m1', 'alice_peer', 1, 'text', 'hello from 0.5.0', 'delivered', 1700000001, 1700000001)",
+                [],
+            )
+            .unwrap();
+        }
+
+        assert!(is_plaintext_sqlite(&db_path));
+
+        // 1. Wrong pattern key must be rejected WITHOUT encrypting/corrupting the plaintext DB.
+        let wrong_err = KeyValueStore::open_encrypted(&db_path, &wrong_key);
+        assert!(wrong_err.is_err(), "wrong key must not migrate plaintext keys.db");
+        assert!(
+            is_plaintext_sqlite(&db_path),
+            "plaintext keys.db must remain untouched after wrong-key attempt"
+        );
+
+        // 2. Correct key migrates atomically to SQLCipher and preserves all rows + runs V4 migration.
+        {
+            let kv = KeyValueStore::open_encrypted(&db_path, &right_key)
+                .expect("valid key should migrate plaintext keys.db to SQLCipher");
+            assert!(
+                !is_plaintext_sqlite(&db_path),
+                "migrated keys.db must no longer have plaintext SQLite header"
+            );
+            assert_eq!(kv.get("peer.alice").as_deref(), Some(b"bundle-bytes".as_slice()));
+            assert_eq!(
+                kv.load_ratchet_enc("alice_peer").unwrap().as_deref(),
+                Some(b"secret-ratchet-state".as_slice())
+            );
+            let msgs = kv.load_chat_messages("alice_peer", 10).unwrap();
+            assert_eq!(msgs.len(), 1);
+            assert_eq!(msgs[0].body_text.as_deref(), Some("hello from 0.5.0"));
+        }
+
+        // 3. Subsequent re-open works via fast path, and wrong key is rejected by SQLCipher.
+        let kv2 = KeyValueStore::open_encrypted(&db_path, &right_key).unwrap();
+        assert_eq!(kv2.get("peer.alice").as_deref(), Some(b"bundle-bytes".as_slice()));
+        drop(kv2);
+        assert!(KeyValueStore::open_encrypted(&db_path, &wrong_key).is_err());
     }
 }

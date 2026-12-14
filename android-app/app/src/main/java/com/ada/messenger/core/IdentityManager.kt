@@ -203,6 +203,11 @@ class IdentityManager(private val appContext: Context) {
                     }
                 }
 
+                if (storedPeerId != null && !AdaCore.verifyPatternForDir(cells, storedPeerId, dataDir)) {
+                    _patternError.value = "Неверный узор. Попробуйте ещё раз."
+                    return@withContext null
+                }
+
                 val instance = AdaCore.createFromPattern(cells, storedName, dataDir, connectionProfile)
                 if (instance == null) {
                     _patternError.value = "Не удалось восстановить профиль."
@@ -270,6 +275,11 @@ class IdentityManager(private val appContext: Context) {
                         existing.close()
                         AdaCoreHolder.instance = null
                     }
+                }
+
+                if (storedPeerId != null && !AdaCore.verifyPatternForDir(cells, storedPeerId, dataDir)) {
+                    _patternError.value = "Ошибка разблокировки. Введите узор."
+                    return@withContext null
                 }
 
                 val instance = AdaCore.createFromPattern(cells, storedName, dataDir, connectionProfile)

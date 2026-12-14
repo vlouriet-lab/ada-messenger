@@ -151,6 +151,18 @@ impl MessageStore {
         let dir = path.as_ref().to_path_buf();
         std::fs::create_dir_all(&dir).map_err(|e| ADAError::Storage(e.to_string()))?;
         let db_file = dir.join("messages.db");
+
+        // One-time atomic upgrade: if an older dev build left messages.db in plaintext SQLite 3,
+        // checkpoint its WAL and migrate it into SQLCipher (dropping derived FTS5 on the staging
+        // copy so initialize_fts_index() rebuilds it cleanly inside the encrypted DB).
+        #[cfg(feature = "sqlcipher")]
+        crate::storage::migrate_plaintext_to_sqlcipher_if_needed(
+            &db_file,
+            db_key,
+            false,
+            &["messages_fts"],
+        )?;
+
         let conn = Connection::open(&db_file)
             .map_err(|e| ADAError::Storage(format!("open messages.db: {}", e)))?;
 
@@ -1463,5 +1475,61 @@ mod tests {
         assert_eq!(conversations.len(), 1);
         assert_eq!(conversations[0].last_message_id, Some(original_id));
         assert_eq!(store.get_messages(&conv, None, usize::MAX).len(), 2);
+    }
+
+    #[cfg(feature = "sqlcipher")]
+    #[test]
+    fn migrates_legacy_plaintext_messages_db_with_fts5_and_wal_to_sqlcipher() {
+        use std::io::Read;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_file = dir.path().join("messages.db");
+        let peer = PeerId([0x55u8; 32]);
+        let conv = ConversationId::Direct(peer.clone());
+        let db_key = [0x77u8; 32];
+        let wrong_key = [0x88u8; 32];
+
+        // 1. Create a plaintext SQLite messages.db (with WAL mode & populated FTS5 index)
+        {
+            let plain_store = MessageStore::open(dir.path()).unwrap();
+            let msg1 = Message::new(
+                PeerId([0x11u8; 32]),
+                Some(peer.clone()),
+                MessageKind::Text("legacy plaintext message alpha".into()),
+            );
+            let msg2 = Message::new(
+                peer.clone(),
+                Some(PeerId([0x11u8; 32])),
+                MessageKind::Text("legacy reply beta".into()),
+            );
+            plain_store.save_message_with_unread(&conv, msg1, false).unwrap();
+            plain_store.save_message_with_unread(&conv, msg2, true).unwrap();
+            assert!(!plain_store.search_conversation_keys("alpha").is_empty());
+        }
+
+        let mut hdr = [0u8; 16];
+        std::fs::File::open(&db_file).unwrap().read_exact(&mut hdr).unwrap();
+        assert_eq!(&hdr, b"SQLite format 3\0");
+
+        // 2. Open with open_encrypted — must migrate atomically to SQLCipher and rebuild FTS5.
+        {
+            let enc_store = MessageStore::open_encrypted(dir.path(), &db_key)
+                .expect("plaintext messages.db should migrate cleanly to SQLCipher");
+
+            let mut enc_hdr = [0u8; 16];
+            std::fs::File::open(&db_file).unwrap().read_exact(&mut enc_hdr).unwrap();
+            assert_ne!(&enc_hdr, b"SQLite format 3\0", "messages.db must now be SQLCipher encrypted");
+
+            let msgs = enc_store.get_messages(&conv, None, usize::MAX);
+            assert_eq!(msgs.len(), 2);
+            assert!(!enc_store.search_conversation_keys("alpha").is_empty());
+            assert!(!enc_store.search_conversation_keys("beta").is_empty());
+        }
+
+        // 3. Subsequent re-open works with db_key and fails with wrong_key.
+        let enc_store2 = MessageStore::open_encrypted(dir.path(), &db_key).unwrap();
+        assert_eq!(enc_store2.get_messages(&conv, None, usize::MAX).len(), 2);
+        drop(enc_store2);
+        assert!(MessageStore::open_encrypted(dir.path(), &wrong_key).is_err());
     }
 }
